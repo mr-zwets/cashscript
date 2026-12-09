@@ -171,9 +171,11 @@ function compileImpl(
     // only to keep them out of the serialized artifact options
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     disableDefSinking,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     disableConstantHoisting,
     scopedReassignment,
     loopInversion,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     constantHoisting,
     branchAwareLoopInlining,
     ...artifactCompilerOptions
