@@ -1015,12 +1015,13 @@ describe('VM Resources', () => {
     const [definedFunction] = artifactTestDefineOperationCost.debug!.functions!;
     const functionBodyLength = hexToBin(definedFunction.bytecode).length;
 
-    // 75 rounds go slightly over the budget of an input without padding, which keeps the scan below short
+    // 78 rounds go slightly over the budget of an input without padding, which keeps the scan below short
+    // (upstream uses 75; this fork's inverted loops cost less per round, so 75 to 77 rounds fit without padding)
     const buildTransaction = (padding: number): TransactionBuilder =>
       new TransactionBuilder({ provider })
         .addInput(
           provider.addUtxo(contract.address, randomUtxo()),
-          contract.unlock.spend(new Uint8Array(1), 75n, new Uint8Array(padding)),
+          contract.unlock.spend(new Uint8Array(1), 78n, new Uint8Array(padding)),
         )
         .addOutput({ to: aliceAddress, amount: 1000n });
 
@@ -1151,8 +1152,9 @@ describe('VM Resources', () => {
     });
 
     it('should throw when exceeding the maximum achievable budget ceiling', () => {
-      // n = 4000 needs > 9.6M op-cost, above the (41 + 10,000) * 800 = 8,032,800 ceiling
-      expect(() => buildComputeTx(4000n).getVmResourceUsage()).toThrow(
+      // n = 5000 needs about 9.0M op-cost, above the (41 + 10,000) * 800 = 8,032,800 ceiling
+      // (upstream uses n = 4000; with this fork's inverted loops that costs 7.2M and fits under the ceiling)
+      expect(() => buildComputeTx(5000n).getVmResourceUsage()).toThrow(
         AuthenticationErrorBch2025Additions.excessiveOperationCost,
       );
     });
