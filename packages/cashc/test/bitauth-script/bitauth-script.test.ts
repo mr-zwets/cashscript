@@ -53,12 +53,12 @@ describe('Libauth Script formatting', () => {
     });
 
     it('should emit every opcode once when source tags overlap', () => {
-      // Two scope cleanups sharing the OP_2DROP (28:28 and 28:29) must not render the shared opcode twice
+      // Two scope cleanups sharing the OP_2DROP (24:24 and 24:25) must not render the shared opcode twice
       const fixture = fixtures.find((f) => f.name.startsWith('OverlappingScopeCleanup'))!;
       const debugInformation = {
         bytecode: binToHex(scriptToBytecode(asmToScript(fixture.asmBytecode))),
         sourceMap: fixture.sourceMap,
-        sourceTags: '23:23:fu;24:27:lc;28:28:sc;28:29:sc;34:34:sc',
+        sourceTags: '19:19:fu;20:23:lc;24:24:sc;24:25:sc;30:30:sc',
         logs: [],
         requires: [],
       };
