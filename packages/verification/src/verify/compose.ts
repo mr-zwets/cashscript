@@ -118,7 +118,7 @@ export async function compose(config: ComposeConfig): Promise<Composed> {
     const failure = failures.get(invariant.id);
     const verdict = failure
       ? (refutations.get(invariant.id) ?? fromFailure(failure, failures, invariant.id))
-      : judgeProved(control ?? { target: invariant.id, notes: [] }, blockers);
+      : judgeProved(control ?? { target: invariant.id, failed: 'positive control was not run', notes: [] }, blockers);
     results.push({
       ...common(invariant.id),
       kind: invariant.kind,
@@ -303,7 +303,7 @@ async function checkPropertyControls(decider: Decider, target: string, hypothese
   if (trigger.verdict === 'unsat') {
     return {
       target,
-      failed: 'vacuous: no transaction within the bound uses the token (no function that runs reads it)',
+      failed: 'vacuous: no transaction within the bound uses the token',
       notes: [],
     };
   }

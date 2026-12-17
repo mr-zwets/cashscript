@@ -79,6 +79,7 @@ export function seedSelector(index: number): SVal {
 
 /** A number as a minimal script number (little-endian sign-magnitude). */
 export function numToBytes(n: number): Uint8Array {
+  if (!Number.isSafeInteger(n)) throw new RangeError(`numToBytes requires a safe integer, got ${n}`);
   if (n === 0) return new Uint8Array();
   const out: number[] = [];
   let magnitude = Math.abs(n);

@@ -79,6 +79,8 @@ export interface VerificationResult {
   schemaVersion: number;
   kindsFile: string;
   bound: Bound;
+  /** True when queries were only emitted (`--emit-smt`) and nothing was decided. */
+  emittedOnly?: boolean;
   /** What was established, in one line. */
   summary: string;
   properties: PropertyResult[];
@@ -101,6 +103,7 @@ export interface VerificationResult {
 export const EXIT = { proved: 0, error: 1, counterexample: 2, unknown: 3 } as const;
 
 export function exitCode(result: VerificationResult): number {
+  if (result.emittedOnly) return EXIT.unknown;
   if (result.properties.some((property) => property.status === 'COUNTEREXAMPLE')) return EXIT.counterexample;
   if (result.properties.some((property) => property.status === 'UNKNOWN')) return EXIT.unknown;
   return EXIT.proved;

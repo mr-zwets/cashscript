@@ -5,10 +5,13 @@ import { getContext, newSolver, type Bool, type Z3 } from '../../src/engine/z3.j
 import { generateSpecification } from '../../src/kinds/generate.js';
 import { parseKinds, type SystemKinds, type TokenShape } from '../../src/kinds/kinds.js';
 import {
+  consumedTrigger,
+  consumedViolation,
   encodePredicate,
   invariantHypothesis,
   invariantViolation,
   isZeroMagnitude,
+  uniqueRefutation,
   type Polarity,
 } from '../../src/spec/encode.js';
 import type { StateInvariant } from '../../src/spec/spec.js';
@@ -253,5 +256,216 @@ describe('hypotheses and violations on a token the model knows only partly', () 
     const stolen = { ...longer, lockedBy: 'attacker' };
     expect(judge(kinds, stolen)).toBe(false);
     expect(await decide('output', stolen)).toBe(true);
+  });
+});
+
+describe('unique, paired, consumed and derived convention encodings', () => {
+  it('unique: uses under on inputs and over on outputs (sound under 2-byte prefix approximation)', async () => {
+    const kinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { sys: {} },
+        contracts: {
+          H: { source: 'H.cash', holds: { category: 'sys', capability: 'none', commitmentPrefix: '0102', unique: true } },
+        },
+      },
+      '/virtual/kinds.json',
+    );
+    const universe = makeUniverse(kinds);
+    const inv = generateSpecification(kinds).invariants.find((item) => item.kind === 'unique');
+    if (inv === undefined || inv.kind !== 'unique') throw new Error('expected unique invariant');
+
+    const longer: Concrete = { category: 'sys', capability: 'none', commitment: Uint8Array.of(1, 2, 9), lockedBy: 'H' };
+    // Hypothesis uses 'under': even two 3-byte inputs matching prefix '0102' are admitted (never over-constrains)
+    const txHyp = declareTx(z3, 2, 0);
+    const sHyp = newSolver(z3);
+    sHyp.add(...fix(txHyp.inputs[0], longer, universe), ...fix(txHyp.inputs[1], longer, universe));
+    sHyp.add(invariantHypothesis(z3, txHyp, inv, universe));
+    expect(await sHyp.check()).toBe('sat');
+
+    // Violation uses 'over' on outputs > 'under' on inputs: 1 output vs 0 inputs is a violation; 2 outputs is refutable
+    const txViol = declareTx(z3, 1, 2);
+    const sViol = newSolver(z3);
+    sViol.add(
+      z3.Not(txViol.inputs[0].present),
+      ...fix(txViol.outputs[0], longer, universe),
+      z3.Not(txViol.outputs[1].present),
+    );
+    sViol.add(invariantViolation(z3, txViol, inv, universe));
+    expect(await sViol.check()).toBe('sat');
+
+    const sRefute = newSolver(z3);
+    sRefute.add(...fix(txViol.outputs[0], longer, universe), ...fix(txViol.outputs[1], longer, universe));
+    sRefute.add(uniqueRefutation(z3, txViol, inv.matches, universe));
+    expect(await sRefute.check()).toBe('sat');
+
+    // Exact match: 1 input + 1 output does NOT violate unique
+    const exactKinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { sys: {} },
+        contracts: { H: { source: 'H.cash', holds: { category: 'sys', capability: 'mutable', unique: true } } },
+      },
+      '/virtual/kinds.json',
+    );
+    const exactUniverse = makeUniverse(exactKinds);
+    const exactInv = generateSpecification(exactKinds).invariants.find((item) => item.kind === 'unique')!;
+    const mut: Concrete = { category: 'sys', capability: 'mutable', commitment: new Uint8Array(), lockedBy: 'H' };
+    const txSame = declareTx(z3, 1, 1);
+    const sSame = newSolver(z3);
+    sSame.add(...fix(txSame.inputs[0], mut, exactUniverse), ...fix(txSame.outputs[0], mut, exactUniverse));
+    sSame.add(invariantViolation(z3, txSame, exactInv, exactUniverse));
+    expect(await sSame.check()).toBe('unsat');
+  });
+
+  it('paired: enforces companion at offset +1 and -1 on outputs and assumes it for adjacent inputs', async () => {
+    for (const offset of [1, -1] as const) {
+      const kinds = parseKinds(
+        {
+          schemaVersion: 1,
+          categories: { sys: {} },
+          contracts: {
+            Main: {
+              source: 'M.cash',
+              holds: { category: 'sys', capability: 'mutable' },
+              companion: { contract: 'Side', offset },
+            },
+            Side: { source: 'S.cash' },
+          },
+        },
+        '/virtual/kinds.json',
+      );
+      const universe = makeUniverse(kinds);
+      const inv = generateSpecification(kinds).invariants.find((item) => item.kind === 'paired');
+      if (inv === undefined || inv.kind !== 'paired') throw new Error('expected paired invariant');
+
+      const mainUtxo: Concrete = { category: 'sys', capability: 'mutable', commitment: new Uint8Array(), lockedBy: 'Main' };
+      const sideUtxo: Concrete = { category: null, capability: null, commitment: new Uint8Array(), lockedBy: 'Side' };
+      const badUtxo: Concrete = { category: null, capability: null, commitment: new Uint8Array(), lockedBy: 'attacker' };
+
+      // Output with companion at the right offset does not violate; wrong script at offset violates
+      const mainIdx = offset === 1 ? 0 : 1;
+      const sideIdx = offset === 1 ? 1 : 0;
+      const txOk = declareTx(z3, 0, 2);
+      const sOk = newSolver(z3);
+      sOk.add(...fix(txOk.outputs[mainIdx], mainUtxo, universe), ...fix(txOk.outputs[sideIdx], sideUtxo, universe));
+      sOk.add(invariantViolation(z3, txOk, inv, universe));
+      expect(await sOk.check()).toBe('unsat');
+
+      const sBad = newSolver(z3);
+      sBad.add(...fix(txOk.outputs[mainIdx], mainUtxo, universe), ...fix(txOk.outputs[sideIdx], badUtxo, universe));
+      sBad.add(invariantViolation(z3, txOk, inv, universe));
+      expect(await sBad.check()).toBe('sat');
+
+      // Adjacent inputs (same outpointTx, outpointIndex differing by offset): hypothesis requires companion script
+      const txIn = declareTx(z3, 2, 0);
+      const sInBad = newSolver(z3);
+      sInBad.add(
+        ...fix(txIn.inputs[0], mainUtxo, universe),
+        ...fix(txIn.inputs[1], badUtxo, universe),
+        txIn.inputs[0].outpointTx.eq(0),
+        txIn.inputs[1].outpointTx.eq(0),
+        txIn.inputs[0].outpointIndex.eq(1),
+        txIn.inputs[1].outpointIndex.eq(1 + offset),
+        invariantHypothesis(z3, txIn, inv, universe),
+      );
+      expect(await sInBad.check()).toBe('unsat');
+    }
+  });
+
+  it('consumed: detects survival when triggered (spent or read) and allows burn', async () => {
+    const kinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { sys: {} },
+        contracts: {
+          Holder: { source: 'H.cash', holds: { category: 'sys', capability: 'none', singleUse: true } },
+        },
+        userTokens: {
+          proof: { category: 'sys', capability: 'none', commitment: '01', use: 'singleUse' },
+        },
+      },
+      '/virtual/kinds.json',
+    );
+    const universe = makeUniverse(kinds);
+    const props = generateSpecification(kinds).properties;
+    const spentProp = props.find((p) => p.trigger.kind === 'spent')!;
+    const readProp = props.find((p) => p.trigger.kind === 'read')!;
+
+    const proofIn: Concrete = { category: 'sys', capability: 'none', commitment: Uint8Array.of(1), lockedBy: 'Holder' };
+    const proofAttacker: Concrete = {
+      category: 'sys',
+      capability: 'none',
+      commitment: Uint8Array.of(1),
+      lockedBy: 'attacker',
+    };
+    const proofBurn: Concrete = { category: 'sys', capability: 'none', commitment: Uint8Array.of(1), lockedBy: 'burn' };
+
+    const tx = declareTx(z3, 1, 1);
+    const sSurvive = newSolver(z3);
+    sSurvive.add(...fix(tx.inputs[0], proofIn, universe), ...fix(tx.outputs[0], proofAttacker, universe));
+    sSurvive.add(consumedViolation(z3, tx, spentProp, universe, () => z3.Bool.val(false)));
+    expect(await sSurvive.check()).toBe('sat');
+
+    const sBurn = newSolver(z3);
+    sBurn.add(...fix(tx.inputs[0], proofIn, universe), ...fix(tx.outputs[0], proofBurn, universe));
+    sBurn.add(consumedViolation(z3, tx, spentProp, universe, () => z3.Bool.val(false)));
+    expect(await sBurn.check()).toBe('unsat');
+
+    // Read trigger requires readsInput(0) == true
+    const sUnread = newSolver(z3);
+    sUnread.add(
+      ...fix(tx.inputs[0], proofIn, universe),
+      consumedTrigger(z3, tx, readProp, universe, () => z3.Bool.val(false)),
+    );
+    expect(await sUnread.check()).toBe('unsat');
+    const sRead = newSolver(z3);
+    sRead.add(
+      ...fix(tx.inputs[0], proofIn, universe),
+      consumedTrigger(z3, tx, readProp, universe, () => z3.Bool.val(true)),
+    );
+    expect(await sRead.check()).toBe('sat');
+  });
+
+  it('derived holder-shape and identity conventions on closed categories satisfy under => judge => over', async () => {
+    const kinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { sys: { closed: true } },
+        contracts: {
+          FnA: { source: 'A.cash', holds: { category: 'sys', capability: 'none', commitment: '01' } },
+          FnB: { source: 'B.cash', holds: { category: 'sys', capability: 'none', commitment: '02' } },
+          State: { source: 'S.cash', holds: { category: 'sys', capability: 'mutable', commitmentPrefix: '00' } },
+        },
+        userTokens: {
+          longReceipt: { category: 'sys', capability: 'none', commitmentMinLength: 2 },
+        },
+      },
+      '/virtual/kinds.json',
+    );
+    const universe = makeUniverse(kinds);
+    const derived = generateSpecification(kinds).invariants.filter(
+      (item): item is StateInvariant => item.role === 'derived' && item.kind !== 'unique' && item.kind !== 'paired',
+    );
+    expect(derived.map((item) => item.id).sort()).toEqual(['holder-shape:sys', 'identity:sys:1']);
+
+    const samples: Concrete[] = [
+      { category: 'sys', capability: 'none', commitment: Uint8Array.of(1), lockedBy: 'FnA' },
+      { category: 'sys', capability: 'none', commitment: Uint8Array.of(1), lockedBy: 'FnB' },
+      { category: 'sys', capability: 'none', commitment: Uint8Array.of(3), lockedBy: 'FnA' },
+      { category: 'sys', capability: 'none', commitment: Uint8Array.of(1, 2), lockedBy: 'FnA' },
+      { category: 'sys', capability: 'mutable', commitment: Uint8Array.of(0, 9), lockedBy: 'State' },
+      { category: 'sys', capability: 'mutable', commitment: Uint8Array.of(1, 9), lockedBy: 'State' },
+      { category: 'sys', capability: 'none', commitment: Uint8Array.of(1), lockedBy: 'burn' },
+    ];
+    for (const utxo of samples) {
+      const fine = judge(kinds, utxo);
+      const under = await holdsAll(derived, utxo, 'under', universe);
+      const over = await holdsAll(derived, utxo, 'over', universe);
+      if (fine) expect(over).toBe(true);
+      if (!over) expect(fine).toBe(false);
+      // derived conventions are implied by placement && closure, so whenever judge is true, over must be true
+      expect(under && !over).toBe(false);
+    }
   });
 });

@@ -29,6 +29,8 @@ export interface VerifyOptions {
   smtDir?: string;
   /** Native z3 processes at a time. */
   concurrency?: number;
+  /** Allow importing `.js`/`.mjs`/`.cjs` artifact modules (executes code). Disabled by default. */
+  allowJsArtifacts?: boolean;
   generator?: GeneratorOptions;
 }
 
@@ -44,7 +46,7 @@ export async function verifyKinds(kinds: SystemKinds, options: VerifyOptions = {
   const bound = checkBound(options);
   const spec = generateSpecification(kinds, options.generator);
   const universe = makeUniverse(kinds);
-  const contracts = await loadContracts(kinds, universe);
+  const contracts = await loadContracts(kinds, universe, { allowJsArtifacts: options.allowJsArtifacts });
   const z3 = await getContext();
   const built = buildSystem(z3, {
     nInputs: bound.inputs,
@@ -64,9 +66,9 @@ export async function verifyKinds(kinds: SystemKinds, options: VerifyOptions = {
     contract.artifact.abi.map((fn) => ({
       name: `${contract.name}.${fn.name}`,
       declaresToken: (kinds.contracts.get(contract.name)?.holds ?? []).some((shape) => shape.capability !== 'fungible'),
-      ...(kinds.contracts.get(contract.name)?.excludeFunctions[fn.name] === undefined
-        ? {}
-        : { excluded: `trusted never to run: ${kinds.contracts.get(contract.name)?.excludeFunctions[fn.name]}` }),
+      ...(Object.hasOwn(kinds.contracts.get(contract.name)?.excludeFunctions ?? {}, fn.name)
+        ? { excluded: `trusted never to run: ${kinds.contracts.get(contract.name)?.excludeFunctions[fn.name]}` }
+        : {}),
     })),
   );
   const composed = await compose({ spec, bound, functions, decider, emitOnly: options.emitSmt !== undefined });
@@ -78,6 +80,7 @@ export async function verifyKinds(kinds: SystemKinds, options: VerifyOptions = {
     schemaVersion: RESULT_SCHEMA_VERSION,
     kindsFile: kinds.file,
     bound,
+    ...(options.emitSmt === undefined ? {} : { emittedOnly: true }),
     summary: summaryLine(composed.properties, bound, spec, options.emitSmt),
     properties: composed.properties,
     inductiveInvariants: composed.inductive,
@@ -103,6 +106,9 @@ function checkBound(options: VerifyOptions): Bound {
   }
   if (options.timeoutSeconds !== undefined && (!Number.isInteger(options.timeoutSeconds) || options.timeoutSeconds < 1)) {
     throw new VerifyOptionError('--timeout: a whole number of seconds');
+  }
+  if (options.concurrency !== undefined && (!Number.isInteger(options.concurrency) || options.concurrency < 1)) {
+    throw new VerifyOptionError('concurrency: a positive integer');
   }
   return bound;
 }

@@ -27,10 +27,13 @@ locks are outside it.
 ```bash
 export Z3_BIN=/path/to/z3                     # a native z3, 4.12 or later (tested with 5.1.0)
 cashcheck verify system.kinds.json            # text: the system line, then each property
-cashcheck verify system.kinds.json --json     # JSON, schemaVersion 1
+cashcheck verify system.kinds.json --json     # JSON, schemaVersion 1 (unstable while private/experimental)
 cashcheck verify system.kinds.json --inputs 6 --outputs 8 --timeout 120
 cashcheck verify system.kinds.json --emit-smt queries/   # write the .smt2 queries, decide nothing
 ```
+
+Only `.json` compiled artifacts are loaded by default; importing `.js`/`.mjs` artifact modules requires explicitly passing
+`--allow-js-artifacts` (or `allowJsArtifacts: true`).
 
 `cashcheck` is the CLI of `@cashscript/analysis`; it loads this package only for `verify`. Exit codes: 0 every
 property PROVED, 2 a COUNTEREXAMPLE, 3 an UNKNOWN (always with `--emit-smt`), 1 for errors (usage, an invalid
@@ -107,7 +110,7 @@ statuses are in `test/corpus/expected.json`; the corpus suite fails when one cha
 
 ```bash
 pnpm test                      # unit, generator, composition, oracle tests (no native z3 needed); about a minute
-Z3_BIN=... pnpm test           # plus the solver smoke suite (8 tests on corpus systems, about 20 s)
+Z3_BIN=... pnpm test           # plus the solver smoke suite (7 tests on corpus systems, about 20 s)
 Z3_BIN=... pnpm test:corpus    # the whole corpus, judged by the VM, with replay of counterexamples
 Z3_BIN=... VERIFY_EXAMPLE=1 pnpm vitest run examples   # the worked example below
 Z3_BIN=... pnpm mutants        # the mutation run over generator, encoding and composition

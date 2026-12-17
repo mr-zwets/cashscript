@@ -89,6 +89,7 @@ function encodeCommitment(z3: Z3, utxo: Utxo, pattern: CommitmentPattern | undef
   if (pattern.minLength !== undefined) return utxo.commitmentLength.ge(pattern.minLength);
   if (pattern.exact !== undefined) return exactCommitment(z3, utxo, hexToBytes(pattern.exact), polarity);
   const prefix = hexToBytes(pattern.prefix ?? '');
+  if (prefix.length === 0) return z3.Bool.val(true);
   // a one-byte prefix is exactly "non-empty with that first byte"; a longer one is known only by its first byte, and
   // under-approximated by the commitment being exactly the prefix
   if (prefix.length === 1 || polarity === 'over') {

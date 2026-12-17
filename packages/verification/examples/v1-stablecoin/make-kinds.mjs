@@ -2,6 +2,7 @@
 // Writes the two kinds files of the worked example (the published v1 system, and the same with every price thread on
 // PriceContractGuarded). Run once with node; the kinds files are checked in.
 import fs from 'node:fs';
+import path from 'node:path';
 const A = (file) => `@paryonusd/contracts/dist/artifacts/${file}.js`;
 const fn = (file, commitment, category, parameters = {}) => ({ artifact: A(file), parameters, holds: { category, capability: 'none', commitment } });
 const system = (price, priceFile) => ({
@@ -76,5 +77,11 @@ const system = (price, priceFile) => ({
     },
   },
 });
-fs.writeFileSync('published.kinds.json', `${JSON.stringify(system('PriceContract', 'PriceContract'), null, 2)}\n`);
-fs.writeFileSync('guarded.kinds.json', `${JSON.stringify(system('PriceContractGuarded', 'PriceContractGuarded'), null, 2)}\n`);
+fs.writeFileSync(
+  path.join(import.meta.dirname, 'published.kinds.json'),
+  `${JSON.stringify(system('PriceContract', 'PriceContract'), null, 2)}\n`,
+);
+fs.writeFileSync(
+  path.join(import.meta.dirname, 'guarded.kinds.json'),
+  `${JSON.stringify(system('PriceContractGuarded', 'PriceContractGuarded'), null, 2)}\n`,
+);

@@ -19,6 +19,7 @@ export interface VerifyCliOptions {
   timeout?: number;
   json?: boolean;
   emitSmt?: string;
+  allowJsArtifacts?: boolean;
 }
 
 /** The outcome of `cashcheck verify`: the text to print and the exit code. */
@@ -58,6 +59,7 @@ export async function runVerify(
       ...(options.z3 === undefined ? {} : { z3: options.z3 }),
       ...(options.timeout === undefined ? {} : { timeoutSeconds: options.timeout }),
       ...(options.emitSmt === undefined ? {} : { emitSmt: options.emitSmt }),
+      ...(options.allowJsArtifacts === true ? { allowJsArtifacts: true } : {}),
     });
     const out = options.json ? `${JSON.stringify(result, null, 2)}\n` : module.renderText(result);
     return { out, err: '', code: module.exitCode(result) };

@@ -13,9 +13,19 @@
 // runs one as relying on it.
 
 import { consensusRules } from '../consensus.js';
-import { Script, declareTx, type SymbolicTx } from '../model.js';
+import { MAX_CATEGORY, MAX_SCRIPT, Script, declareTx, type SymbolicTx } from '../model.js';
 import { all, any, type Bool, type Num, type Z3 } from '../z3.js';
-import { ARG, argOfLength, interpret, seedSelector, type InterpretStats, type Path, type SVal } from './interpreter.js';
+import { GENESIS_BASE } from './capability.js';
+import {
+  ARG,
+  argOfLength,
+  interpret,
+  seedSelector,
+  type InterpretOptions,
+  type InterpretStats,
+  type Path,
+  type SVal,
+} from './interpreter.js';
 import { Op, asmToScript, inlineFunctions, type Script as ScriptOps } from './script.js';
 
 /** The part of a CashScript artifact the build consumes. */
@@ -105,6 +115,7 @@ export interface BuiltSystem {
 }
 
 export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
+  validateBuildConfig(config);
   const tx = declareTx(z3, config.nInputs, config.nOutputs);
   const started = Date.now();
   const sites: FunctionSite[] = [];
@@ -116,11 +127,17 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   let totalPaths = 0;
 
   for (const contract of config.contracts) {
-    const code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+    let code: ScriptOps | undefined;
+    let inlineError: string | undefined;
+    try {
+      code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+    } catch (error) {
+      inlineError = (error as Error).message;
+    }
     for (let index = 0; index < config.nInputs; index += 1) {
       const selectors: Bool[] = [];
       for (const abiIndex of contract.abiIndices) {
-        const site = buildSite(z3, tx, config, contract, code, abiIndex, index);
+        const site = buildSite(z3, tx, config, contract, code, inlineError, abiIndex, index);
         maxOutputIndex = Math.max(maxOutputIndex, site.maxOutputIndex);
         if (site.cut) cutSites.push(site.cut);
         definitions.push(...site.definitions);
@@ -169,6 +186,37 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   };
 }
 
+function validateBuildConfig(config: BuildConfig): void {
+  const maxInputs = MAX_CATEGORY - GENESIS_BASE + 1;
+  if (!Number.isInteger(config.nInputs) || config.nInputs < 1 || config.nInputs > maxInputs) {
+    throw new RangeError(`nInputs must be an integer from 1 to ${maxInputs}, got ${config.nInputs}`);
+  }
+  if (!Number.isInteger(config.nOutputs) || config.nOutputs < 1) {
+    throw new RangeError(`nOutputs must be a positive integer, got ${config.nOutputs}`);
+  }
+  for (const category of config.categories) {
+    if (!Number.isInteger(category) || category < 1 || category >= GENESIS_BASE) {
+      throw new RangeError(`declared category id ${category} must be in 1..${GENESIS_BASE - 1}`);
+    }
+  }
+  const seenScripts = new Set<number>();
+  for (const contract of config.contracts) {
+    if (
+      !Number.isInteger(contract.scriptId) ||
+      contract.scriptId < Script.FIRST_CONTRACT ||
+      contract.scriptId > MAX_SCRIPT
+    ) {
+      throw new RangeError(
+        `scriptId ${contract.scriptId} for ${contract.name} must be in ${Script.FIRST_CONTRACT}..${MAX_SCRIPT}`,
+      );
+    }
+    if (seenScripts.has(contract.scriptId)) {
+      throw new RangeError(`duplicate scriptId ${contract.scriptId} for ${contract.name}`);
+    }
+    seenScripts.add(contract.scriptId);
+  }
+}
+
 interface SiteBuild {
   site: FunctionSite;
   definitions: Bool[];
@@ -181,7 +229,8 @@ function buildSite(
   tx: SymbolicTx,
   config: BuildConfig,
   contract: SystemContract,
-  code: ScriptOps,
+  code: ScriptOps | undefined,
+  inlineError: string | undefined,
   abiIndex: number,
   index: number,
 ): SiteBuild {
@@ -203,11 +252,16 @@ function buildSite(
   const stats: InterpretStats = { maxOutputIndex: -1 };
   let paths: Path[];
   let havoc: string | undefined;
-  try {
-    paths = interpretSite(z3, tx, config, contract, code, abiIndex, index, args, stats);
-  } catch (error) {
-    havoc = (error as Error).message;
+  if (code === undefined) {
+    havoc = inlineError ?? 'failed to inline contract functions';
     paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
+  } else {
+    try {
+      paths = interpretSite(z3, tx, config, contract, code, abiIndex, index, args, stats);
+    } catch (error) {
+      havoc = (error as Error).message;
+      paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
+    }
   }
   const cut =
     stats.beyondCapacity === undefined
@@ -260,39 +314,54 @@ function interpretSite(
   args: { len: Num; val: Num }[],
   stats: InterpretStats,
 ): Path[] {
-  const options = {
+  const makeOptions = (attemptStats: InterpretStats): InterpretOptions => ({
     activeIndex: index,
     initialStack: initialStackFor(contract, abiIndex, args),
-    stats,
+    stats: attemptStats,
     trackReads: config.trackReads === true,
     ...(contract.literals ? { literals: contract.literals } : {}),
     maxPaths: contract.maxPaths ?? config.maxPathsPerFunction ?? 4096,
-  };
+  });
   // Run once per count the capacity allows (inputs: the active index needs at least index + 1): exact, as the counts
-  // are exclusive and exhaustive. Tried in order, each only when the plainer run cannot resolve an index.
+  // are exclusive and exhaustive. Tried in order, each only when the plainer run cannot resolve an index or loop bound.
   const inputCounts = Array.from({ length: config.nInputs - index }, (_unused, k) => index + k + 1);
   const outputCounts = Array.from({ length: config.nOutputs + 1 }, (_unused, k) => k);
-  const strategies: (() => Path[])[] = [() => interpret(z3, tx, code, options)];
+  const strategies: ((attemptStats: InterpretStats) => Path[])[] = [
+    (attemptStats) => interpret(z3, tx, code, makeOptions(attemptStats)),
+  ];
   if (code.includes(Op.OP_TXINPUTCOUNT)) {
-    strategies.push(() => inputCounts.flatMap((inputCount) => interpret(z3, tx, code, { ...options, inputCount })));
+    strategies.push((attemptStats) =>
+      inputCounts.flatMap((inputCount) => interpret(z3, tx, code, { ...makeOptions(attemptStats), inputCount })),
+    );
   }
   if (code.includes(Op.OP_TXOUTPUTCOUNT)) {
-    strategies.push(() => outputCounts.flatMap((outputCount) => interpret(z3, tx, code, { ...options, outputCount })));
+    strategies.push((attemptStats) =>
+      outputCounts.flatMap((outputCount) => interpret(z3, tx, code, { ...makeOptions(attemptStats), outputCount })),
+    );
   }
   if (code.includes(Op.OP_TXINPUTCOUNT) && code.includes(Op.OP_TXOUTPUTCOUNT)) {
-    strategies.push(() =>
+    strategies.push((attemptStats) =>
       inputCounts.flatMap((inputCount) =>
-        outputCounts.flatMap((outputCount) => interpret(z3, tx, code, { ...options, inputCount, outputCount })),
+        outputCounts.flatMap((outputCount) =>
+          interpret(z3, tx, code, { ...makeOptions(attemptStats), inputCount, outputCount }),
+        ),
       ),
     );
   }
   let failure: unknown;
   for (const strategy of strategies) {
+    const attemptStats: InterpretStats = { maxOutputIndex: -1 };
     try {
-      return strategy();
+      const result = strategy(attemptStats);
+      stats.maxOutputIndex = attemptStats.maxOutputIndex;
+      if (attemptStats.outputReads !== undefined) stats.outputReads = attemptStats.outputReads;
+      if (attemptStats.beyondCapacity !== undefined) stats.beyondCapacity = attemptStats.beyondCapacity;
+      return result;
     } catch (error) {
       failure ??= error;
-      if (!/cannot resolve index from (count|num)|symbolic index/.test((error as Error).message)) throw error;
+      if (!/cannot resolve index from (count|num)|symbolic index|loop fuel exhausted/.test((error as Error).message)) {
+        throw error;
+      }
     }
   }
   throw failure;

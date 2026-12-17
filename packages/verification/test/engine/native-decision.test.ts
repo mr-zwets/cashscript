@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { decideNative, interpretOutcome, parseModel, probeZ3, readVerdict } from '../../src/engine/z3.js';
+import { decideNative, interpretOutcome, parseModel, probeZ3, readVerdict, writeQuery } from '../../src/engine/z3.js';
 
 // The native decision procedure must fail loudly, never quietly. Every proof is an expected `unsat`, so a decision
 // that answered "unsat" when z3 did not run (a timeout, a kill, a malformed query, a missing or wrong binary) would
@@ -30,6 +30,11 @@ describe('reading a z3 run', () => {
       { stdout: 'sat\n(\n  (define-fun x () Int 1)\n', exitCode: 1, killed: false },
     ],
     ['a killed process, even after printing unsat', { stdout: 'unsat\n', exitCode: null, killed: true }],
+    [
+      'a signalled process (OOM SIGKILL), even after printing unsat',
+      { stdout: 'unsat\n', exitCode: null, signal: 'SIGKILL', killed: false },
+    ],
+    ['unsat with an unexpected exit code (2)', { stdout: 'unsat\n', exitCode: 2, killed: false }],
     ['a binary that does not start', { stdout: '', exitCode: null, killed: false, spawnError: 'ENOENT (z3)' }],
     ['z3 answering unknown', { stdout: 'unknown\n', exitCode: 0, killed: false }],
     ['z3 giving up at its time limit', { stdout: 'timeout\n', exitCode: 0, killed: false }],
@@ -58,6 +63,9 @@ describe('reading a z3 run', () => {
 // Stub solvers run through node: each prints something and exits with some code
 describe('decideNative with misbehaving solvers', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-stub-'));
+  afterAll(() => {
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   const stub = (name: string, body: string): string[] => {
     const file = path.join(directory, `${name}.cjs`);
     fs.writeFileSync(file, body);
@@ -91,6 +99,32 @@ describe('decideNative with misbehaving solvers', () => {
     expect((await run(stub('unsat', 'console.log("unsat")'))).verdict).toBe('unsat');
     const sat = await run(stub('sat', 'console.log("sat\\n(\\n  (define-fun x () Int 1)\\n)")'));
     expect(sat.verdict === 'sat' && sat.model.get('x')).toBe('1');
+  });
+  it('cleans up temporary query files and omits file when smtDir is not passed', async () => {
+    const decision = await decideNative(QUERY, 'ephemeral', {
+      bin: process.execPath,
+      prefixArgs: stub('ephemeral-unsat', 'console.log("unsat")'),
+      timeoutMs: 20_000,
+    });
+    expect(decision.verdict).toBe('unsat');
+    expect(decision.file).toBeUndefined();
+  });
+  it('writeQuery caps very long labels so 128-byte commitment IDs do not hit ENAMETOOLONG', () => {
+    const longLabel = `unique:Contract:${'ab'.repeat(160)}`;
+    const file = writeQuery(QUERY, longLabel, directory);
+    expect(path.basename(file).length).toBeLessThan(200);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+  it.skipIf(process.platform === 'win32')('probeZ3 rejects versions below 4.12 and non-zero exits', async () => {
+    const oldBin = path.join(directory, 'old-z3.sh');
+    fs.writeFileSync(oldBin, '#!/bin/sh\necho "Z3 version 4.11.2 - 64 bit"\n', { mode: 0o755 });
+    expect(await probeZ3({ bin: oldBin })).toBeNull();
+    const okBin = path.join(directory, 'ok-z3.sh');
+    fs.writeFileSync(okBin, '#!/bin/sh\necho "Z3 version 4.12.0 - 64 bit"\n', { mode: 0o755 });
+    expect(await probeZ3({ bin: okBin })).toBe('Z3 version 4.12.0 - 64 bit');
+    const failBin = path.join(directory, 'fail-z3.sh');
+    fs.writeFileSync(failBin, '#!/bin/sh\necho "Z3 version 5.1.0"\nexit 1\n', { mode: 0o755 });
+    expect(await probeZ3({ bin: failBin })).toBeNull();
   });
 });
 

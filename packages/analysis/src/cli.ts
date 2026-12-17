@@ -98,6 +98,7 @@ function parseCli(argv: string[], output: CliOutput, asyncAllowed: boolean): { c
     .option('--timeout <s>', 'limit per solver query in seconds (default 300)', integer)
     .option('--json', 'output JSON instead of text')
     .option('--emit-smt <dir>', 'write the SMT-LIB queries to <dir> without running a solver')
+    .option('--allow-js-artifacts', 'allow importing JS artifact modules (executes module code)')
     .action((kinds: string, opts: VerifyCliOptions) => {
       if (!asyncAllowed) {
         output.err('verify runs a solver and is asynchronous: call runCliAsync\n');

@@ -156,10 +156,12 @@ interface Collectors {
 
 function classifyHolding(path: string, shape: TokenShape, contract: string, out: Collectors): void {
   if (shape.capability === 'fungible') {
+    const extras = [shape.unique ? 'unique' : '', shape.singleUse ? 'singleUse' : ''].filter(Boolean);
+    const suffix = extras.length > 0 ? ` (including ${extras.join(' and ')})` : '';
     out.unsupported.push({
       declaration: path,
       kind: 'property',
-      reason: 'where fungible tokens sit is not verified (token amounts are not modelled)',
+      reason: `where fungible tokens sit is not verified${suffix} (token amounts are not modelled)`,
     });
     out.add(path, 'unsupported', []);
     return;
@@ -168,26 +170,30 @@ function classifyHolding(path: string, shape: TokenShape, contract: string, out:
   const becomes = [`placement:${shape.category}`];
   if (shape.unique) {
     const id = `unique:${contract}:${describePattern(pattern)}`;
-    out.invariants.push({
-      id,
-      kind: 'unique',
-      role: 'declared',
-      statement: `at most one UTXO of ${contract} holds ${describePattern(pattern)}: no transaction creates more of them than it spends`,
-      sources: [`${path}.unique`],
-      matches: and(on(contract), token(pattern)),
-    });
+    if (!out.invariants.some((existing) => existing.id === id)) {
+      out.invariants.push({
+        id,
+        kind: 'unique',
+        role: 'declared',
+        statement: `at most one UTXO of ${contract} holds ${describePattern(pattern)}: no transaction creates more of them than it spends`,
+        sources: [`${path}.unique`],
+        matches: and(on(contract), token(pattern)),
+      });
+    }
     becomes.push(id);
   }
   if (shape.singleUse) {
     const id = `consumed:${contract}:${describePattern(pattern)}`;
-    out.properties.push({
-      id,
-      kind: 'consumed',
-      statement: `the single-use ${describePattern(pattern)} held by ${contract} does not survive a transaction that spends it`,
-      sources: [`${path}.singleUse`],
-      token: pattern,
-      trigger: { kind: 'spent', contract },
-    });
+    if (!out.properties.some((existing) => existing.id === id)) {
+      out.properties.push({
+        id,
+        kind: 'consumed',
+        statement: `the single-use ${describePattern(pattern)} held by ${contract} does not survive a transaction that spends it`,
+        sources: [`${path}.singleUse`],
+        token: pattern,
+        trigger: { kind: 'spent', contract },
+      });
+    }
     becomes.push(id);
   }
   out.add(path, becomes.some((id) => id.startsWith('consumed:')) ? 'property' : 'invariant', becomes);
@@ -195,8 +201,11 @@ function classifyHolding(path: string, shape: TokenShape, contract: string, out:
 
 function classifyUserToken(path: string, name: string, shape: TokenShape, out: Collectors): void {
   if (shape.capability === 'fungible') {
-    if (shape.singleUse) {
-      out.unsupported.push({ declaration: path, kind: 'property', reason: 'single use of fungible tokens is not verified' });
+    const reasons: string[] = [];
+    if (shape.singleUse) reasons.push('single use of fungible tokens is not verified');
+    if (shape.unique) reasons.push('uniqueness of fungible tokens is not verified');
+    if (reasons.length > 0) {
+      out.unsupported.push({ declaration: path, kind: 'property', reason: reasons.join('; ') });
       out.add(path, 'unsupported', []);
     } else out.add(path, 'definition', []);
     return;
@@ -253,7 +262,7 @@ function globalAssumptions(): Assumption[] {
       id: 'base-case',
       statement:
         'where verification starts (genesis, or today), every UTXO satisfies the declared state invariants ' +
-        '(placement, closure, companions)',
+        '(placement, closure, unique, companions)',
       sources: ['contracts.*.holds', 'categories.*.closed', 'contracts.*.companion', 'userTokens'],
     },
   ];
