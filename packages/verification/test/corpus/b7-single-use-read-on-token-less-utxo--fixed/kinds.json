@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {},
+    "proof": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "V": {
+      "source": "V.cash",
+      "parameters": {
+        "proofCat": "category:proof"
+      },
+      "holds": {
+        "category": "system",
+        "capability": "mutable"
+      }
+    }
+  },
+  "userTokens": {
+    "proofToken": {
+      "category": "proof",
+      "capability": "none",
+      "use": "singleUse"
+    }
+  }
+}

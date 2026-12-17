@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "dao": {},
+    "vote": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "Dao": {
+      "source": "Dao.cash",
+      "parameters": {
+        "voteCategory": "category:vote"
+      },
+      "holds": {
+        "category": "dao",
+        "capability": "mutable"
+      }
+    }
+  },
+  "userTokens": {
+    "voteToken": {
+      "category": "vote",
+      "capability": "none",
+      "use": "singleUse"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+// Minting NFT. Mints one item per transaction: an immutable NFT with commitment 0xaa + recipient.
+contract Minter(bytes32 category) {
+    function mint(bytes20 recipient) {
+        require(this.activeInputIndex == 0);
+        require(tx.inputs[0].tokenCategory == category + 0x02);
+
+        // The minter is recreated at output 0
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        // LEAK: only the category id is kept, not the capability
+        require(tx.outputs[0].tokenCategory.split(32)[0] == category);
+
+        // Output 1: the item, for the recipient
+        require(tx.outputs[1].lockingBytecode == new LockingBytecodeP2PKH(recipient));
+        // LEAK: the item is checked by its category id only, so it can be a minting or mutable NFT
+        require(tx.outputs[1].tokenCategory.split(32)[0] == category);
+        require(tx.outputs[1].nftCommitment == 0xaa + recipient);
+
+        // The remaining outputs carry no token
+        for (int i = 2; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory == 0x);
+        }
+    }
+}

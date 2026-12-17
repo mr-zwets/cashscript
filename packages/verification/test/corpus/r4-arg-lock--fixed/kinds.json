@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "item": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Vault": {
+      "source": "Vault.cash",
+      "holds": {
+        "category": "item",
+        "capability": "minting",
+        "unique": true
+      }
+    }
+  },
+  "userTokens": {
+    "Item": {
+      "category": "item",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

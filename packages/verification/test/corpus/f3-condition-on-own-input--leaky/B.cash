@@ -1,0 +1,12 @@
+contract B(bytes pad) {
+    function g() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+        require(pad.length >= 0);
+        if (!(tx.inputs[this.activeInputIndex].value == 12345)) {
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == tx.inputs[1].tokenCategory);
+        }
+    }
+}

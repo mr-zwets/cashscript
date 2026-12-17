@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "coll": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "parameters": {
+        "category": "category:coll"
+      },
+      "holds": {
+        "category": "coll",
+        "capability": "minting",
+        "commitment": ""
+      }
+    }
+  },
+  "userTokens": {
+    "collectible": {
+      "category": "coll",
+      "capability": "none",
+      "commitmentLength": 2,
+      "use": "role"
+    }
+  }
+}

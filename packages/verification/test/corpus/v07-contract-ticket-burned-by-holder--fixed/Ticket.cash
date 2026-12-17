@@ -1,0 +1,8 @@
+contract Ticket() {
+    function use() {
+        require(this.activeInputIndex == 1);
+        require(tx.outputs.length == 2);
+        require(tx.outputs[0].tokenCategory != tx.inputs[1].tokenCategory);
+        require(tx.outputs[1].tokenCategory == 0x);
+    }
+}

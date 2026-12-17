@@ -1,0 +1,3 @@
+contract T() { function spend() { require(this.activeInputIndex == 0); if (tx.outputs[1].tokenCategory == 0x) { require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+ require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); } if (tx.outputs[2].tokenCategory != 0x) { require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+ require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); } } }

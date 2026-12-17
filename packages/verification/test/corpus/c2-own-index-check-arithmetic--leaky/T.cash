@@ -1,0 +1,2 @@
+contract T() { function spend() { require((this.activeInputIndex - 4 - 4) * this.activeInputIndex >= 0); require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+ require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); require(tx.outputs[this.activeInputIndex + 2].value >= 0); } }

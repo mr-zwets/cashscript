@@ -1,0 +1,11 @@
+contract Fn(bytes32 category) {
+    function execute() {
+        require(this.activeInputIndex == 1);
+        bytes cat, bytes cap = tx.inputs[0].tokenCategory.split(32);
+        require(cat == category);
+        require(cap == 0x01);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == tx.inputs[1].tokenCategory);
+        require(tx.outputs[1].nftCommitment == 0x01);
+    }
+}

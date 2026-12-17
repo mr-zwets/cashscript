@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "M": {
+      "source": "M.cash",
+      "parameters": {
+        "cat": "category:sys"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "minting"
+      }
+    }
+  }
+}

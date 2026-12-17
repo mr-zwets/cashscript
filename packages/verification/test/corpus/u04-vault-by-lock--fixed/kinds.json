@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "vault": {},
+    "role": {}
+  },
+  "contracts": {
+    "Deposit": {
+      "source": "Deposit.cash",
+      "parameters": {
+        "vaultCategory": "category:vault"
+      }
+    },
+    "Withdraw": {
+      "source": "Withdraw.cash",
+      "parameters": {
+        "vaultCategory": "category:vault",
+        "roleCategory": "category:role"
+      }
+    },
+    "Vault": {
+      "source": "Vault.cash",
+      "parameters": {
+        "depositLock": "lockingBytecode:Deposit",
+        "withdrawLock": "lockingBytecode:Withdraw"
+      },
+      "holds": {
+        "category": "vault",
+        "capability": "mutable"
+      }
+    }
+  },
+  "userTokens": {
+    "keeperRole": {
+      "category": "role",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

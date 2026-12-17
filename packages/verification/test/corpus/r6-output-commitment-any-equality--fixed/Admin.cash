@@ -1,0 +1,11 @@
+pragma cashscript ^0.14.0;
+
+// Holds a mutable NFT of the system category whose commitment is 0xbb + admin key
+contract Admin() {
+    function rotate(bytes newKey) {
+        int k = this.activeInputIndex;
+        require(tx.outputs[k].lockingBytecode == tx.inputs[k].lockingBytecode);
+        require(tx.outputs[k].tokenCategory == tx.inputs[k].tokenCategory);
+        require(tx.outputs[k].nftCommitment == 0xbb + newKey);
+    }
+}

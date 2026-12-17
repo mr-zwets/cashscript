@@ -1,0 +1,11 @@
+contract M(bytes32 cat, bytes dLock) { function mint() {
+  require(this.activeInputIndex == 0);
+  require(tx.outputs.length == 3);
+  require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+ require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+ require(tx.outputs[0].nftCommitment == tx.inputs[this.activeInputIndex].nftCommitment);
+  require(tx.outputs[1].lockingBytecode == dLock);
+  require(tx.outputs[1].tokenCategory == cat);
+  require(tx.outputs[1].nftCommitment == 0x01);
+  require(tx.outputs[2].tokenCategory.split(32)[1] == 0x); require(tx.outputs[2].nftCommitment == 0xff);
+} }

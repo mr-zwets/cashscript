@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {}
+  },
+  "contracts": {
+    "Fn": {
+      "source": "Fn.cash",
+      "parameters": {
+        "cat": "category:system"
+      },
+      "holds": {
+        "category": "system",
+        "capability": "none",
+        "commitment": "01"
+      }
+    }
+  }
+}

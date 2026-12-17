@@ -1,0 +1,17 @@
+contract Core() {
+    function execute() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.inputs[1].tokenCategory == category);
+        require(tx.outputs.length <= 4);
+        require(tx.outputs[1].tokenCategory == category);
+        if (tx.outputs.length > 2) {
+            require(tx.outputs[2].tokenCategory == 0x);
+        }
+        if (tx.outputs.length > 3) {
+            require(tx.outputs[3].tokenCategory == 0x);
+        }
+    }
+}

@@ -1,0 +1,7 @@
+contract Reg() {
+    function g() {
+        require(this.activeInputIndex == 2);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+    }
+}

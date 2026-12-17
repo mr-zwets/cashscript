@@ -1,0 +1,9 @@
+contract Deposit(bytes32 vaultCategory) {
+    function execute() {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].tokenCategory == vaultCategory + 0x01);
+        require(tx.outputs[0].value >= tx.inputs[0].value);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == 0x);
+    }
+}

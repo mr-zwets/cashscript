@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "item": {
+      "fungibleSupply": false,
+      "closed": true
+    },
+    "sys": {
+      "fungibleSupply": false,
+      "closed": false
+    }
+  },
+  "contracts": {
+    "Pool": {
+      "source": "Pool.cash",
+      "parameters": {
+        "sys": "category:sys"
+      },
+      "holds": {
+        "category": "item",
+        "capability": "minting",
+        "unique": true
+      }
+    },
+    "Guard": {
+      "source": "Guard.cash",
+      "parameters": {
+        "item": "category:item"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "none",
+        "commitment": "01",
+        "unique": true
+      }
+    }
+  },
+  "userTokens": {
+    "Item": {
+      "category": "item",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

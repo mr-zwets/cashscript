@@ -1,0 +1,18 @@
+contract Auction(bytes32 category) {
+    function bid(bytes20 bidder) {
+        require(tx.outputs[this.activeInputIndex].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[this.activeInputIndex].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+        bytes id = tx.inputs[this.activeInputIndex].nftCommitment.split(8)[0];
+        require(tx.outputs[this.activeInputIndex].nftCommitment == id + bidder);
+        require(tx.outputs[this.activeInputIndex].value > tx.inputs[this.activeInputIndex].value);
+    }
+    function claim() {
+        require(tx.inputs.length == 1);
+        require(tx.outputs.length == 1);
+        require(this.age >= 144);
+        bytes bidder = tx.inputs[0].nftCommitment.split(8)[1];
+        require(tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(unsafe_bytes20(bidder)));
+        require(tx.outputs[0].tokenCategory == category);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment.split(8)[0]);
+    }
+}

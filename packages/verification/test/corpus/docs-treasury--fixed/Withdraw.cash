@@ -1,0 +1,23 @@
+
+import "./shared.cash";
+
+// Immutable NFT commitment: 0x02
+contract Withdraw(bytes32 category, bytes32 adminCategory, int maxWithdrawal) {
+    function execute() {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].tokenCategory == category + 0x01);
+        require(isRecreatedUnchanged(1));
+
+        // Authenticate the caller: input 2 holds the admin role token, and it is not burned
+        require(tx.inputs[2].tokenCategory == adminCategory);
+        require(tx.outputs[2].tokenCategory == adminCategory);
+
+        // The rule this function enforces: withdraw at most maxWithdrawal per transaction...
+        int withdrawn = tx.inputs[0].value - tx.outputs[0].value;
+        require(withdrawn > 0 && withdrawn <= maxWithdrawal);
+
+        // ...and record the running total in the treasury state
+        int totalWithdrawn = int(tx.inputs[0].nftCommitment) + withdrawn;
+        require(tx.outputs[0].nftCommitment == toPaddedBytes(totalWithdrawn, 8));
+    }
+}

@@ -1,0 +1,17 @@
+contract Loan(bytes32 oracleCategory, bytes32 loanCategory) {
+    function liquidate() {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].tokenCategory == oracleCategory + 0x01);
+        int price = int(tx.inputs[0].nftCommitment);
+        int debt = int(tx.inputs[1].nftCommitment);
+        require(tx.inputs[1].value * price < debt * 150);
+        require(tx.inputs[1].tokenCategory == loanCategory + 0x01);
+        require(tx.outputs[1].lockingBytecode == new LockingBytecodeNullData([0x]));
+        require(tx.outputs[1].tokenCategory == tx.inputs[1].tokenCategory);
+    }
+    function repay() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs.length == 1);
+        require(tx.outputs[0].tokenCategory == 0x);
+    }
+}

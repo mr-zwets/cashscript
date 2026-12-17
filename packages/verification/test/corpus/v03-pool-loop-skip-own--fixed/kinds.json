@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "p": {}
+  },
+  "contracts": {
+    "Pool": {
+      "source": "Pool.cash",
+      "holds": {
+        "category": "p",
+        "capability": "mutable"
+      }
+    }
+  }
+}

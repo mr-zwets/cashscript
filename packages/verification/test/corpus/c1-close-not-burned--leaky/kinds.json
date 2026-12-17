@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Position": {
+      "source": "Position.cash",
+      "holds": {
+        "category": "sys",
+        "capability": "mutable",
+        "commitmentLength": 20
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+contract Safe(pubkey owner, bytes32 badgeCategory) {
+    function spend(sig s) {
+        require(checkSig(s, owner));
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+        require(tx.outputs.length <= 3);
+        require(tx.outputs[1].tokenCategory == 0x);
+        if (tx.outputs.length > 2) {
+            require(tx.outputs[2].tokenCategory == 0x);
+        }
+    }
+    function spendWithBadge() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+        require(tx.inputs[1].tokenCategory == badgeCategory);
+        require(tx.outputs[1].tokenCategory == badgeCategory);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        if (tx.outputs.length >= 3) {
+            require(tx.outputs[2].tokenCategory == 0x);
+            require(tx.outputs.length == 3);
+        }
+    }
+}

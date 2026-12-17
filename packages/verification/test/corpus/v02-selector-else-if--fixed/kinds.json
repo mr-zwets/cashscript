@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "s": {}
+  },
+  "contracts": {
+    "Sel": {
+      "source": "Sel.cash",
+      "holds": {
+        "category": "s",
+        "capability": "mutable",
+        "commitmentLength": 1
+      }
+    }
+  }
+}

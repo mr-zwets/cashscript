@@ -1,0 +1,761 @@
+{
+ "b1-own-index-constant-in-condition--fixed": {
+  "placement:system": "PROVED"
+ },
+ "b1-own-index-constant-in-condition--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "b1-own-index-equality-in-function-contract--fixed": {
+  "placement:system": "PROVED"
+ },
+ "b1-own-index-equality-in-function-contract--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "b2-else-if-reads-missing-output--fixed": {
+  "placement:system": "PROVED"
+ },
+ "b2-else-if-reads-missing-output--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "b2-nested-output-condition--fixed": {
+  "placement:system": "PROVED"
+ },
+ "b2-nested-output-condition--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "b3-loop-condition-per-iteration--fixed": {
+  "placement:system": "PROVED"
+ },
+ "b3-loop-condition-per-iteration--leaky": {
+  "placement:system": "UNKNOWN"
+ },
+ "b4-many-conditions-single-use--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b4-many-conditions-single-use--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b5-single-use-kept-on-holder--fixed": {
+  "placement:system": "PROVED",
+  "consumed:S:system immutable 05": "PROVED"
+ },
+ "b5-single-use-kept-on-holder--leaky": {
+  "placement:system": "PROVED",
+  "consumed:S:system immutable 05": "COUNTEREXAMPLE"
+ },
+ "b7-single-use-argument-index--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "UNKNOWN"
+ },
+ "b7-single-use-argument-index--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "UNKNOWN"
+ },
+ "b7-single-use-found-in-a-loop--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "b7-single-use-found-in-a-loop--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b7-single-use-or-signature--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "b7-single-use-or-signature--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b7-single-use-read-in-a-flag--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "b7-single-use-read-in-a-flag--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b7-single-use-read-on-token-less-utxo--fixed": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b7-single-use-read-on-token-less-utxo--leaky": {
+  "placement:system": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "b8-overflow-hides-collision--fixed": {
+  "placement:system": "UNKNOWN"
+ },
+ "b8-overflow-hides-collision--leaky": {
+  "placement:system": "UNKNOWN"
+ },
+ "budget-cases--fixed": {
+  "placement:system": "PROVED"
+ },
+ "budget-cases--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "budget-conditions--fixed": {
+  "placement:system": "PROVED"
+ },
+ "budget-conditions--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "budget-frames--fixed": {
+  "placement:system": "PROVED"
+ },
+ "budget-frames--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "budget-pairs--fixed": {
+  "placement:system": "PROVED"
+ },
+ "budget-pairs--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c1-close-not-burned--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "c1-close-not-burned--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "c1-own-index-arithmetic-eq--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c1-own-index-arithmetic-eq--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c1-own-index-arithmetic-minus--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c1-own-index-arithmetic-minus--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c2-own-index-check-arithmetic--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c2-own-index-check-arithmetic--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c2-single-use-survives--fixed": {
+  "placement:vault": "PROVED",
+  "closure:vault": "PROVED",
+  "placement:proof": "PROVED",
+  "unique:Vault:vault mutable len 8": "PROVED",
+  "consumed:proof": "PROVED"
+ },
+ "c2-single-use-survives--leaky": {
+  "placement:vault": "PROVED",
+  "closure:vault": "PROVED",
+  "placement:proof": "PROVED",
+  "unique:Vault:vault mutable len 8": "PROVED",
+  "consumed:proof": "COUNTEREXAMPLE"
+ },
+ "c3-burn-another-proof--fixed": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "c3-burn-another-proof--leaky": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "c3-deny-guard-gate--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:sys minting len 8": "PROVED"
+ },
+ "c3-deny-guard-gate--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Minter:sys minting len 8": "COUNTEREXAMPLE"
+ },
+ "c4-delegate-by-category--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:sys minting": "PROVED",
+  "unique:Policy:sys immutable 01": "PROVED"
+ },
+ "c4-delegate-by-category--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Minter:sys minting": "COUNTEREXAMPLE",
+  "unique:Policy:sys immutable 01": "COUNTEREXAMPLE"
+ },
+ "c4-single-use-on-own-utxo--fixed": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "c4-single-use-on-own-utxo--leaky": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "c5-m8-partner-not-modelled-identified--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c5-m8-partner-not-modelled-identified--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c5-partner-not-established-opaque--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c5-partner-not-established-opaque--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c5-partner-not-established-unplaced--fixed": {
+  "placement:system": "PROVED"
+ },
+ "c5-partner-not-established-unplaced--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "c5-shared-output--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "c5-shared-output--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "c6-capability-not-checked--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:sys minting": "PROVED",
+  "unique:Store:sys mutable len 8": "PROVED"
+ },
+ "c6-capability-not-checked--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Minter:sys minting": "UNKNOWN",
+  "unique:Store:sys mutable len 8": "UNKNOWN"
+ },
+ "c6-closed-undeclared-on-holder--fixed": {
+  "placement:system": "PROVED",
+  "closure:system": "PROVED"
+ },
+ "c6-closed-undeclared-on-holder--leaky": {
+  "placement:system": "PROVED",
+  "closure:system": "COUNTEREXAMPLE"
+ },
+ "c7-category-from-sibling-state--fixed": {
+  "placement:cfg": "PROVED",
+  "closure:cfg": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "c7-category-from-sibling-state--leaky": {
+  "placement:cfg": "PROVED",
+  "closure:cfg": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "c7-unbounded-minter--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:sys minting len 8": "PROVED"
+ },
+ "c7-unbounded-minter--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Minter:sys minting len 8": "COUNTEREXAMPLE"
+ },
+ "d2-closed-excuse-forges-identity-on-holder--fixed": {
+  "placement:system": "PROVED"
+ },
+ "d2-closed-excuse-forges-identity-on-holder--leaky": {
+  "placement:system": "PROVED"
+ },
+ "docs-treasury--fixed": {
+  "placement:system": "PROVED",
+  "closure:system": "PROVED",
+  "placement:admin": "PROVED",
+  "unique:Treasury:system mutable": "PROVED"
+ },
+ "docs-treasury--leaky": {
+  "placement:system": "COUNTEREXAMPLE",
+  "closure:system": "UNKNOWN",
+  "placement:admin": "PROVED",
+  "unique:Treasury:system mutable": "UNKNOWN"
+ },
+ "f1-count-guard--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "f1-count-guard--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "f1-input-count-guard--fixed": {
+  "placement:sys": "PROVED",
+  "placement:vault": "PROVED"
+ },
+ "f1-input-count-guard--leaky": {
+  "placement:sys": "PROVED",
+  "placement:vault": "COUNTEREXAMPLE"
+ },
+ "f2-two-keep-outputs--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "f2-two-keep-outputs--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "f3-condition-on-instance--fixed": {
+  "placement:sys": "PROVED",
+  "placement:vault": "PROVED"
+ },
+ "f3-condition-on-instance--leaky": {
+  "placement:sys": "PROVED",
+  "placement:vault": "COUNTEREXAMPLE"
+ },
+ "f3-condition-on-own-input--fixed": {
+  "placement:sys": "PROVED",
+  "placement:vault": "PROVED"
+ },
+ "f3-condition-on-own-input--leaky": {
+  "placement:sys": "PROVED",
+  "placement:vault": "COUNTEREXAMPLE"
+ },
+ "f3-merged-condition--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "f3-merged-condition--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "f4-single-use-reads--fixed": {
+  "placement:sys": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "f4-single-use-reads--leaky": {
+  "placement:sys": "PROVED",
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "f6-unique-two-steps--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:M:sys minting": "PROVED",
+  "unique:T:sys mutable": "UNKNOWN"
+ },
+ "f6-unique-two-steps--leaky": {
+  "placement:sys": "UNKNOWN",
+  "closure:sys": "UNKNOWN",
+  "unique:M:sys minting": "UNKNOWN",
+  "unique:T:sys mutable": "UNKNOWN"
+ },
+ "fv-32-byte-commitment--fixed": {
+  "placement:system": "PROVED"
+ },
+ "fv-function-for-token-less-utxos--fixed": {
+  "placement:system": "PROVED"
+ },
+ "fv-own-index-at-least-one--fixed": {
+  "placement:system": "PROVED"
+ },
+ "fv-unique-minter-second-instance--fixed": {
+  "placement:system": "PROVED",
+  "unique:T:system mutable": "UNKNOWN"
+ },
+ "m13-burn-without-token--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "m13-burn-without-token--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "m16-deny-32-byte-category--fixed": {
+  "placement:sys": "PROVED"
+ },
+ "m16-deny-32-byte-category--leaky": {
+  "placement:sys": "COUNTEREXAMPLE"
+ },
+ "m7-mint-identity-nft--fixed": {
+  "placement:sys": "PROVED"
+ },
+ "m7-mint-identity-nft--leaky": {
+  "placement:sys": "COUNTEREXAMPLE"
+ },
+ "mt-closed-category-immutable--fixed": {
+  "placement:system": "PROVED",
+  "closure:system": "PROVED"
+ },
+ "mt-closed-category-immutable--leaky": {
+  "placement:system": "PROVED",
+  "closure:system": "COUNTEREXAMPLE"
+ },
+ "mt-conditions-differ-by-index--fixed": {
+  "placement:system": "PROVED"
+ },
+ "mt-conditions-differ-by-index--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "mt-identified-twin-collision--fixed": {
+  "placement:system": "PROVED"
+ },
+ "mt-identified-twin-collision--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "mt-input-count-condition--fixed": {
+  "placement:system": "PROVED"
+ },
+ "mt-input-count-condition--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "mt-lock-identified-twin-collision--fixed": {
+  "placement:system": "PROVED"
+ },
+ "mt-lock-identified-twin-collision--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "mt-relative-offsets--fixed": {
+  "placement:system": "PROVED"
+ },
+ "mt-relative-offsets--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "mt-sibling-branch-not-taken--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED"
+ },
+ "mt-sibling-branch-not-taken--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE"
+ },
+ "mt-single-use-by-literal--fixed": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "PROVED"
+ },
+ "mt-single-use-by-literal--leaky": {
+  "placement:proof": "PROVED",
+  "consumed:proofToken": "COUNTEREXAMPLE"
+ },
+ "n20-exact-vs-beyond--fixed": {
+  "placement:system": "PROVED"
+ },
+ "n20-exact-vs-beyond--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "n21-only-beyond-cases--fixed": {
+  "placement:system": "PROVED"
+ },
+ "n21-only-beyond-cases--leaky": {
+  "placement:system": "COUNTEREXAMPLE"
+ },
+ "r1-off-by-one-tail--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "unique:Minter:item minting": "PROVED"
+ },
+ "r1-off-by-one-tail--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "unique:Minter:item minting": "COUNTEREXAMPLE"
+ },
+ "r10-oneof-position--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "unique:Minter:item minting": "PROVED"
+ },
+ "r10-oneof-position--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "unique:Minter:item minting": "COUNTEREXAMPLE"
+ },
+ "r2-loop-skip--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "unique:Minter:item minting": "PROVED"
+ },
+ "r2-loop-skip--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "unique:Minter:item minting": "COUNTEREXAMPLE"
+ },
+ "r3-zero-trip--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "unique:Minter:item minting": "PROVED"
+ },
+ "r3-zero-trip--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "unique:Minter:item minting": "UNKNOWN"
+ },
+ "r4-arg-lock--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "unique:Vault:item minting": "PROVED"
+ },
+ "r4-arg-lock--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "UNKNOWN",
+  "unique:Vault:item minting": "UNKNOWN"
+ },
+ "r5-wrong-commitment-identity--fixed": {
+  "placement:sys": "PROVED",
+  "unique:State:sys mutable len 4": "PROVED",
+  "unique:Guard:sys immutable 01": "PROVED"
+ },
+ "r5-wrong-commitment-identity--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "unique:State:sys mutable len 4": "UNKNOWN",
+  "unique:Guard:sys immutable 01": "UNKNOWN"
+ },
+ "r6-output-commitment-any-equality--fixed": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Config:sys mutable aa..": "UNKNOWN",
+  "unique:Admin:sys mutable bb..": "UNKNOWN"
+ },
+ "r6-output-commitment-any-equality--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Config:sys mutable aa..": "UNKNOWN",
+  "unique:Admin:sys mutable bb..": "UNKNOWN"
+ },
+ "r7-length-identity--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "placement:sys": "PROVED",
+  "unique:Pool:item minting": "PROVED",
+  "unique:Guard:sys immutable 01": "PROVED"
+ },
+ "r7-length-identity--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "placement:sys": "PROVED",
+  "unique:Pool:item minting": "COUNTEREXAMPLE",
+  "unique:Guard:sys immutable 01": "PROVED"
+ },
+ "r8-cast-comparison--fixed": {
+  "placement:sys": "PROVED",
+  "unique:State:sys mutable len 4": "PROVED",
+  "unique:Guard:sys immutable 01": "PROVED"
+ },
+ "r8-cast-comparison--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "unique:State:sys mutable len 4": "UNKNOWN",
+  "unique:Guard:sys immutable 01": "UNKNOWN"
+ },
+ "r9-unrelated-flags--fixed": {
+  "placement:item": "PROVED",
+  "closure:item": "PROVED",
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:item minting": "PROVED",
+  "unique:Cosigner:sys immutable 01": "PROVED"
+ },
+ "r9-unrelated-flags--leaky": {
+  "placement:item": "COUNTEREXAMPLE",
+  "closure:item": "COUNTEREXAMPLE",
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:item minting": "COUNTEREXAMPLE",
+  "unique:Cosigner:sys immutable 01": "PROVED"
+ },
+ "u01-treasury-modular--fixed": {
+  "placement:system": "PROVED",
+  "closure:system": "PROVED",
+  "placement:admin": "PROVED"
+ },
+ "u02-counter-minter--fixed": {
+  "placement:system": "PROVED"
+ },
+ "u03-pool-fee--fixed": {
+  "placement:pool": "PROVED"
+ },
+ "u04-vault-by-lock--fixed": {
+  "placement:vault": "PROVED",
+  "placement:role": "PROVED"
+ },
+ "u05-registry-auction--fixed": {
+  "placement:names": "PROVED"
+ },
+ "u06-oracle-loan--fixed": {
+  "placement:oracle": "PROVED",
+  "placement:loan": "PROVED"
+ },
+ "u07-dao-vote-omission--fixed": {
+  "placement:dao": "PROVED",
+  "placement:vote": "PROVED",
+  "consumed:voteToken": "COUNTEREXAMPLE"
+ },
+ "u08-dao-vote-op-return--fixed": {
+  "placement:dao": "PROVED",
+  "placement:vote": "PROVED",
+  "consumed:voteToken": "COUNTEREXAMPLE"
+ },
+ "u09-faucet-count-bound--fixed": {
+  "placement:faucet": "PROVED"
+ },
+ "u10-minter-loop--fixed": {
+  "placement:coll": "PROVED"
+ },
+ "u11-factory-p2sh32--fixed": {
+  "placement:fam": "COUNTEREXAMPLE",
+  "closure:fam": "UNKNOWN"
+ },
+ "u12-holds-alternatives--fixed": {
+  "placement:gate": "UNKNOWN"
+ },
+ "u13-closed-category--fixed": {
+  "placement:core": "PROVED",
+  "closure:core": "PROVED"
+ },
+ "u14-hardcoded-ids--fixed": {
+  "placement:bank": "PROVED",
+  "placement:role": "PROVED"
+ },
+ "u15-own-relative--fixed": {
+  "placement:dex": "UNKNOWN"
+ },
+ "u16-optional-change--fixed": {
+  "placement:safe": "PROVED",
+  "placement:badge": "PROVED",
+  "unique:Safe:safe mutable": "PROVED"
+ },
+ "u17-sale-fungible--fixed": {
+  "placement:sale": "PROVED",
+  "placement:config": "PROVED",
+  "unsupported:contracts.Sale.holds[0]": "UNKNOWN"
+ },
+ "u18-state-length-check--fixed": {
+  "placement:st": "PROVED"
+ },
+ "u19-state-output-length-check--fixed": {
+  "placement:st": "PROVED"
+ },
+ "u20-state-prefix--fixed": {
+  "placement:st": "PROVED"
+ },
+ "u21-state-concat-prefix--fixed": {
+  "placement:st": "PROVED"
+ },
+ "u22-change-last-output--fixed": {
+  "placement:st": "PROVED"
+ },
+ "u23-split-capability--fixed": {
+  "placement:m": "PROVED"
+ },
+ "v01-auction-arg-state--fixed": {
+  "placement:auc": "PROVED"
+ },
+ "v02-selector-else-if--fixed": {
+  "placement:s": "PROVED"
+ },
+ "v03-pool-loop-skip-own--fixed": {
+  "placement:p": "UNKNOWN"
+ },
+ "v04-function-at-1-or-2--fixed": {
+  "placement:sys": "PROVED"
+ },
+ "v05-vote-burn-op-return-pinned--fixed": {
+  "placement:dao": "PROVED",
+  "placement:vote": "PROVED",
+  "consumed:voteToken": "COUNTEREXAMPLE"
+ },
+ "v06-vote-barred-everywhere--fixed": {
+  "placement:dao": "PROVED",
+  "placement:vote": "PROVED",
+  "consumed:voteToken": "PROVED"
+ },
+ "v07-contract-ticket-burned-by-holder--fixed": {
+  "placement:g": "PROVED",
+  "placement:tk": "PROVED",
+  "consumed:Ticket:tk immutable 07": "PROVED"
+ },
+ "v08-optional-change-nested--fixed": {
+  "placement:s": "PROVED"
+ },
+ "v09-role-token--fixed": {
+  "placement:v": "PROVED",
+  "placement:admin": "PROVED"
+ },
+ "v1-input-count-bound--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "v1-input-count-bound--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "v10-closed-minter-pins-commitment--fixed": {
+  "placement:cl": "PROVED",
+  "closure:cl": "PROVED"
+ },
+ "v2-many-conditions--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "v2-many-conditions--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "v3-last-input--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "v3-last-input--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "v3-own-index-branch--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "v3-own-index-branch--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "x1-combine-shared-index--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED"
+ },
+ "x1-combine-shared-index--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE"
+ },
+ "x2-combine-functions--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "unique:Minter:sys minting": "PROVED",
+  "unique:Policy:sys immutable 01": "PROVED"
+ },
+ "x2-combine-functions--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "unique:Minter:sys minting": "COUNTEREXAMPLE",
+  "unique:Policy:sys immutable 01": "COUNTEREXAMPLE"
+ },
+ "x3-extra-input--fixed": {
+  "placement:sys": "PROVED",
+  "closure:sys": "PROVED",
+  "placement:licence": "PROVED",
+  "unique:Minter:sys minting": "PROVED"
+ },
+ "x3-extra-input--leaky": {
+  "placement:sys": "COUNTEREXAMPLE",
+  "closure:sys": "COUNTEREXAMPLE",
+  "placement:licence": "PROVED",
+  "unique:Minter:sys minting": "COUNTEREXAMPLE"
+ }
+}

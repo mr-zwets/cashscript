@@ -1,0 +1,26 @@
+// Mutable NFT commitment: bytes8 number of redemptions.
+// Anyone holding a proof (an immutable NFT of the proof category, commitment 0xaa...) can redeem it once for at most
+// 10000 satoshis.
+contract Vault(bytes32 vaultCategory, bytes32 proofCategory) {
+    function redeem() {
+        require(this.activeInputIndex == 0);
+        require(tx.inputs[0].tokenCategory == vaultCategory + 0x01);
+
+        // The proof sits at input 1
+        require(tx.inputs[1].tokenCategory == proofCategory);
+        require(tx.inputs[1].nftCommitment.split(1)[0] == 0xaa);
+
+        // The vault is recreated at output 0 with its counter increased
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        int redemptions = int(tx.inputs[0].nftCommitment);
+        require(tx.outputs[0].nftCommitment == toPaddedBytes(redemptions + 1, 8));
+        require(tx.outputs[0].value >= tx.inputs[0].value - 10000);
+
+        // The remaining outputs are free, but they must not carry the vault NFT
+        // LEAK: only the vault category is excluded, so the proof survives on a free output and can be used again
+        for (int i = 1; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory != vaultCategory + 0x01);
+        }
+    }
+}

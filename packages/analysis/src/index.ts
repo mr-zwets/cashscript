@@ -40,4 +40,5 @@ export {
   type Term,
   type UnmentionedOutputs,
 } from './summary/types.js';
-export { runCli, type CliOutput } from './cli.js';
+export { runCli, runCliAsync, type CliOutput } from './cli.js';
+export { runVerify, type VerifyCliOptions, type VerifyCliResult } from './verify-command.js';

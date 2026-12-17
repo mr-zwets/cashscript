@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {}
+  },
+  "contracts": {
+    "T": {
+      "source": "T.cash",
+      "holds": {
+        "category": "system",
+        "capability": "mutable"
+      }
+    }
+  }
+}

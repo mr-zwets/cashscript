@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "s": {}
+  },
+  "contracts": {
+    "Safe": {
+      "source": "Safe.cash",
+      "holds": {
+        "category": "s",
+        "capability": "mutable"
+      }
+    }
+  }
+}

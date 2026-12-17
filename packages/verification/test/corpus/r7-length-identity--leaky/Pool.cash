@@ -1,0 +1,12 @@
+pragma cashscript ^0.14.0;
+
+// Holds the minting NFT of the item category; the guard at input 1 decides what is minted
+contract Pool(bytes32 sys) {
+    function mint() {
+        require(this.activeInputIndex == 0);
+        // The guard: the immutable NFT 0x01 of the system category
+        require(tx.inputs[1].tokenCategory == sys);
+        // LEAK: only the length of the commitment is checked; any 1-byte commitment passes
+        require(tx.inputs[1].nftCommitment.length == 1);
+    }
+}

@@ -1,0 +1,24 @@
+// Mutable NFT commitment: bytes8 state. Many pools exist; each is spent at any input index.
+contract Pool() {
+    // Set a new state; the pool is recreated at its own index
+    function update(bytes8 state) {
+        int i = this.activeInputIndex;
+        require(tx.outputs[i].lockingBytecode == tx.inputs[i].lockingBytecode);
+        require(tx.outputs[i].tokenCategory == tx.inputs[i].tokenCategory);
+        require(tx.outputs[i].nftCommitment == state);
+    }
+
+    // Pay up to 10000 satoshis to the recipient at the pool's own index; the pool is recreated right after it
+    // LEAK: output i + 1 is also the output of an input i + 1 that recreates itself at its own index (update), so two
+    // pools can share one recreated output and the second mutable allowance is free
+    function withdraw(bytes20 recipient) {
+        int i = this.activeInputIndex;
+        require(tx.outputs[i].lockingBytecode == new LockingBytecodeP2PKH(recipient));
+        require(tx.outputs[i].tokenCategory == 0x);
+
+        require(tx.outputs[i + 1].lockingBytecode == tx.inputs[i].lockingBytecode);
+        require(tx.outputs[i + 1].tokenCategory == tx.inputs[i].tokenCategory);
+        require(tx.outputs[i + 1].nftCommitment == tx.inputs[i].nftCommitment);
+        require(tx.outputs[i + 1].value >= tx.inputs[i].value - 10000);
+    }
+}

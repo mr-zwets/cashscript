@@ -1,0 +1,9 @@
+contract Treasury() {
+    function execute() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.inputs[1].tokenCategory == category);
+    }
+}

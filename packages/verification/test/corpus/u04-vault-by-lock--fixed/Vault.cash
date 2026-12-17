@@ -1,0 +1,10 @@
+contract Vault(bytes depositLock, bytes withdrawLock) {
+    function execute() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+        bytes other = tx.inputs[1].lockingBytecode;
+        require(other == depositLock || other == withdrawLock);
+    }
+}

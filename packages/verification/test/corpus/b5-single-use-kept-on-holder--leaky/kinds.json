@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {}
+  },
+  "contracts": {
+    "S": {
+      "source": "S.cash",
+      "holds": {
+        "category": "system",
+        "capability": "none",
+        "commitment": "05",
+        "singleUse": true
+      }
+    }
+  }
+}

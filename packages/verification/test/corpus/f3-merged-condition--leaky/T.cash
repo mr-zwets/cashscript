@@ -1,0 +1,17 @@
+contract T() {
+    function f(bool a, bool b) {
+        require(this.activeInputIndex == 0);
+        int x = 0;
+        if (a) { x = 1; }
+        int y = 0;
+        if (b) { y = 1; }
+        if (x == 1) {
+        require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+        }
+        if (y != 1) {
+        require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+        }
+    }
+}

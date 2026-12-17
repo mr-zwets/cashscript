@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "holds": {
+        "category": "system",
+        "capability": "minting",
+        "commitmentLength": 4
+      }
+    }
+  },
+  "userTokens": {
+    "item": {
+      "category": "system",
+      "capability": "none",
+      "commitmentLength": 4,
+      "use": "role"
+    }
+  }
+}

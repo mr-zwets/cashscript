@@ -1,0 +1,21 @@
+// Minting NFT. Every transaction includes the Policy contract at input 1.
+contract Minter(bytes policyLock) {
+    // Mint a receipt: Policy.check at input 1 checks every output
+    function mint() {
+        require(this.activeInputIndex == 0);
+        // NOTE: this identifies the policy contract, not which of its functions runs
+        require(tx.inputs[1].lockingBytecode == policyLock);
+    }
+
+    // Retire the minter: burn the minting NFT at output 0; Policy.release at input 1 agrees to it
+    function retire() {
+        require(this.activeInputIndex == 0);
+        require(tx.inputs[1].lockingBytecode == policyLock);
+
+        require(tx.outputs[0].lockingBytecode == new LockingBytecodeNullData([0x]));
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        for (int i = 2; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory == 0x);
+        }
+    }
+}
