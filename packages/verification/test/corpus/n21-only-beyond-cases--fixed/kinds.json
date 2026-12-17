@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {}
+  },
+  "contracts": {
+    "X": {
+      "source": "X.cash",
+      "holds": {
+        "category": "system",
+        "capability": "mutable"
+      }
+    },
+    "Y": {
+      "source": "Y.cash",
+      "parameters": {
+        "xLock": "lockingBytecode:X"
+      },
+      "holds": {
+        "category": "system",
+        "capability": "mutable"
+      }
+    }
+  }
+}

@@ -1,0 +1,1 @@
+contract G(bytes32 cat) { function g() { require(this.activeInputIndex == 1); require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode); require(tx.inputs[2].tokenCategory == cat + 0x01); require(tx.inputs[2].nftCommitment == 0x0c); } }

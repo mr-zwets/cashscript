@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "cfg": {
+      "fungibleSupply": false,
+      "closed": true
+    },
+    "proof": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "Cfg": {
+      "source": "Cfg.cash",
+      "holds": {
+        "category": "cfg",
+        "capability": "none",
+        "commitmentLength": 32
+      }
+    },
+    "V": {
+      "source": "V.cash",
+      "parameters": {
+        "cfgCat": "category:cfg"
+      }
+    }
+  },
+  "userTokens": {
+    "proofToken": {
+      "category": "proof",
+      "capability": "none",
+      "use": "singleUse"
+    }
+  }
+}

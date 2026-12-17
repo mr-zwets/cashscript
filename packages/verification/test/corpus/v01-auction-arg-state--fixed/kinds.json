@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "auc": {}
+  },
+  "contracts": {
+    "Auction": {
+      "source": "Auction.cash",
+      "holds": {
+        "category": "auc",
+        "capability": "mutable",
+        "commitmentLength": 8
+      }
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "core": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Core": {
+      "source": "Core.cash",
+      "holds": {
+        "category": "core",
+        "capability": "minting"
+      }
+    },
+    "Pay": {
+      "source": "Pay.cash",
+      "parameters": {
+        "category": "category:core"
+      },
+      "holds": {
+        "category": "core",
+        "capability": "none",
+        "commitment": "10"
+      }
+    },
+    "Bump": {
+      "source": "Bump.cash",
+      "parameters": {
+        "category": "category:core"
+      },
+      "holds": {
+        "category": "core",
+        "capability": "none",
+        "commitment": "11"
+      }
+    }
+  }
+}

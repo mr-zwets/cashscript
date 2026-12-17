@@ -1,0 +1,16 @@
+contract Minter() {
+    function mint() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        int count = int(tx.inputs[0].nftCommitment);
+        require(tx.outputs[0].nftCommitment == toPaddedBytes(count + 1, 4));
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.outputs[1].tokenCategory == category);
+        require(tx.outputs[1].nftCommitment == tx.inputs[0].nftCommitment);
+        require(tx.outputs.length <= 3);
+        if (tx.outputs.length > 2) {
+            require(tx.outputs[2].tokenCategory == 0x);
+        }
+    }
+}

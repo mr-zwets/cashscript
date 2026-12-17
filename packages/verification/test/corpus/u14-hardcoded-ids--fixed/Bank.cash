@@ -1,0 +1,11 @@
+contract Bank() {
+    function execute() {
+        require(this.activeInputIndex == 0);
+        require(tx.inputs[0].tokenCategory == 0x11111111111111111111111111111111111111111111111111111111111111a101);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+        require(tx.inputs[1].tokenCategory == 0x11111111111111111111111111111111111111111111111111111111111111a1);
+        require(tx.inputs[1].nftCommitment == 0x7701);
+    }
+}

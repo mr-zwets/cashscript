@@ -1,0 +1,7 @@
+// Require that the UTXO at `index` is recreated unchanged at the same output index
+function isRecreatedUnchanged(int index) returns (bool) {
+    require(tx.outputs[index].lockingBytecode == tx.inputs[index].lockingBytecode);
+    require(tx.outputs[index].tokenCategory == tx.inputs[index].tokenCategory);
+    require(tx.outputs[index].nftCommitment == tx.inputs[index].nftCommitment);
+    return tx.outputs[index].value == tx.inputs[index].value;
+}

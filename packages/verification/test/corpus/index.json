@@ -1,0 +1,1299 @@
+{
+ "variants": [
+  {
+   "folder": "b1-own-index-constant-in-condition--fixed",
+   "system": "b1-own-index-constant-in-condition",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b1-own-index-constant-in-condition--leaky",
+   "system": "b1-own-index-constant-in-condition",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b1-own-index-equality-in-function-contract--fixed",
+   "system": "b1-own-index-equality-in-function-contract",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b1-own-index-equality-in-function-contract--leaky",
+   "system": "b1-own-index-equality-in-function-contract",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b2-else-if-reads-missing-output--fixed",
+   "system": "b2-else-if-reads-missing-output",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b2-else-if-reads-missing-output--leaky",
+   "system": "b2-else-if-reads-missing-output",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b2-nested-output-condition--fixed",
+   "system": "b2-nested-output-condition",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b2-nested-output-condition--leaky",
+   "system": "b2-nested-output-condition",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b3-loop-condition-per-iteration--fixed",
+   "system": "b3-loop-condition-per-iteration",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b3-loop-condition-per-iteration--leaky",
+   "system": "b3-loop-condition-per-iteration",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "b4-many-conditions-single-use--fixed",
+   "system": "b4-many-conditions-single-use",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b4-many-conditions-single-use--leaky",
+   "system": "b4-many-conditions-single-use",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "b5-single-use-kept-on-holder--fixed",
+   "system": "b5-single-use-kept-on-holder",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b5-single-use-kept-on-holder--leaky",
+   "system": "b5-single-use-kept-on-holder",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "b7-single-use-argument-index--fixed",
+   "system": "b7-single-use-argument-index",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b7-single-use-argument-index--leaky",
+   "system": "b7-single-use-argument-index",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b7-single-use-found-in-a-loop--fixed",
+   "system": "b7-single-use-found-in-a-loop",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b7-single-use-found-in-a-loop--leaky",
+   "system": "b7-single-use-found-in-a-loop",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b7-single-use-or-signature--fixed",
+   "system": "b7-single-use-or-signature",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b7-single-use-or-signature--leaky",
+   "system": "b7-single-use-or-signature",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b7-single-use-read-in-a-flag--fixed",
+   "system": "b7-single-use-read-in-a-flag",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b7-single-use-read-in-a-flag--leaky",
+   "system": "b7-single-use-read-in-a-flag",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "b7-single-use-read-on-token-less-utxo--fixed",
+   "system": "b7-single-use-read-on-token-less-utxo",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "b7-single-use-read-on-token-less-utxo--leaky",
+   "system": "b7-single-use-read-on-token-less-utxo",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 1
+  },
+  {
+   "folder": "b8-overflow-hides-collision--fixed",
+   "system": "b8-overflow-hides-collision",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "b8-overflow-hides-collision--leaky",
+   "system": "b8-overflow-hides-collision",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "budget-cases--fixed",
+   "system": "budget-cases",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "budget-cases--leaky",
+   "system": "budget-cases",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "budget-conditions--fixed",
+   "system": "budget-conditions",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "budget-conditions--leaky",
+   "system": "budget-conditions",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "budget-frames--fixed",
+   "system": "budget-frames",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "budget-frames--leaky",
+   "system": "budget-frames",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "budget-pairs--fixed",
+   "system": "budget-pairs",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "budget-pairs--leaky",
+   "system": "budget-pairs",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c1-close-not-burned--fixed",
+   "system": "c1-close-not-burned",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "c1-close-not-burned--leaky",
+   "system": "c1-close-not-burned",
+   "variant": "leaky",
+   "accepted": 8,
+   "leaks": 4
+  },
+  {
+   "folder": "c1-own-index-arithmetic-eq--fixed",
+   "system": "c1-own-index-arithmetic-eq",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c1-own-index-arithmetic-eq--leaky",
+   "system": "c1-own-index-arithmetic-eq",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 2
+  },
+  {
+   "folder": "c1-own-index-arithmetic-minus--fixed",
+   "system": "c1-own-index-arithmetic-minus",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c1-own-index-arithmetic-minus--leaky",
+   "system": "c1-own-index-arithmetic-minus",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 2
+  },
+  {
+   "folder": "c2-own-index-check-arithmetic--fixed",
+   "system": "c2-own-index-check-arithmetic",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c2-own-index-check-arithmetic--leaky",
+   "system": "c2-own-index-check-arithmetic",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c2-single-use-survives--fixed",
+   "system": "c2-single-use-survives",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c2-single-use-survives--leaky",
+   "system": "c2-single-use-survives",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "c3-burn-another-proof--fixed",
+   "system": "c3-burn-another-proof",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c3-burn-another-proof--leaky",
+   "system": "c3-burn-another-proof",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c3-deny-guard-gate--fixed",
+   "system": "c3-deny-guard-gate",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c3-deny-guard-gate--leaky",
+   "system": "c3-deny-guard-gate",
+   "variant": "leaky",
+   "accepted": 5,
+   "leaks": 4
+  },
+  {
+   "folder": "c4-delegate-by-category--fixed",
+   "system": "c4-delegate-by-category",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c4-delegate-by-category--leaky",
+   "system": "c4-delegate-by-category",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 2
+  },
+  {
+   "folder": "c4-single-use-on-own-utxo--fixed",
+   "system": "c4-single-use-on-own-utxo",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c4-single-use-on-own-utxo--leaky",
+   "system": "c4-single-use-on-own-utxo",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 2
+  },
+  {
+   "folder": "c5-m8-partner-not-modelled-identified--fixed",
+   "system": "c5-m8-partner-not-modelled-identified",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c5-m8-partner-not-modelled-identified--leaky",
+   "system": "c5-m8-partner-not-modelled-identified",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c5-partner-not-established-opaque--fixed",
+   "system": "c5-partner-not-established-opaque",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c5-partner-not-established-opaque--leaky",
+   "system": "c5-partner-not-established-opaque",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c5-partner-not-established-unplaced--fixed",
+   "system": "c5-partner-not-established-unplaced",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c5-partner-not-established-unplaced--leaky",
+   "system": "c5-partner-not-established-unplaced",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c5-shared-output--fixed",
+   "system": "c5-shared-output",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "c5-shared-output--leaky",
+   "system": "c5-shared-output",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "c6-capability-not-checked--fixed",
+   "system": "c6-capability-not-checked",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "c6-capability-not-checked--leaky",
+   "system": "c6-capability-not-checked",
+   "variant": "leaky",
+   "accepted": 8,
+   "leaks": 5
+  },
+  {
+   "folder": "c6-closed-undeclared-on-holder--fixed",
+   "system": "c6-closed-undeclared-on-holder",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c6-closed-undeclared-on-holder--leaky",
+   "system": "c6-closed-undeclared-on-holder",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c7-category-from-sibling-state--fixed",
+   "system": "c7-category-from-sibling-state",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "c7-category-from-sibling-state--leaky",
+   "system": "c7-category-from-sibling-state",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "c7-unbounded-minter--fixed",
+   "system": "c7-unbounded-minter",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "c7-unbounded-minter--leaky",
+   "system": "c7-unbounded-minter",
+   "variant": "leaky",
+   "accepted": 7,
+   "leaks": 4
+  },
+  {
+   "folder": "d2-closed-excuse-forges-identity-on-holder--fixed",
+   "system": "d2-closed-excuse-forges-identity-on-holder",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "d2-closed-excuse-forges-identity-on-holder--leaky",
+   "system": "d2-closed-excuse-forges-identity-on-holder",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "docs-treasury--fixed",
+   "system": "docs-treasury",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "docs-treasury--leaky",
+   "system": "docs-treasury",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 1
+  },
+  {
+   "folder": "f1-count-guard--fixed",
+   "system": "f1-count-guard",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "f1-count-guard--leaky",
+   "system": "f1-count-guard",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "f1-input-count-guard--fixed",
+   "system": "f1-input-count-guard",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f1-input-count-guard--leaky",
+   "system": "f1-input-count-guard",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "f2-two-keep-outputs--fixed",
+   "system": "f2-two-keep-outputs",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f2-two-keep-outputs--leaky",
+   "system": "f2-two-keep-outputs",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "f3-condition-on-instance--fixed",
+   "system": "f3-condition-on-instance",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f3-condition-on-instance--leaky",
+   "system": "f3-condition-on-instance",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "f3-condition-on-own-input--fixed",
+   "system": "f3-condition-on-own-input",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f3-condition-on-own-input--leaky",
+   "system": "f3-condition-on-own-input",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "f3-merged-condition--fixed",
+   "system": "f3-merged-condition",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f3-merged-condition--leaky",
+   "system": "f3-merged-condition",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "f4-single-use-reads--fixed",
+   "system": "f4-single-use-reads",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "f4-single-use-reads--leaky",
+   "system": "f4-single-use-reads",
+   "variant": "leaky",
+   "accepted": 6,
+   "leaks": 3
+  },
+  {
+   "folder": "f6-unique-two-steps--fixed",
+   "system": "f6-unique-two-steps",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "f6-unique-two-steps--leaky",
+   "system": "f6-unique-two-steps",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "fv-32-byte-commitment--fixed",
+   "system": "fv-32-byte-commitment",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "fv-function-for-token-less-utxos--fixed",
+   "system": "fv-function-for-token-less-utxos",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "fv-own-index-at-least-one--fixed",
+   "system": "fv-own-index-at-least-one",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "fv-unique-minter-second-instance--fixed",
+   "system": "fv-unique-minter-second-instance",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "m13-burn-without-token--fixed",
+   "system": "m13-burn-without-token",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "m13-burn-without-token--leaky",
+   "system": "m13-burn-without-token",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "m16-deny-32-byte-category--fixed",
+   "system": "m16-deny-32-byte-category",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "m16-deny-32-byte-category--leaky",
+   "system": "m16-deny-32-byte-category",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "m7-mint-identity-nft--fixed",
+   "system": "m7-mint-identity-nft",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "m7-mint-identity-nft--leaky",
+   "system": "m7-mint-identity-nft",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-closed-category-immutable--fixed",
+   "system": "mt-closed-category-immutable",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-closed-category-immutable--leaky",
+   "system": "mt-closed-category-immutable",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-conditions-differ-by-index--fixed",
+   "system": "mt-conditions-differ-by-index",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-conditions-differ-by-index--leaky",
+   "system": "mt-conditions-differ-by-index",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-identified-twin-collision--fixed",
+   "system": "mt-identified-twin-collision",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-identified-twin-collision--leaky",
+   "system": "mt-identified-twin-collision",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-input-count-condition--fixed",
+   "system": "mt-input-count-condition",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-input-count-condition--leaky",
+   "system": "mt-input-count-condition",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-lock-identified-twin-collision--fixed",
+   "system": "mt-lock-identified-twin-collision",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-lock-identified-twin-collision--leaky",
+   "system": "mt-lock-identified-twin-collision",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-relative-offsets--fixed",
+   "system": "mt-relative-offsets",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-relative-offsets--leaky",
+   "system": "mt-relative-offsets",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-sibling-branch-not-taken--fixed",
+   "system": "mt-sibling-branch-not-taken",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-sibling-branch-not-taken--leaky",
+   "system": "mt-sibling-branch-not-taken",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "mt-single-use-by-literal--fixed",
+   "system": "mt-single-use-by-literal",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "mt-single-use-by-literal--leaky",
+   "system": "mt-single-use-by-literal",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "n20-exact-vs-beyond--fixed",
+   "system": "n20-exact-vs-beyond",
+   "variant": "fixed",
+   "accepted": 0,
+   "leaks": 0
+  },
+  {
+   "folder": "n20-exact-vs-beyond--leaky",
+   "system": "n20-exact-vs-beyond",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "n21-only-beyond-cases--fixed",
+   "system": "n21-only-beyond-cases",
+   "variant": "fixed",
+   "accepted": 0,
+   "leaks": 0
+  },
+  {
+   "folder": "n21-only-beyond-cases--leaky",
+   "system": "n21-only-beyond-cases",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "r1-off-by-one-tail--fixed",
+   "system": "r1-off-by-one-tail",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "r1-off-by-one-tail--leaky",
+   "system": "r1-off-by-one-tail",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "r10-oneof-position--fixed",
+   "system": "r10-oneof-position",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "r10-oneof-position--leaky",
+   "system": "r10-oneof-position",
+   "variant": "leaky",
+   "accepted": 5,
+   "leaks": 3
+  },
+  {
+   "folder": "r2-loop-skip--fixed",
+   "system": "r2-loop-skip",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "r2-loop-skip--leaky",
+   "system": "r2-loop-skip",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "r3-zero-trip--fixed",
+   "system": "r3-zero-trip",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "r3-zero-trip--leaky",
+   "system": "r3-zero-trip",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "r4-arg-lock--fixed",
+   "system": "r4-arg-lock",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "r4-arg-lock--leaky",
+   "system": "r4-arg-lock",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 1
+  },
+  {
+   "folder": "r5-wrong-commitment-identity--fixed",
+   "system": "r5-wrong-commitment-identity",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "r5-wrong-commitment-identity--leaky",
+   "system": "r5-wrong-commitment-identity",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "r6-output-commitment-any-equality--fixed",
+   "system": "r6-output-commitment-any-equality",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "r6-output-commitment-any-equality--leaky",
+   "system": "r6-output-commitment-any-equality",
+   "variant": "leaky",
+   "accepted": 6,
+   "leaks": 3
+  },
+  {
+   "folder": "r7-length-identity--fixed",
+   "system": "r7-length-identity",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "r7-length-identity--leaky",
+   "system": "r7-length-identity",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 1
+  },
+  {
+   "folder": "r8-cast-comparison--fixed",
+   "system": "r8-cast-comparison",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "r8-cast-comparison--leaky",
+   "system": "r8-cast-comparison",
+   "variant": "leaky",
+   "accepted": 3,
+   "leaks": 1
+  },
+  {
+   "folder": "r9-unrelated-flags--fixed",
+   "system": "r9-unrelated-flags",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "r9-unrelated-flags--leaky",
+   "system": "r9-unrelated-flags",
+   "variant": "leaky",
+   "accepted": 4,
+   "leaks": 2
+  },
+  {
+   "folder": "u01-treasury-modular--fixed",
+   "system": "u01-treasury-modular",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u02-counter-minter--fixed",
+   "system": "u02-counter-minter",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u03-pool-fee--fixed",
+   "system": "u03-pool-fee",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u04-vault-by-lock--fixed",
+   "system": "u04-vault-by-lock",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u05-registry-auction--fixed",
+   "system": "u05-registry-auction",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u06-oracle-loan--fixed",
+   "system": "u06-oracle-loan",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "u07-dao-vote-omission--fixed",
+   "system": "u07-dao-vote-omission",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u08-dao-vote-op-return--fixed",
+   "system": "u08-dao-vote-op-return",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u09-faucet-count-bound--fixed",
+   "system": "u09-faucet-count-bound",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u10-minter-loop--fixed",
+   "system": "u10-minter-loop",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u11-factory-p2sh32--fixed",
+   "system": "u11-factory-p2sh32",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "u12-holds-alternatives--fixed",
+   "system": "u12-holds-alternatives",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u13-closed-category--fixed",
+   "system": "u13-closed-category",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u14-hardcoded-ids--fixed",
+   "system": "u14-hardcoded-ids",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u15-own-relative--fixed",
+   "system": "u15-own-relative",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u16-optional-change--fixed",
+   "system": "u16-optional-change",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "u17-sale-fungible--fixed",
+   "system": "u17-sale-fungible",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "u18-state-length-check--fixed",
+   "system": "u18-state-length-check",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u19-state-output-length-check--fixed",
+   "system": "u19-state-output-length-check",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u20-state-prefix--fixed",
+   "system": "u20-state-prefix",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u21-state-concat-prefix--fixed",
+   "system": "u21-state-concat-prefix",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u22-change-last-output--fixed",
+   "system": "u22-change-last-output",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "u23-split-capability--fixed",
+   "system": "u23-split-capability",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v01-auction-arg-state--fixed",
+   "system": "v01-auction-arg-state",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "v02-selector-else-if--fixed",
+   "system": "v02-selector-else-if",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "v03-pool-loop-skip-own--fixed",
+   "system": "v03-pool-loop-skip-own",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v04-function-at-1-or-2--fixed",
+   "system": "v04-function-at-1-or-2",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "v05-vote-burn-op-return-pinned--fixed",
+   "system": "v05-vote-burn-op-return-pinned",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v06-vote-barred-everywhere--fixed",
+   "system": "v06-vote-barred-everywhere",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v07-contract-ticket-burned-by-holder--fixed",
+   "system": "v07-contract-ticket-burned-by-holder",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v08-optional-change-nested--fixed",
+   "system": "v08-optional-change-nested",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "v09-role-token--fixed",
+   "system": "v09-role-token",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v1-input-count-bound--fixed",
+   "system": "v1-input-count-bound",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v1-input-count-bound--leaky",
+   "system": "v1-input-count-bound",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "v10-closed-minter-pins-commitment--fixed",
+   "system": "v10-closed-minter-pins-commitment",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "v2-many-conditions--fixed",
+   "system": "v2-many-conditions",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v2-many-conditions--leaky",
+   "system": "v2-many-conditions",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "v3-last-input--fixed",
+   "system": "v3-last-input",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v3-last-input--leaky",
+   "system": "v3-last-input",
+   "variant": "leaky",
+   "accepted": 2,
+   "leaks": 1
+  },
+  {
+   "folder": "v3-own-index-branch--fixed",
+   "system": "v3-own-index-branch",
+   "variant": "fixed",
+   "accepted": 1,
+   "leaks": 0
+  },
+  {
+   "folder": "v3-own-index-branch--leaky",
+   "system": "v3-own-index-branch",
+   "variant": "leaky",
+   "accepted": 1,
+   "leaks": 1
+  },
+  {
+   "folder": "x1-combine-shared-index--fixed",
+   "system": "x1-combine-shared-index",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "x1-combine-shared-index--leaky",
+   "system": "x1-combine-shared-index",
+   "variant": "leaky",
+   "accepted": 5,
+   "leaks": 2
+  },
+  {
+   "folder": "x2-combine-functions--fixed",
+   "system": "x2-combine-functions",
+   "variant": "fixed",
+   "accepted": 2,
+   "leaks": 0
+  },
+  {
+   "folder": "x2-combine-functions--leaky",
+   "system": "x2-combine-functions",
+   "variant": "leaky",
+   "accepted": 6,
+   "leaks": 4
+  },
+  {
+   "folder": "x3-extra-input--fixed",
+   "system": "x3-extra-input",
+   "variant": "fixed",
+   "accepted": 3,
+   "leaks": 0
+  },
+  {
+   "folder": "x3-extra-input--leaky",
+   "system": "x3-extra-input",
+   "variant": "leaky",
+   "accepted": 5,
+   "leaks": 2
+  }
+ ]
+}

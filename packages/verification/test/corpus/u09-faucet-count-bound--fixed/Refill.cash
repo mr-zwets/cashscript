@@ -1,0 +1,11 @@
+contract Refill(bytes32 category) {
+    function execute() {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].tokenCategory == category + 0x01);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == tx.inputs[1].tokenCategory);
+        require(tx.outputs[1].nftCommitment == tx.inputs[1].nftCommitment);
+        require(tx.outputs[0].value > tx.inputs[0].value);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+    }
+}

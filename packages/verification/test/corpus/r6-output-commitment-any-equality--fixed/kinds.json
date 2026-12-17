@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Config": {
+      "source": "Config.cash",
+      "holds": {
+        "category": "sys",
+        "capability": "mutable",
+        "commitmentPrefix": "aa",
+        "unique": true
+      }
+    },
+    "Admin": {
+      "source": "Admin.cash",
+      "holds": {
+        "category": "sys",
+        "capability": "mutable",
+        "commitmentPrefix": "bb",
+        "unique": true
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "item": {
+      "fungibleSupply": false,
+      "closed": true
+    },
+    "sys": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "parameters": {
+        "sys": "category:sys"
+      },
+      "holds": {
+        "category": "item",
+        "capability": "minting",
+        "unique": true
+      }
+    },
+    "Cosigner": {
+      "source": "Cosigner.cash",
+      "parameters": {
+        "item": "category:item"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "none",
+        "commitment": "01",
+        "unique": true
+      }
+    }
+  },
+  "userTokens": {
+    "Item": {
+      "category": "item",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

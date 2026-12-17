@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "v": {},
+    "admin": {}
+  },
+  "contracts": {
+    "Vault": {
+      "source": "Vault.cash",
+      "parameters": {
+        "adminCategory": "category:admin"
+      },
+      "holds": {
+        "category": "v",
+        "capability": "mutable"
+      }
+    }
+  },
+  "userTokens": {
+    "adminRole": {
+      "category": "admin",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

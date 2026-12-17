@@ -1,0 +1,7 @@
+contract P() {
+    function update() {
+        require(tx.inputs.length <= 3);
+        require(tx.outputs[this.activeInputIndex].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+        require(tx.outputs[this.activeInputIndex].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+    }
+}

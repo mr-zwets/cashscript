@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "system": {
+      "fungibleSupply": false,
+      "closed": true
+    },
+    "admin": {}
+  },
+  "contracts": {
+    "Treasury": {
+      "source": "Treasury.cash",
+      "holds": {
+        "category": "system",
+        "capability": "mutable",
+        "unique": true
+      }
+    },
+    "Deposit": {
+      "source": "Deposit.cash",
+      "parameters": {
+        "category": "category:system"
+      },
+      "holds": {
+        "category": "system",
+        "capability": "none",
+        "commitment": "01"
+      }
+    },
+    "Withdraw": {
+      "source": "Withdraw.cash",
+      "parameters": {
+        "category": "category:system",
+        "adminCategory": "category:admin"
+      },
+      "holds": {
+        "category": "system",
+        "capability": "none",
+        "commitment": "02"
+      },
+      "arguments": {
+        "maxWithdrawal": "100000"
+      }
+    }
+  },
+  "userTokens": {
+    "adminRoleToken": {
+      "category": "admin",
+      "capability": "none",
+      "use": "role"
+    }
+  }
+}

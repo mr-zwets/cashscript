@@ -1,0 +1,12 @@
+contract Teller() {
+    function execute() {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].tokenCategory == 0x11111111111111111111111111111111111111111111111111111111111111a101);
+        require(tx.outputs[1].lockingBytecode == tx.inputs[1].lockingBytecode);
+        require(tx.outputs[1].tokenCategory == tx.inputs[1].tokenCategory);
+        require(tx.outputs[1].nftCommitment == tx.inputs[1].nftCommitment);
+        require(tx.inputs[2].tokenCategory == 0x22222222222222222222222222222222222222222222222222222222222222b2);
+        require(tx.outputs[2].tokenCategory == 0x22222222222222222222222222222222222222222222222222222222222222b2);
+        require(tx.outputs[2].lockingBytecode == tx.inputs[2].lockingBytecode);
+    }
+}

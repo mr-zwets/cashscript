@@ -1,0 +1,16 @@
+pragma cashscript ^0.14.0;
+
+// Holds the minting NFT of the item category; mints one item to a recipient per transaction
+contract Vault() {
+    function mint(bytes vaultLock, bytes recipient) {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs.length == 2);
+        // LEAK: the minting NFT goes to the locking bytecode the spender passes, not to this contract
+        require(tx.outputs[0].lockingBytecode == vaultLock);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        // Output 1: the new item for the recipient
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.outputs[1].lockingBytecode == recipient);
+        require(tx.outputs[1].tokenCategory == category);
+    }
+}

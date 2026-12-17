@@ -1,0 +1,6 @@
+contract T() {
+    function close() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs[0].lockingBytecode == new LockingBytecodeNullData([0x]));
+    }
+}

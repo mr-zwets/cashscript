@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false
+    },
+    "vault": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "R": {
+      "source": "R.cash",
+      "parameters": {
+        "cat": "category:sys"
+      },
+      "holds": {
+        "category": "vault",
+        "capability": "mutable"
+      }
+    },
+    "B": {
+      "source": "B.cash",
+      "holds": {
+        "category": "sys",
+        "capability": "mutable"
+      }
+    }
+  }
+}

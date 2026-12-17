@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "parameters": {
+        "policyLock": "lockingBytecode:Policy"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "minting",
+        "unique": true
+      }
+    },
+    "Policy": {
+      "source": "Policy.cash",
+      "parameters": {
+        "category": "category:sys"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "none",
+        "commitment": "01",
+        "unique": true
+      }
+    }
+  },
+  "userTokens": {
+    "receipt": {
+      "category": "sys",
+      "capability": "none",
+      "commitmentPrefix": "02",
+      "use": "role"
+    }
+  }
+}

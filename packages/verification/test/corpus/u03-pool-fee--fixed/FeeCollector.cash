@@ -1,0 +1,5 @@
+contract FeeCollector(pubkey owner) {
+    function collect(sig s) {
+        require(checkSig(s, owner));
+    }
+}

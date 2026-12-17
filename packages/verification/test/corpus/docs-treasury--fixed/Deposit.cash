@@ -1,0 +1,19 @@
+import "./shared.cash";
+
+// Immutable NFT commitment: 0x01
+contract Deposit(bytes32 category) {
+    function execute() {
+        // Function contracts sit at input 1, next to the treasury at input 0
+        require(this.activeInputIndex == 1);
+
+        // Authenticate the treasury by its tracking NFT: a mutable NFT of the system category
+        require(tx.inputs[0].tokenCategory == category + 0x01);
+
+        // Return this function contract to output 1, unchanged
+        require(isRecreatedUnchanged(1));
+
+        // The rule this function enforces: the balance only goes up and the state stays the same
+        require(tx.outputs[0].value >= tx.inputs[0].value);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+    }
+}

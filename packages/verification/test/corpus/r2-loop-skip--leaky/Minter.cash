@@ -1,0 +1,20 @@
+pragma cashscript ^0.14.0;
+
+// Holds the minting NFT of the item category; mints one item per transaction
+contract Minter() {
+    function mint() {
+        require(this.activeInputIndex == 0);
+        // The minting NFT goes back to this contract at output 0
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        // Output 1: the new item, an immutable NFT of the category
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.outputs[1].tokenCategory == category);
+        // LEAK: the body also steps the loop variable, so only every other output is checked
+        for (int i = 2; i < tx.outputs.length; i++) {
+            require(tx.outputs[i].tokenCategory == 0x);
+            i = i + 1;
+        }
+        require(tx.outputs.length >= 2);
+    }
+}

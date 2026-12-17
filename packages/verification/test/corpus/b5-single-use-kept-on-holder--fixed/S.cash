@@ -1,0 +1,1 @@
+contract S() { function use() { require(this.activeInputIndex == 0); require(tx.outputs.length == 1); require(tx.outputs[0].lockingBytecode == new LockingBytecodeNullData([0x])); require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); require(tx.outputs[0].nftCommitment == tx.inputs[this.activeInputIndex].nftCommitment); } }

@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "gate": {
+      "fungibleSupply": false
+    }
+  },
+  "contracts": {
+    "Gate": {
+      "source": "Gate.cash",
+      "parameters": {
+        "category": "category:gate"
+      },
+      "holds": [
+        {
+          "category": "gate",
+          "capability": "none",
+          "commitment": "aa"
+        },
+        {
+          "category": "gate",
+          "capability": "none",
+          "commitment": "bb"
+        }
+      ]
+    },
+    "Switch": {
+      "source": "Switch.cash",
+      "parameters": {
+        "gateLock": "lockingBytecode:Gate"
+      },
+      "holds": {
+        "category": "gate",
+        "capability": "minting",
+        "commitment": ""
+      }
+    }
+  }
+}

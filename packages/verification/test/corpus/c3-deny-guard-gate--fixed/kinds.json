@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "sys": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "parameters": {
+        "category": "category:sys"
+      },
+      "holds": {
+        "category": "sys",
+        "capability": "minting",
+        "commitmentLength": 8,
+        "unique": true
+      }
+    }
+  },
+  "userTokens": {
+    "item": {
+      "category": "sys",
+      "capability": "none",
+      "commitmentPrefix": "01",
+      "use": "role"
+    }
+  }
+}

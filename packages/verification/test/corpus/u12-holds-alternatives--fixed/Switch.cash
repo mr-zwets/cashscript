@@ -1,0 +1,21 @@
+contract Switch(bytes gateLock) {
+    function flip() {
+        require(this.activeInputIndex == 0);
+        require(tx.outputs.length == 3);
+        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+        require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+        bytes32 category = tx.inputs[0].tokenCategory.split(32)[0];
+        require(tx.inputs[1].lockingBytecode == gateLock);
+        bytes old = tx.inputs[1].nftCommitment;
+        require(old == 0xaa || old == 0xbb);
+        require(tx.outputs[1].tokenCategory == 0x);
+        require(tx.outputs[2].lockingBytecode == gateLock);
+        require(tx.outputs[2].tokenCategory == category);
+        if (old == 0xaa) {
+            require(tx.outputs[2].nftCommitment == 0xbb);
+        } else {
+            require(tx.outputs[2].nftCommitment == 0xaa);
+        }
+    }
+}

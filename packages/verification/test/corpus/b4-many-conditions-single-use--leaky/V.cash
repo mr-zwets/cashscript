@@ -1,0 +1,15 @@
+contract V(bytes32 proofCat) { function redeem(int sel) {
+  require(this.activeInputIndex == 0);
+  require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+ require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
+  if (sel == 0) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[1].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 1) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[2].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 2) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[3].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 3) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[4].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 4) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[5].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 5) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[6].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 6) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[7].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 7) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[8].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  if (sel == 8) { require(tx.inputs[1].tokenCategory == proofCat); require(tx.outputs[9].lockingBytecode == tx.inputs[0].lockingBytecode); }
+  require(sel >= 0);
+} }

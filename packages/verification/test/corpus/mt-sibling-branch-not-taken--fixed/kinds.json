@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "categories": {
+    "item": {
+      "fungibleSupply": false,
+      "closed": true
+    }
+  },
+  "contracts": {
+    "Minter": {
+      "source": "Minter.cash",
+      "parameters": {
+        "cat": "category:item"
+      },
+      "holds": {
+        "category": "item",
+        "capability": "minting"
+      }
+    },
+    "Cosigner": {
+      "source": "Cosigner.cash",
+      "holds": {
+        "category": "item",
+        "capability": "none",
+        "commitment": "01"
+      }
+    }
+  }
+}

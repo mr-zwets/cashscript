@@ -1,0 +1,12 @@
+pragma cashscript ^0.14.0;
+
+// Holds the mutable state NFT of the system category (commitment: a 4-byte counter)
+contract State(bytes32 sys) {
+    function update() {
+        require(this.activeInputIndex == 0);
+        // The guard at input 1 (immutable NFT 0x01 of the system category) enforces the update rules
+        require(tx.inputs[1].tokenCategory == sys);
+        // LEAK: the cast also accepts other encodings of 1, such as 0x0100
+        require(int(tx.inputs[1].nftCommitment) == 1);
+    }
+}
