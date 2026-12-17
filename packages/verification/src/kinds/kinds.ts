@@ -2,10 +2,11 @@
 // token (category, capability, commitment shape), what each constructor parameter stands for, and facts about the
 // categories. It lists no transactions: what a transaction may do is read from the code.
 //
-// This is the format of the layout check (schemaVersion 1) with four verification extensions, all optional:
+// This is the format of the layout check (schemaVersion 1) with five verification extensions, all optional:
 // `artifact` (a compiled artifact instead of a source), `arguments` (values of parameters with role `other`),
-// `companion` (the contract whose UTXO is created at the next output index, for outpoint adjacency) and
-// `excludeFunctions` (functions trusted never to run, with a reason). SOUNDNESS.md says what each field becomes.
+// `commitmentMinLength` (a minimum commitment length), `companion` (the contract whose UTXO is created at the next
+// output index, for outpoint adjacency) and `excludeFunctions` (functions trusted never to run, with a reason).
+// SOUNDNESS.md says what each field becomes.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -88,7 +89,12 @@ export class KindsError extends Error {}
 
 export function readKindsFile(file: string): SystemKinds {
   if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new KindsError(`No such file: ${file}`);
-  const text = fs.readFileSync(file, 'utf8');
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new KindsError(`${file}: could not read file: ${(error as Error).message}`);
+  }
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -133,9 +139,20 @@ function checkUserAuthority(contracts: Map<string, ContractKind>, userTokens: Ma
   }
 }
 
+const IDENTIFIER = /^[A-Za-z_][\w]*$/;
+
+function checkIdentifier(name: string, what: string): void {
+  if (!IDENTIFIER.test(name)) {
+    throw new KindsError(
+      `${what} "${name}": expected an identifier (letters, digits and underscores, not starting with a digit)`,
+    );
+  }
+}
+
 function parseCategories(value: unknown): Map<string, CategoryFacts> {
   const result = new Map<string, CategoryFacts>();
   for (const [name, raw] of Object.entries(expectObject(value, 'categories'))) {
+    checkIdentifier(name, 'categories');
     const where = `categories.${name}`;
     const entry = expectObject(raw, where);
     expectKeys(entry, ['fungibleSupply', 'closed', 'id'], where);
@@ -155,6 +172,7 @@ function parseContracts(value: unknown, categories: Map<string, CategoryFacts>):
   const result = new Map<string, ContractKind>();
   if (Object.keys(expectObject(value, 'contracts')).length === 0) throw new KindsError('contracts: no contract declared');
   for (const [name, raw] of Object.entries(expectObject(value, 'contracts'))) {
+    checkIdentifier(name, 'contracts');
     const where = `contracts.${name}`;
     const entry = expectObject(raw, where);
     expectKeys(entry, ['source', 'artifact', 'parameters', 'arguments', 'holds', 'companion', 'excludeFunctions'], where);
@@ -181,7 +199,7 @@ function parseParameters(
   where: string,
   categories: Map<string, CategoryFacts>,
 ): Record<string, ParameterRole> {
-  const result: Record<string, ParameterRole> = {};
+  const result: Record<string, ParameterRole> = Object.create(null);
   for (const [name, raw] of Object.entries(expectObject(value, where))) {
     result[name] = parseRole(expectString(raw, `${where}.${name}`), `${where}.${name}`, categories);
   }
@@ -189,7 +207,7 @@ function parseParameters(
 }
 
 function parseArguments(value: unknown, where: string): Record<string, ArgumentValue> {
-  const result: Record<string, ArgumentValue> = {};
+  const result: Record<string, ArgumentValue> = Object.create(null);
   for (const [name, raw] of Object.entries(expectObject(value, where))) {
     if (typeof raw === 'boolean') result[name] = raw;
     else if (typeof raw === 'number' && Number.isSafeInteger(raw)) result[name] = raw;
@@ -210,7 +228,7 @@ function parseCompanion(value: unknown, where: string): { contract: string; offs
 }
 
 function parseReasons(value: unknown, where: string): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   for (const [name, raw] of Object.entries(expectObject(value, where))) {
     const reason = expectString(raw, `${where}.${name}`);
     if (reason.trim().length < 10) throw new KindsError(`${where}.${name}: give the reason the function is trusted`);
@@ -223,7 +241,9 @@ function parseRole(text: string, where: string, categories: Map<string, Category
   const match = /^(category|lockingBytecode|scriptHash):([A-Za-z_][\w]*)$/.exec(text);
   if (text === 'other') return { kind: 'other' };
   if (!match)
-    throw new KindsError(`${where}: expected "category:<name>", "lockingBytecode:<Contract>" or "scriptHash:<Contract>"`);
+    throw new KindsError(
+      `${where}: expected "category:<name>", "lockingBytecode:<Contract>", "scriptHash:<Contract>" or "other"`,
+    );
   const [, role, name] = match;
   if (role === 'category') {
     if (!categories.has(name)) throw new KindsError(`${where}: unknown category "${name}"`);
@@ -293,6 +313,7 @@ function parseCommitment(
 function parseUserTokens(value: unknown, categories: Map<string, CategoryFacts>): Map<string, UserToken> {
   const result = new Map<string, UserToken>();
   for (const [name, raw] of Object.entries(expectObject(value, 'userTokens'))) {
+    checkIdentifier(name, 'userTokens');
     const where = `userTokens.${name}`;
     const entry = expectObject(raw, where);
     const use = entry.use ?? 'role';
@@ -323,11 +344,16 @@ function checkReferences(contracts: Map<string, ContractKind>, userTokens: Map<s
         throw new KindsError(`contracts.${contract.name}.parameters.${parameter}: unknown contract "${role.contract}"`);
       }
     }
-    if (contract.companion !== undefined && !contracts.has(contract.companion.contract)) {
-      throw new KindsError(`contracts.${contract.name}.companion: unknown contract "${contract.companion.contract}"`);
+    if (contract.companion !== undefined) {
+      if (!contracts.has(contract.companion.contract)) {
+        throw new KindsError(`contracts.${contract.name}.companion: unknown contract "${contract.companion.contract}"`);
+      }
+      if (contract.companion.contract === contract.name) {
+        throw new KindsError(`contracts.${contract.name}.companion: a contract cannot be its own companion`);
+      }
     }
     for (const parameter of Object.keys(contract.arguments)) {
-      const role = contract.parameters[parameter];
+      const role = Object.hasOwn(contract.parameters, parameter) ? contract.parameters[parameter] : undefined;
       if (role !== undefined && role.kind !== 'other') {
         throw new KindsError(`contracts.${contract.name}.arguments.${parameter}: the parameter has role ${role.kind}`);
       }

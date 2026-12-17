@@ -16,7 +16,7 @@
     "edits": [
       {
         "file": "kinds/generate.ts",
-        "find": "    out.unsupported.push({\n      declaration: path,\n      kind: 'property',\n      reason: 'where fungible tokens sit is not verified (token amounts are not modelled)',\n    });\n",
+        "find": "    out.unsupported.push({\n      declaration: path,\n      kind: 'property',\n      reason: `where fungible tokens sit is not verified${suffix} (token amounts are not modelled)`,\n    });\n",
         "replace": ""
       }
     ]
@@ -227,6 +227,50 @@
         "file": "engine/script/interpreter.ts",
         "find": "      if (feasible) reads.add(i);",
         "replace": "      if (false) reads.add(i);"
+      }
+    ]
+  },
+  {
+    "id": "E06",
+    "name": "unique hypothesis encoded over instead of under",
+    "edits": [
+      {
+        "file": "spec/encode.ts",
+        "find": "  if (invariant.kind === 'unique') return countMatching(z3, tx.inputs, invariant.matches, 'under', universe).le(1);",
+        "replace": "  if (invariant.kind === 'unique') return countMatching(z3, tx.inputs, invariant.matches, 'over', universe).le(1);"
+      }
+    ]
+  },
+  {
+    "id": "E07",
+    "name": "paired violation ignores offset sign",
+    "edits": [
+      {
+        "file": "spec/encode.ts",
+        "find": "  const other = tx.outputs[j + invariant.offset];",
+        "replace": "  const other = tx.outputs[j + 1];"
+      }
+    ]
+  },
+  {
+    "id": "G06",
+    "name": "userTokens fungible unique silently dropped",
+    "edits": [
+      {
+        "file": "kinds/generate.ts",
+        "find": "    if (shape.unique) reasons.push('uniqueness of fungible tokens is not verified');",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "id": "R01",
+    "name": "emit-smt with empty properties exits 0 instead of 3",
+    "edits": [
+      {
+        "file": "verify/result.ts",
+        "find": "  if (result.emittedOnly) return EXIT.unknown;",
+        "replace": ""
       }
     ]
   }

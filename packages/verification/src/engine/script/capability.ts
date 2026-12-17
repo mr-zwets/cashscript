@@ -71,11 +71,11 @@ export interface CapabilityModel {
   outCount: Num;
 }
 
-type CatView = { catId: Num | number; cls: Num | number };
+type CatView = { catId: Num | number; cls: Num | number; outpointGuard?: number };
 type ScriptView = { kind: 'in' | 'out'; i: number } | { kind: 'const'; id: number };
 type HeadView = { head: Num | number; guard: Bool | null; fromSlot: boolean };
 
-export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number): CapabilityModel {
+export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number): CapabilityModel {
   const outCount = countPresent(z3, tx, 'out');
   const inCount = countPresent(z3, tx, 'in');
   const exact = (e: Bool): EqualityResult => ({ e, lossy: false });
@@ -106,8 +106,14 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
     if (v.k === 'field' && v.f === 'outCat') return { catId: tx.outputs[v.i].category, cls: catClass(v.i, 'out') };
     if (v.k === 'split' && v.at === 32 && v.side === 'L') {
       const inner = catView(v.v);
-      // split(32)[0] is always the bare 32 bytes
-      if (inner) return { catId: inner.catId, cls: 1 };
+      // split(32)[0] is always the bare 32 bytes; preserve outpointGuard so non-genesis outpoints are not over-constrained
+      if (inner) {
+        return {
+          catId: inner.catId,
+          cls: 1,
+          ...(inner.outpointGuard === undefined ? {} : { outpointGuard: inner.outpointGuard }),
+        };
+      }
     }
     if (v.k === 'cat' && v.parts.length === 2) return appendedCategory(v.parts[0], v.parts[1]);
     if (v.k === 'bytes' && v.v.length === 0) return { catId: NO_CATEGORY, cls: 0 };
@@ -115,11 +121,13 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
     return null;
   }
 
-  // A base category (another category view, or a bare outpoint hash, which creates a genesis category) with a
-  // capability byte appended. The result is a real category string only when the base is bare; any other base maps to
-  // one of the non-category classes, which keeps equality exact.
+  // A base category (another category view, or a bare outpoint hash, which creates a genesis category when
+  // outpointIndex == 0) with a capability byte appended. When derived from an outpoint, the category id equality holds
+  // only when `outpointIndex == 0` (sibling non-genesis outputs can carry the txid of an existing declared category),
+  // whereas the suffix class (33-byte mutable/minting) holds unconditionally.
   function appendedCategory(a: SVal, b: SVal): CatView | null {
     const base = catView(a);
+    const outpointGuard = base ? base.outpointGuard : a.k === 'outpoint' ? a.i : undefined;
     const baseId: Num | number | null =
       base?.catId ?? (a.k === 'outpoint' ? tx.inputs[a.i].outpointTx.add(GENESIS_BASE) : null);
     const suffix =
@@ -130,17 +138,26 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
     const baseClass: Num | number = base ? base.cls : 1;
     if (typeof baseClass === 'number') {
       const cls = APPEND_CLASS[baseClass]?.[suffix];
-      return cls === undefined ? null : { catId: baseId, cls };
+      return cls === undefined ? null : { catId: baseId, cls, ...(outpointGuard === undefined ? {} : { outpointGuard }) };
     }
+    // Only a bare field view has symbolic class guaranteed to lie in 0..3; chained appends on a field can yield 4..9
+    if (a.k !== 'field') return null;
     // a field's class is always 0..3, so the chain is total
     const cls = [3, 2, 1].reduce<Num>(
       (acc, c) => z3.If(baseClass.eq(c), z3.Int.val(APPEND_CLASS[c][suffix]), acc),
       z3.Int.val(APPEND_CLASS[0][suffix]),
     );
-    return { catId: baseId, cls };
+    return { catId: baseId, cls, ...(outpointGuard === undefined ? {} : { outpointGuard }) };
   }
 
-  const eqCategory = (x: CatView, y: CatView): Bool => z3.And(eqInt(x.catId, y.catId), eqInt(x.cls, y.cls));
+  const eqCategory = (x: CatView, y: CatView): EqualityResult => {
+    const sameClass = eqInt(x.cls, y.cls);
+    const sameId = eqInt(x.catId, y.catId);
+    if (x.outpointGuard === undefined && y.outpointGuard === undefined) return exact(z3.And(sameId, sameClass));
+    if (x.outpointGuard !== undefined && y.outpointGuard !== undefined) return exact(z3.And(sameId, sameClass));
+    const index = (x.outpointGuard ?? y.outpointGuard) as number;
+    return lossy(z3.And(sameClass, z3.Implies(tx.inputs[index].outpointIndex.eq(0), sameId)));
+  };
 
   // `tokenCategory.split(32)[1]`: empty for a bare category, 0x01 for mutable, 0x02 for minting, i.e. the suffix
   // classes 1..3. Exact: a field without a category makes the split fail in the VM, which this equality reports false
@@ -159,10 +176,11 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
   };
 
   // ---- locking bytecode ----
+  // Note: `activeBytecode` is intentionally NOT mapped to the input's locking script: for P2SH/P2SH32 contracts it is
+  // the redeem script (which routinely starts with 0x76 = OP_DUP, colliding with the P2PKH ATTACKER prefix).
   function scriptView(v: SVal): ScriptView | null {
     if (v.k === 'field' && v.f === 'utxoBytecode') return { kind: 'in', i: v.i };
     if (v.k === 'field' && v.f === 'outBytecode') return { kind: 'out', i: v.i };
-    if (v.k === 'activeBytecode') return { kind: 'in', i: activeIndex };
     if (v.k === 'seed' && v.seed.kind === 'script') return { kind: 'const', id: v.seed.id as number };
     // a constant or built locking script, classified by its first byte
     const lead = leadingByte(v);
@@ -347,7 +365,7 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
     }
     const ca = catView(a);
     const cb = catView(b);
-    if (ca && cb) return exact(eqCategory(ca, cb));
+    if (ca && cb) return eqCategory(ca, cb);
     const sameScript = eqScript(a, b);
     if (sameScript) return lossy(sameScript);
     if (commitSlot(a) || commitSlot(b)) return commitmentEquality(a, b);
@@ -386,26 +404,26 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
     if (ea !== null || eb !== null) {
       let e: Bool | null = null;
       if (ea !== null && eb !== null) e = ea.eq(eb);
-      else if (ea !== null && b.k === 'bytes' && b.v.length <= 6) e = ea.eq(bytesToNum(b.v));
-      else if (eb !== null && a.k === 'bytes' && a.v.length <= 6) e = eb.eq(bytesToNum(a.v));
+      else if (ea !== null && b.k === 'bytes') e = ea.eq(z3.Int.val(bytesToBigNum(b.v)));
+      else if (eb !== null && a.k === 'bytes') e = eb.eq(z3.Int.val(bytesToBigNum(a.v)));
       return { k: 'bool', e };
     }
     if (a.k === 'bytes' && b.k === 'bytes') {
-      return { k: 'bytes', v: bytesToNum(a.v) === bytesToNum(b.v) ? Uint8Array.of(1) : new Uint8Array() };
+      return { k: 'bytes', v: bytesToBigNum(a.v) === bytesToBigNum(b.v) ? Uint8Array.of(1) : new Uint8Array() };
     }
     return { k: 'bool', e: null };
   }
 
   function numVal(v: SVal): Num | null {
-    if (v.k === 'bytes') return v.v.length <= 6 ? z3.Int.val(bytesToNum(v.v)) : null;
+    if (v.k === 'bytes') return z3.Int.val(bytesToBigNum(v.v));
     return intField(v);
   }
 
   function compare(op: number, top: SVal, second: SVal): SVal {
     // `second OP top` in stack order. Two concrete numbers compare concretely, as the VM does: a symbolic result would
     // make the interpreter fork on a comparison the VM never branches on, which a loop counter turns into non-termination
-    if (second.k === 'bytes' && top.k === 'bytes' && second.v.length <= 6 && top.v.length <= 6) {
-      const result = concreteCompare(op, bytesToNum(second.v), bytesToNum(top.v));
+    if (second.k === 'bytes' && top.k === 'bytes') {
+      const result = concreteCompare(op, bytesToBigNum(second.v), bytesToBigNum(top.v));
       if (result !== null) return { k: 'bytes', v: result ? Uint8Array.of(1) : new Uint8Array() };
     }
     const av = numVal(second);
@@ -428,7 +446,7 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, activeIndex: number)
   return { equalConstraint, numEqResult, compare, lengthOf: lengthNum, numValue: numVal, inCount, outCount };
 }
 
-function concreteCompare(op: number, a: number, b: number): boolean | null {
+function concreteCompare(op: number, a: bigint, b: bigint): boolean | null {
   if (op === Op.OP_LESSTHANOREQUAL) return a <= b;
   if (op === Op.OP_GREATERTHANOREQUAL) return a >= b;
   if (op === Op.OP_LESSTHAN) return a < b;

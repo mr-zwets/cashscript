@@ -4,7 +4,8 @@ Analyses of CashScript contracts, with the command line tool `cashcheck`. Today:
 input, but what it allows depends on the whole transaction. The summary answers, per function: which signatures it
 checks, and for every input and output it mentions, which fields its checks constrain and how. It is built by
 symbolic evaluation of the AST that `cashc` type-checks, and generates no code. Lints (CashScript#496) would become a
-`lint` command of the same tool; there is deliberately no `verify` command, because nothing here is proven.
+`lint` command of the same tool; `cashcheck verify` delegates bounded bytecode verification to the optional
+`@cashscript/verification` package (with an external native `z3`).
 
 `@cashscript/analysis` is not published yet (`private: true`). Its API and its JSON format are not stable: they may change in
 any release, the JSON with its `schemaVersion`.
@@ -22,6 +23,7 @@ cd packages/analysis
 node dist/cashcheck-cli.js summary ../../examples/hodl_vault.cash               # text
 node dist/cashcheck-cli.js summary ../../examples/hodl_vault.cash --json        # JSON, schemaVersion 2
 node dist/cashcheck-cli.js summary ../../examples/hodl_vault.cash --function spend
+node dist/cashcheck-cli.js verify path/to/system.kinds.json                     # requires @cashscript/verification + native z3
 ```
 
 The options `-S, --skip-enforce-function-parameter-types` and `-L, --skip-enforce-locktime-guard` are the cashc
@@ -36,9 +38,10 @@ console.log(renderSummaryText(summary));
 JSON.stringify(summary); // the JSON output
 ```
 
-The exit code is 0 when the summary was produced, whatever it says, and 1 for usage errors, missing files and
-contracts that do not compile. Errors that are not about the input are bugs, printed with an `Internal error:`
-prefix.
+The exit code for `summary` is 0 when the summary was produced, whatever it says, and 1 for usage errors, missing files and
+contracts that do not compile. For `verify`, exit codes are 0 (all properties proved), 2 (counterexample found), 3
+(unknown or `--emit-smt`), and 1 (errors); see `packages/verification/README.md` for options and details. Errors that
+are not about the input are bugs, printed with an `Internal error:` prefix.
 
 ## Sample output
 

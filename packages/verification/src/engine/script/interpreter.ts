@@ -10,8 +10,16 @@
 import type { SymbolicTx } from '../model.js';
 import type { Bool, Z3 } from '../z3.js';
 import { makeCapabilityModel } from './capability.js';
-import { Op, opName, bytesToNum, inlineFunctions, smallIntPush, type Script as ScriptOps } from './script.js';
-import { OPAQUE, constBytes, num, numToBytes, type SVal } from './value.js';
+import {
+  Op,
+  opName,
+  bytesToBigNum,
+  inlineFunctions,
+  isTruthyBytes,
+  smallIntPush,
+  type Script as ScriptOps,
+} from './script.js';
+import { OPAQUE, bigNumToBytes, constBytes, num, numToBytes, type SVal } from './value.js';
 
 export { ARG, argOfLength, seedCategory, seedOpaque, seedScript, seedSelector } from './value.js';
 export type { SVal, Seed } from './value.js';
@@ -78,7 +86,12 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const cap = makeCapabilityModel(z3, tx, opts.activeIndex);
 
   function toIndex(v: SVal): number {
-    if (v.k === 'bytes') return bytesToNum(v.v);
+    if (v.k === 'bytes') {
+      const n = bytesToBigNum(v.v);
+      if (n < 0n) return -1;
+      if (n > BigInt(Number.MAX_SAFE_INTEGER)) return Number.MAX_SAFE_INTEGER;
+      return Number(n);
+    }
     if (v.k === 'num' && v.e === null) throw new Error('symbolic index unsupported');
     throw new Error(`cannot resolve index from ${v.k}`);
   }
@@ -91,10 +104,10 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     return i;
   }
 
-  // The VM truth value of a stack item: a predicate as is, a concrete number by its reading, anything else unknown
+  // The VM truth value of a stack item: a predicate as is, a concrete byte string via CastToBool, anything else unknown
   const truth = (v: SVal): Truth => {
     if (v.k === 'bool') return { e: v.e, lossy: v.lossy === true };
-    if (v.k === 'bytes') return { e: v.v.length <= 6 ? z3.Bool.val(bytesToNum(v.v) !== 0) : null, lossy: false };
+    if (v.k === 'bytes') return { e: z3.Bool.val(isTruthyBytes(v.v)), lossy: false };
     return { e: null, lossy: false };
   };
   const boolVal = (t: Truth): SVal => ({ k: 'bool', e: t.e, ...(t.lossy ? { lossy: true } : {}) });
@@ -104,7 +117,9 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   // `a + sign*b`: concrete on two constants (index arithmetic must stay concrete), a linear expression on a constant
   // and a resolved number, opaque otherwise
   const addSub = (a: SVal, b: SVal, sign: 1 | -1): SVal => {
-    if (a.k === 'bytes' && b.k === 'bytes') return constBytes(numToBytes(bytesToNum(a.v) + sign * bytesToNum(b.v)));
+    if (a.k === 'bytes' && b.k === 'bytes') {
+      return constBytes(bigNumToBytes(bytesToBigNum(a.v) + BigInt(sign) * bytesToBigNum(b.v)));
+    }
     if (a.k !== 'bytes' && b.k !== 'bytes') return num(null);
     const ea = cap.numValue(a);
     const eb = cap.numValue(b);
@@ -188,7 +203,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     // a concrete false requirement cannot occur on chain: prune
     const verify = (v: SVal): void => {
       if (v.k === 'bytes') {
-        if (bytesToNum(v.v) === 0) feasible = false;
+        if (!isTruthyBytes(v.v)) feasible = false;
       } else if (v.k === 'bool' && v.e) cons.push(v.e);
     };
     const pushData = (data: Uint8Array): void => {
@@ -306,7 +321,10 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           // content opaque; the length is the (concrete) size argument
           const size = pop();
           pop();
-          push(size.k === 'bytes' ? { k: 'sized', len: bytesToNum(size.v) } : OPAQUE);
+          const len = size.k === 'bytes' ? bytesToBigNum(size.v) : null;
+          push(
+            len !== null && len >= 0n && len <= BigInt(Number.MAX_SAFE_INTEGER) ? { k: 'sized', len: Number(len) } : OPAQUE,
+          );
           break;
         }
         // byte-string results of unmodelled content
@@ -352,7 +370,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           const b = pop();
           const a = pop();
           const eq = cap.numEqResult(a, b);
-          if (eq.k === 'bytes' && eq.v.length <= 6) push(concreteFlag(bytesToNum(eq.v) === 0));
+          if (eq.k === 'bytes') push(concreteFlag(!isTruthyBytes(eq.v)));
           else push(negate(truth(eq)));
           break;
         }
@@ -375,8 +393,8 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         // necessary conditions
         case Op.OP_NOT: {
           const v = pop();
-          if (v.k === 'bytes' && v.v.length <= 6) {
-            push(concreteFlag(bytesToNum(v.v) === 0));
+          if (v.k === 'bytes') {
+            push(concreteFlag(!isTruthyBytes(v.v)));
             break;
           }
           // a predicate this path already branched on is settled, so its negation is concrete (a compiled `while`
@@ -628,7 +646,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         case Op.OP_UNTIL: {
           const cond = pop();
           const beginIp = matchBegin(script, i);
-          const exit = cond.k === 'bytes' ? bytesToNum(cond.v) !== 0 : null;
+          const exit = cond.k === 'bytes' ? isTruthyBytes(cond.v) : null;
           if (exit === true) break;
           if (fuel <= 0) throw new Error(`loop fuel exhausted at ip ${i}`);
           if (exit === false) {
@@ -688,7 +706,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       run(execThen ? i + 1 : (elseStart ?? endIp), stack.slice(), altstack.slice(), c2, new Set(reads), branchDecided, fuel);
     };
     if (cond.k === 'bytes') {
-      go(bytesToNum(cond.v) !== 0);
+      go(isTruthyBytes(cond.v));
       return;
     }
     const known = correlatable ? decided.get(cond) : undefined;
@@ -778,7 +796,10 @@ function scanBranch(script: ScriptOps, ifIp: number): Branch {
         continue;
       }
       return { elseStart: elseStart === null ? null : elseStart + 1, endIp: i + 1 };
-    } else if (op === Op.OP_ELSE && depth === 0) elseStart = i;
+    } else if (op === Op.OP_ELSE && depth === 0) {
+      if (elseStart !== null) throw new Error('multiple OP_ELSE');
+      elseStart = i;
+    }
   }
   throw new Error('unmatched OP_IF');
 }

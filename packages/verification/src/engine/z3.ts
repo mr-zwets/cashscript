@@ -28,11 +28,16 @@ type ProcessWithZ3 = NodeJS.Process & { [CONTEXT_KEY]?: Promise<Z3> };
  */
 export async function getContext(): Promise<Z3> {
   const holder = process as ProcessWithZ3;
-  holder[CONTEXT_KEY] ??= init().then(({ Context, Z3: lowLevel }) => {
-    const context = Context('main');
-    lowLevel.enable_concurrent_dec_ref(context.ptr);
-    return context;
-  });
+  holder[CONTEXT_KEY] ??= init()
+    .then(({ Context, Z3: lowLevel }) => {
+      const context = Context('main');
+      lowLevel.enable_concurrent_dec_ref(context.ptr);
+      return context;
+    })
+    .catch((error) => {
+      delete holder[CONTEXT_KEY];
+      throw error;
+    });
   return holder[CONTEXT_KEY];
 }
 
@@ -93,9 +98,9 @@ export interface NativeSolverOptions {
  * treat it as "not decided", never as `unsat`.
  */
 export type Decision =
-  | { verdict: 'sat'; model: Map<string, string>; file: string; ms: number }
-  | { verdict: 'unsat'; file: string; ms: number }
-  | { verdict: 'unknown'; reason: string; file: string; ms: number };
+  | { verdict: 'sat'; model: Map<string, string>; file?: string; ms: number }
+  | { verdict: 'unsat'; file?: string; ms: number }
+  | { verdict: 'unknown'; reason: string; file?: string; ms: number };
 
 /** The verdict of a run: the first token of z3's output, and nothing else will do. */
 export function readVerdict(stdout: string): 'sat' | 'unsat' | 'unknown' | 'timeout' | null {
@@ -107,31 +112,44 @@ export function readVerdict(stdout: string): 'sat' | 'unsat' | 'unknown' | 'time
 /** What a finished process reported, before interpretation. */
 export interface ProcessOutcome {
   stdout: string;
+  stderr?: string;
   exitCode: number | null;
+  signal?: string | null;
   killed: boolean;
   spawnError?: string;
 }
 
 /**
- * Interpret a finished z3 process. A non-zero exit is tolerated only when stdout carries a negative verdict: a
- * `(get-model)` after an unsat `(check-sat)` is an error z3 reports with exit code 1, and that run decided the query.
- * A `sat` that also failed is never accepted (its model may be truncated), and a killed process never is.
+ * Interpret a finished z3 process. A non-zero exit is tolerated only when stdout carries `unsat` with exit code 1 and
+ * no signal: a `(get-model)` after an unsat `(check-sat)` is an error z3 reports with exit code 1, and that run
+ * decided the query. A `sat` that also failed, or any killed/signalled process, is never accepted.
  */
 export function interpretOutcome(
   outcome: ProcessOutcome,
 ): { verdict: 'sat'; stdout: string } | { verdict: 'unsat' } | { verdict: 'unknown'; reason: string } {
   if (outcome.spawnError !== undefined) return { verdict: 'unknown', reason: `z3 did not run: ${outcome.spawnError}` };
-  if (outcome.killed) return { verdict: 'unknown', reason: 'timeout (the z3 process was stopped)' };
+  if (outcome.killed || (outcome.signal !== undefined && outcome.signal !== null)) {
+    return {
+      verdict: 'unknown',
+      reason: outcome.killed ? 'timeout (the z3 process was stopped)' : `z3 terminated by signal ${outcome.signal}`,
+    };
+  }
   const verdict = readVerdict(outcome.stdout);
   if (verdict === null) {
-    return { verdict: 'unknown', reason: `z3 gave no verdict: ${firstLine(outcome.stdout) || '<no output>'}` };
+    const detail = firstLine(outcome.stdout) || firstLine(outcome.stderr ?? '') || '<no output>';
+    return { verdict: 'unknown', reason: `z3 gave no verdict: ${detail}` };
   }
   if (verdict === 'timeout') return { verdict: 'unknown', reason: 'timeout' };
   if (verdict === 'unknown') return { verdict: 'unknown', reason: 'z3 answered unknown' };
   if (outcome.exitCode !== 0 && verdict === 'sat') {
     return { verdict: 'unknown', reason: `z3 answered sat but exited with code ${outcome.exitCode}` };
   }
-  if (verdict === 'unsat') return { verdict: 'unsat' };
+  if (verdict === 'unsat') {
+    if (outcome.exitCode !== 0 && outcome.exitCode !== 1) {
+      return { verdict: 'unknown', reason: `z3 answered unsat but exited with code ${outcome.exitCode}` };
+    }
+    return { verdict: 'unsat' };
+  }
   return { verdict: 'sat', stdout: outcome.stdout };
 }
 
@@ -140,18 +158,21 @@ function firstLine(text: string): string {
 }
 
 let queryCounter = 0;
-let defaultDirectory: string | undefined;
 
-/** Write a query to its `.smt2` file and return the path. */
+/** Write a query to its `.smt2` file inside `smtDir` (or a fresh temp directory if omitted) and return the path. */
 export function writeQuery(text: string, label: string, smtDir?: string): string {
-  const directory = smtDir ?? (defaultDirectory ??= fs.mkdtempSync(path.join(os.tmpdir(), 'cashscript-verify-')));
-  fs.mkdirSync(directory, { recursive: true });
-  const file = path.join(
-    directory,
-    `${String(++queryCounter).padStart(4, '0')}-${label.replace(/[^A-Za-z0-9_.-]+/g, '_')}.smt2`,
-  );
-  fs.writeFileSync(file, text);
-  return file;
+  const ephemeral = smtDir === undefined;
+  const directory = ephemeral ? fs.mkdtempSync(path.join(os.tmpdir(), 'cashscript-verify-')) : path.resolve(smtDir);
+  try {
+    fs.mkdirSync(directory, { recursive: true });
+    const slug = label.replace(/[^A-Za-z0-9_.-]+/g, '_').slice(0, 120);
+    const file = path.join(directory, `${String(++queryCounter).padStart(4, '0')}-${slug}.smt2`);
+    fs.writeFileSync(file, text);
+    return file;
+  } catch (error) {
+    if (ephemeral) fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** The z3 executable to run: the option, else `Z3_BIN`, else `z3` on the PATH. */
@@ -159,11 +180,19 @@ export function z3Binary(options: Pick<NativeSolverOptions, 'bin'>): string {
   return options.bin ?? process.env.Z3_BIN ?? 'z3';
 }
 
-/** Whether a usable native z3 is available (`z3 -version` runs and names itself). */
+const MIN_Z3_MAJOR = 4;
+const MIN_Z3_MINOR = 12;
+
+/** Whether a usable native z3 (>= 4.12) is available (`z3 -version` exits 0 and reports its version). */
 export async function probeZ3(options: Pick<NativeSolverOptions, 'bin'> = {}): Promise<string | null> {
   const outcome = await runProcess(z3Binary(options), ['-version'], 20_000);
-  if (outcome.spawnError !== undefined || outcome.killed) return null;
-  return /Z3 version/i.test(outcome.stdout) ? outcome.stdout.trim() : null;
+  if (outcome.spawnError !== undefined || outcome.killed || outcome.exitCode !== 0) return null;
+  const match = /Z3 version\s+(\d+)\.(\d+)/i.exec(outcome.stdout);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major < MIN_Z3_MAJOR || (major === MIN_Z3_MAJOR && minor < MIN_Z3_MINOR)) return null;
+  return outcome.stdout.trim();
 }
 
 /**
@@ -171,32 +200,54 @@ export async function probeZ3(options: Pick<NativeSolverOptions, 'bin'> = {}): P
  * satisfiable, bring back the model as a `constant name -> value` map.
  */
 export async function decideNative(text: string, label: string, options: NativeSolverOptions): Promise<Decision> {
+  if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+    throw new RangeError(`timeoutMs must be a positive finite number, got ${options.timeoutMs}`);
+  }
   const seconds = Math.max(1, Math.ceil(options.timeoutMs / 1000));
+  const keepFile = options.smtDir !== undefined;
   const file = writeQuery(`(set-logic QF_LIA)\n${text}\n(check-sat)\n(get-model)\n`, label, options.smtDir);
   const started = Date.now();
   const args = [...(options.prefixArgs ?? []), `-T:${seconds}`, '-smt2', file];
-  // The process limit backs up z3's own: a run that does not stop by itself is killed, and that is never a verdict
-  const outcome = await runProcess(z3Binary(options), args, options.timeoutMs + 15_000);
-  const ms = Date.now() - started;
-  const result = interpretOutcome(outcome);
-  if (result.verdict === 'unknown') return { verdict: 'unknown', reason: result.reason, file, ms };
-  if (result.verdict === 'unsat') return { verdict: 'unsat', file, ms };
-  return { verdict: 'sat', model: parseModel(result.stdout), file, ms };
+  try {
+    // The process limit backs up z3's own: a run that does not stop by itself is killed, and that is never a verdict
+    const outcome = await runProcess(z3Binary(options), args, options.timeoutMs + 15_000);
+    const ms = Date.now() - started;
+    const result = interpretOutcome(outcome);
+    const saved = keepFile ? { file } : {};
+    if (result.verdict === 'unknown') return { verdict: 'unknown', reason: result.reason, ...saved, ms };
+    if (result.verdict === 'unsat') return { verdict: 'unsat', ...saved, ms };
+    return { verdict: 'sat', model: parseModel(result.stdout), ...saved, ms };
+  } finally {
+    if (!keepFile) fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
 }
 
 function runProcess(bin: string, args: string[], timeoutMs: number): Promise<ProcessOutcome> {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1 << 28, windowsHide: true }, (error, stdout) => {
+    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1 << 28, windowsHide: true }, (error, stdout, stderr) => {
       if (error === null) {
-        resolve({ stdout, exitCode: 0, killed: false });
+        resolve({ stdout, stderr, exitCode: 0, signal: null, killed: false });
         return;
       }
-      const failure = error as NodeJS.ErrnoException & { killed?: boolean; code?: number | string };
+      const failure = error as NodeJS.ErrnoException & { killed?: boolean; code?: number | string; signal?: string | null };
       if (typeof failure.code === 'string') {
-        resolve({ stdout: '', exitCode: null, killed: false, spawnError: `${failure.code} (${bin})` });
+        resolve({
+          stdout: '',
+          stderr: stderr ?? '',
+          exitCode: null,
+          signal: null,
+          killed: false,
+          spawnError: `${failure.code} (${bin})`,
+        });
         return;
       }
-      resolve({ stdout: stdout ?? '', exitCode: failure.code ?? null, killed: failure.killed === true });
+      resolve({
+        stdout: stdout ?? '',
+        stderr: stderr ?? '',
+        exitCode: failure.code ?? null,
+        signal: failure.signal ?? null,
+        killed: failure.killed === true,
+      });
     });
   });
 }

@@ -57,7 +57,11 @@ describe('leaks the corpus did not record', () => {
         ],
       ),
     );
-    expect(outcome).toMatchObject({ accepted: true, violations: ['output 0: single-use vote token survives'] });
+    expect(outcome).toMatchObject({
+      accepted: true,
+      invalidInputs: [],
+      violations: ['output 0: single-use vote token survives'],
+    });
   });
 
   it("u08 (fixed): the vote NFT's fungible tokens satisfy the OP_RETURN check and the NFT goes to the attacker", async () => {
@@ -91,6 +95,10 @@ describe('leaks the corpus did not record', () => {
         ],
       ),
     );
-    expect(outcome).toMatchObject({ accepted: true, violations: ['output 2: single-use vote token survives'] });
+    expect(outcome).toMatchObject({
+      accepted: true,
+      invalidInputs: [],
+      violations: ['output 2: single-use vote token survives'],
+    });
   });
 });

@@ -122,7 +122,7 @@ export function makeZ3Decider(
       label,
       verdict: decision.verdict === 'unknown' ? `unknown (${decision.reason})` : decision.verdict,
       ms: decision.ms,
-      file: decision.file,
+      ...(decision.file === undefined ? {} : { file: decision.file }),
     });
     if (decision.verdict === 'unsat') return { verdict: 'unsat' };
     if (decision.verdict === 'unknown') return { verdict: 'unknown', reason: decision.reason };

@@ -46,14 +46,14 @@ describe.skipIf(Z3_BIN === undefined)('solver smoke suite (Z3_BIN)', () => {
     const shipped = await run('r5-wrong-commitment-identity--leaky');
     expect(statusOf(shipped, 'placement:sys')).not.toBe('PROVED');
     expect(shipped.inductiveInvariants.some((id) => id.startsWith('identity:'))).toBe(false);
-    // the unsound rule is generated there; whether it then hides the leak depends on whether it discharges
+    // the unsound rule is generated there and discharged on this leaky system, masking the leak
+    expect(unsound.inductiveInvariants.some((id) => id.startsWith('identity:'))).toBe(true);
     expect(unsound.ledger.length).toBe(shipped.ledger.length);
-    console.info(`with conventions on the open category: placement:sys ${statusOf(unsound, 'placement:sys')}`);
   });
 
-  it('r7: the length-identity leak is not proved away', async () => {
+  it('r7: the length-identity leak is refuted', async () => {
     const result = await run('r7-length-identity--leaky');
-    expect(statusOf(result, 'placement:item')).not.toBe('PROVED');
+    expect(statusOf(result, 'placement:item')).toBe('COUNTEREXAMPLE');
   });
 
   it('single use: proved when the reader burns the token, refuted when it can survive', async () => {
@@ -65,7 +65,7 @@ describe.skipIf(Z3_BIN === undefined)('solver smoke suite (Z3_BIN)', () => {
 
   it('a false uniqueness claim is not relied on', async () => {
     const result = await run('f6-unique-two-steps--leaky');
-    expect(statusOf(result, 'placement:sys')).not.toBe('PROVED');
+    expect(statusOf(result, 'placement:sys')).toBe('UNKNOWN');
   });
 
   it('a closed category with a guard gate: placement and closure proved, every function alive', async () => {

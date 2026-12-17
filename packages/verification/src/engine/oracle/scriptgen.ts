@@ -169,7 +169,7 @@ export function generateScript(cfg: GenConfig): Generated {
       pickAbs(nArgs + (nSeeds - 1 - rng.pick(seedsOfKind('script'))));
       return;
     }
-    if (r < 0.5) {
+    if (wide(0.1)) {
       emit(Op.OP_ACTIVEBYTECODE, 1);
       return;
     }

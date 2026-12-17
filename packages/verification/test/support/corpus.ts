@@ -127,7 +127,8 @@ export function runVariant(
   const require = createRequire(import.meta.url);
   const tsx = require.resolve('tsx/cli');
   const runner = fileURLToPath(new URL('./run-variant.ts', import.meta.url));
-  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'verify-corpus-')), `${folder}.json`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-corpus-'));
+  const out = path.join(dir, `${folder}.json`);
   const args = [
     tsx,
     runner,
@@ -140,11 +141,15 @@ export function runVariant(
   ];
   return new Promise((resolve) => {
     execFile(process.execPath, args, { maxBuffer: 1 << 26, windowsHide: true }, (error) => {
-      if (!fs.existsSync(out)) {
-        resolve({ error: `the runner wrote no result: ${error?.message ?? 'no error'}` });
-        return;
+      try {
+        if (!fs.existsSync(out)) {
+          resolve({ error: `the runner wrote no result: ${error?.message ?? 'no error'}` });
+          return;
+        }
+        resolve(JSON.parse(fs.readFileSync(out, 'utf8')));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
-      resolve(JSON.parse(fs.readFileSync(out, 'utf8')));
     });
   });
 }

@@ -24,7 +24,7 @@ if (!ENABLED) console.warn('worked example skipped: set VERIFY_EXAMPLE=1 and Z3_
 
 describe.skipIf(!ENABLED)('ParyonUSD v1 (public), the worked example', () => {
   it('published contracts: a borrow can keep its origin proof; the authority NFTs cannot leave', async () => {
-    const result = await verify(file('published.kinds.json'), { ...BOUND, timeoutSeconds: 600 });
+    const result = await verify(file('published.kinds.json'), { ...BOUND, timeoutSeconds: 600, allowJsArtifacts: true });
     console.info(renderText(result));
     for (const id of ORIGIN_PROOF_RULES) expect(statusOf(result, id), id).toBe('COUNTEREXAMPLE');
     const runs = result.properties
@@ -37,7 +37,7 @@ describe.skipIf(!ENABLED)('ParyonUSD v1 (public), the worked example', () => {
   }, 3_600_000);
 
   it('every price thread on PriceContractGuarded: the origin proof is single use', async () => {
-    const result = await verify(file('guarded.kinds.json'), { ...BOUND, timeoutSeconds: 600 });
+    const result = await verify(file('guarded.kinds.json'), { ...BOUND, timeoutSeconds: 600, allowJsArtifacts: true });
     console.info(renderText(result));
     // everything else declared holds too: every property of the manifest is proved
     expect(

@@ -39,11 +39,15 @@ describe('cashcheck verify', () => {
 
   it('passes the options on and the exit code through', async () => {
     for (const code of [0, 2, 3]) {
-      const result = await runVerify('kinds.json', { inputs: 4, outputs: 5, timeout: 9, json: true }, standIn(code));
+      const result = await runVerify(
+        'kinds.json',
+        { inputs: 4, outputs: 5, timeout: 9, json: true, allowJsArtifacts: true },
+        standIn(code),
+      );
       expect(result.code).toBe(code);
       expect(JSON.parse(result.out)).toEqual({
         file: 'kinds.json',
-        options: { inputs: 4, outputs: 5, timeoutSeconds: 9 },
+        options: { inputs: 4, outputs: 5, timeoutSeconds: 9, allowJsArtifacts: true },
       });
     }
   });
@@ -67,11 +71,17 @@ describe('cashcheck verify', () => {
 // With the package built, `--emit-smt` runs the whole pipeline but the solver
 const packageBuilt = fs.existsSync(fileURLToPath(new URL('../../verification/dist/index.js', import.meta.url)));
 describe.skipIf(!packageBuilt)('cashcheck verify with @cashscript/verification', () => {
+  const tempDirs: string[] = [];
+  afterAll(() => {
+    for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it('writes the queries with --emit-smt and decides nothing (exit 3)', async () => {
     const kinds = fileURLToPath(
       new URL('../../verification/test/corpus/r5-wrong-commitment-identity--fixed/kinds.json', import.meta.url),
     );
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cashcheck-verify-'));
+    tempDirs.push(directory);
     let out = '';
     const code = await runCliAsync(['verify', kinds, '--inputs', '2', '--outputs', '3', '--emit-smt', directory], {
       out: (text) => void (out += text),
@@ -84,6 +94,7 @@ describe.skipIf(!packageBuilt)('cashcheck verify with @cashscript/verification',
 
   it('reports an invalid kinds file with exit code 1', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cashcheck-verify-'));
+    tempDirs.push(directory);
     const file = path.join(directory, 'kinds.json');
     fs.writeFileSync(file, '{"schemaVersion": 2}');
     let err = '';

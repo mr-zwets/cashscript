@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { declareTx } from '../../src/engine/model.js';
+import { Capability, declareTx } from '../../src/engine/model.js';
 import { interpret, type Path } from '../../src/engine/script/interpreter.js';
-import { Op, bytesToNum } from '../../src/engine/script/script.js';
-import { numToBytes } from '../../src/engine/script/value.js';
-import { getContext, type Bool, type Z3 } from '../../src/engine/z3.js';
+import { Op, bytesToNum, inlineFunctions, isTruthyBytes } from '../../src/engine/script/script.js';
+import { bigNumToBytes, numToBytes } from '../../src/engine/script/value.js';
+import { buildSystem } from '../../src/engine/script/wholeSystem.js';
+import { getContext, newSolver, type Bool, type Z3 } from '../../src/engine/z3.js';
 
 let z3: Z3;
 beforeAll(async () => {
@@ -38,6 +39,142 @@ describe('interpreter faithfulness regressions', () => {
     // 5 != 6 holds, so VERIFY passes and one path ends on OP_1; 5 != 5 fails the VERIFY and leaves no path
     expect(run([Uint8Array.of(5), Uint8Array.of(6), Op.OP_NUMNOTEQUAL, Op.OP_VERIFY, Op.OP_1])).toHaveLength(1);
     expect(run([Uint8Array.of(5), Uint8Array.of(5), Op.OP_NUMNOTEQUAL, Op.OP_VERIFY, Op.OP_1])).toHaveLength(0);
+  });
+
+  it('handles >53-bit BigInts, >=9-byte truthiness, and >=128-byte pushes without precision loss or looping', () => {
+    const tx = declareTx(z3, 1, 1);
+    const run = (script: (number | Uint8Array)[]): Path[] => interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
+    // 9-byte truthy value whose low byte is 1 and high byte is 0x80 (float64 loses the 1 bit and returns 0!)
+    const nineByteTruthy = Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0x80);
+    expect(isTruthyBytes(nineByteTruthy)).toBe(true);
+    expect(isTruthyBytes(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0x80))).toBe(false);
+    expect(run([nineByteTruthy, Op.OP_VERIFY, Op.OP_1])).toHaveLength(1);
+    expect(run([nineByteTruthy, Op.OP_IF, Op.OP_1, Op.OP_ELSE, Op.OP_0, Op.OP_ENDIF])).toHaveLength(1);
+
+    // Distinct 64-bit integers beyond 2^53 must not fold to equal
+    const a = bigNumToBytes(10_000_000_000_000_000n);
+    const b = bigNumToBytes(10_000_000_000_000_001n);
+    expect(run([a, b, Op.OP_NUMNOTEQUAL, Op.OP_VERIFY, Op.OP_1])).toHaveLength(1);
+    expect(run([a, b, Op.OP_NUMEQUAL, Op.OP_VERIFY, Op.OP_1])).toHaveLength(0);
+
+    // >=128-byte pushes in arithmetic must not overflow float64 to Infinity and spin in numToBytes
+    const huge = new Uint8Array(130);
+    huge[0] = 1;
+    huge[128] = 1;
+    expect(run([huge, Op.OP_1, Op.OP_ADD, Op.OP_VERIFY, Op.OP_1])).toHaveLength(1);
+    expect(() => numToBytes(Infinity)).toThrow(RangeError);
+  });
+
+  it('appendedCategory only pins outpoint + capability to a fresh genesis category when outpointIndex == 0', async () => {
+    const tx = declareTx(z3, 2, 2);
+    // Buggy factory: checks outputs[0].tokenCategory == inputs[0].outpointTransactionHash + 0x02 WITHOUT checking outpointIndex == 0
+    const buggy = [
+      Op.OP_0,
+      Op.OP_OUTPUTTOKENCATEGORY,
+      Op.OP_0,
+      Op.OP_OUTPOINTTXHASH,
+      Uint8Array.of(Capability.MINTING),
+      Op.OP_CAT,
+      Op.OP_EQUALVERIFY,
+      Op.OP_1,
+    ];
+    const buggyPaths = interpret(z3, tx, buggy, { activeIndex: 0, initialStack: [] });
+    expect(buggyPaths).toHaveLength(1);
+    // Sibling non-genesis input (outpointIndex == 1) CAN match declared category 1
+    const sBuggy = newSolver(z3);
+    sBuggy.add(
+      ...buggyPaths[0].constraints,
+      tx.inputs[0].outpointIndex.eq(1),
+      tx.outputs[0].category.eq(1),
+      tx.outputs[0].capability.eq(Capability.MINTING),
+    );
+    expect(await sBuggy.check()).toBe('sat');
+
+    // Correct factory: also enforces inputs[0].outpointIndex == 0 -> cannot equal declared category 1 (outpointTx >= 0)
+    const fixed = [Op.OP_0, Op.OP_OUTPOINTINDEX, Op.OP_0, Op.OP_NUMEQUALVERIFY, ...buggy];
+    const fixedPaths = interpret(z3, tx, fixed, { activeIndex: 0, initialStack: [] });
+    expect(fixedPaths).toHaveLength(1);
+    const sFixed = newSolver(z3);
+    sFixed.add(
+      ...fixedPaths[0].constraints,
+      tx.inputs[0].outpointTx.ge(0),
+      tx.outputs[0].category.eq(1),
+      tx.outputs[0].capability.eq(Capability.MINTING),
+    );
+    expect(await sFixed.check()).toBe('unsat');
+
+    // split(32)[0] on an outpoint-derived category must preserve outpointGuard so outpointIndex == 1 is still sat
+    const splitBuggy = [
+      Op.OP_0,
+      Op.OP_OUTPUTTOKENCATEGORY,
+      Uint8Array.of(32),
+      Op.OP_SPLIT,
+      Op.OP_DROP,
+      Op.OP_0,
+      Op.OP_OUTPOINTTXHASH,
+      Uint8Array.of(Capability.MINTING),
+      Op.OP_CAT,
+      Uint8Array.of(32),
+      Op.OP_SPLIT,
+      Op.OP_DROP,
+      Op.OP_EQUALVERIFY,
+      Op.OP_1,
+    ];
+    const splitPaths = interpret(z3, tx, splitBuggy, { activeIndex: 0, initialStack: [] });
+    expect(splitPaths).toHaveLength(1);
+    const sSplit = newSolver(z3);
+    sSplit.add(
+      ...splitPaths[0].constraints,
+      tx.inputs[0].outpointTx.ge(0),
+      tx.inputs[0].outpointIndex.eq(1),
+      tx.outputs[0].category.eq(1),
+      tx.outputs[0].capability.eq(Capability.MINTING),
+    );
+    expect(await sSplit.check()).toBe('sat');
+  });
+
+  it('OP_ACTIVEBYTECODE compared with a 0x76-prefixed redeem script does not falsely contradict the contract script id', async () => {
+    const tx = declareTx(z3, 1, 1);
+    // OP_ACTIVEBYTECODE == 0x7651 (a redeem script starting with OP_DUP = 0x76)
+    const paths = interpret(z3, tx, [Op.OP_ACTIVEBYTECODE, Uint8Array.of(0x76, 0x51), Op.OP_EQUALVERIFY, Op.OP_1], {
+      activeIndex: 0,
+      initialStack: [],
+    });
+    expect(paths).toHaveLength(1);
+    const s = newSolver(z3);
+    s.add(...paths[0].constraints, tx.inputs[0].script.eq(2));
+    expect(await s.check()).toBe('sat');
+  });
+
+  it('chained category append on a symbolic field does not collapse classes 4..9 into 0x01/0x02', async () => {
+    const tx = declareTx(z3, 1, 1);
+    // (inputs[0].tokenCategory + 0x01) + 0x01 != (0x + 0x01): when input 0 has no token, LHS is 0x0101 != 0x01
+    const script = [
+      Op.OP_0,
+      Op.OP_UTXOTOKENCATEGORY,
+      Uint8Array.of(Capability.MUTABLE),
+      Op.OP_CAT,
+      Uint8Array.of(Capability.MUTABLE),
+      Op.OP_CAT,
+      Uint8Array.of(),
+      Uint8Array.of(Capability.MUTABLE),
+      Op.OP_CAT,
+      Op.OP_EQUAL,
+      Op.OP_NOT,
+      Op.OP_VERIFY,
+      Op.OP_1,
+    ];
+    const paths = interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
+    expect(paths).toHaveLength(1);
+    const s = newSolver(z3);
+    s.add(...paths[0].constraints, tx.inputs[0].category.eq(0));
+    expect(await s.check()).toBe('sat');
+  });
+
+  it('rejects multiple OP_ELSE in one OP_IF block so unsupported control flow degrades to havoc', () => {
+    const tx = declareTx(z3, 1, 1);
+    const script = [Op.OP_1, Op.OP_IF, Op.OP_1, Op.OP_ELSE, Op.OP_0, Op.OP_ELSE, Op.OP_1, Op.OP_ENDIF];
+    expect(() => interpret(z3, tx, script, { activeIndex: 0, initialStack: [] })).toThrow(/multiple OP_ELSE/);
   });
 });
 
@@ -88,8 +225,7 @@ describe('constraint-only branch merging', () => {
 
 /** The OP_DEFINE / OP_INVOKE pre-pass, which the interpreter runs before executing an artifact. */
 describe('inlineFunctions', () => {
-  it('inlines a body that invokes an earlier definition, as cashc emits for a shared constant used inside a shared function', async () => {
-    const { inlineFunctions } = await import('../../src/engine/script/script.js');
+  it('inlines a body that invokes an earlier definition, as cashc emits for a shared constant used inside a shared function', () => {
     const constantBody = Uint8Array.of(0x02, 0xe8, 0x03); // push 1000
     const helperBody = Uint8Array.of(Op.OP_0, Op.OP_INVOKE, Op.OP_MAX); // max(x, 1000)
     const script = [
@@ -106,8 +242,7 @@ describe('inlineFunctions', () => {
     expect(inlineFunctions(script)).toEqual([Uint8Array.of(0x05), Uint8Array.of(0xe8, 0x03), Op.OP_MAX]);
   });
 
-  it('rejects a redefined identifier and a definition nested in a body, which it does not model', async () => {
-    const { inlineFunctions } = await import('../../src/engine/script/script.js');
+  it('rejects a redefined identifier and a definition nested in a body, which it does not model', () => {
     const push1 = Uint8Array.of(0x51);
     expect(() => inlineFunctions([push1, Op.OP_0, Op.OP_DEFINE, push1, Op.OP_0, Op.OP_DEFINE])).toThrow(
       'OP_DEFINE redefines function 0',
@@ -117,5 +252,73 @@ describe('inlineFunctions', () => {
     expect(() => inlineFunctions([nested, Op.OP_0, Op.OP_DEFINE])).toThrow(
       'OP_DEFINE inside a function body is not modelled',
     );
+  });
+
+  it('supports empty function bodies and distinct byte-vector identifiers (0x vs 0x00)', () => {
+    const push1 = Uint8Array.of(0x51);
+    const push2 = Uint8Array.of(0x52);
+    // Empty body via OP_0, plus distinct ids 0x (OP_0) and 0x00
+    expect(inlineFunctions([Op.OP_0, Op.OP_0, Op.OP_DEFINE, Op.OP_0, Op.OP_INVOKE, Op.OP_1])).toEqual([Op.OP_1]);
+    expect(
+      inlineFunctions([
+        push1,
+        Op.OP_0,
+        Op.OP_DEFINE,
+        push2,
+        Uint8Array.of(0x00),
+        Op.OP_DEFINE,
+        Op.OP_0,
+        Op.OP_INVOKE,
+        Uint8Array.of(0x00),
+        Op.OP_INVOKE,
+      ]),
+    ).toEqual([Op.OP_1, Op.OP_2]);
+  });
+
+  it('buildSystem degrades invalid OP_INVOKE contracts to havoc instead of crashing, and validates domain bounds', () => {
+    const badArtifact = {
+      contractName: 'Bad',
+      bytecode: 'OP_0 OP_INVOKE OP_1',
+      constructorInputs: [],
+      abi: [{ name: 'f', inputs: [] }],
+    };
+    const built = buildSystem(z3, {
+      nInputs: 2,
+      nOutputs: 2,
+      categories: [1],
+      contracts: [{ name: 'Bad', scriptId: 2, artifact: badArtifact, seeds: [], abiIndices: [0] }],
+    });
+    expect(built.sites.every((site) => site.havoc !== undefined && site.havoc.includes('OP_INVOKE'))).toBe(true);
+
+    const okArtifact = {
+      contractName: 'Ok',
+      bytecode: 'OP_1',
+      constructorInputs: [],
+      abi: [{ name: 'f', inputs: [] }],
+    };
+    expect(() =>
+      buildSystem(z3, {
+        nInputs: 13,
+        nOutputs: 2,
+        categories: [1],
+        contracts: [{ name: 'Ok', scriptId: 2, artifact: okArtifact, seeds: [], abiIndices: [0] }],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      buildSystem(z3, {
+        nInputs: 2,
+        nOutputs: 2,
+        categories: [20],
+        contracts: [{ name: 'Ok', scriptId: 2, artifact: okArtifact, seeds: [], abiIndices: [0] }],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      buildSystem(z3, {
+        nInputs: 2,
+        nOutputs: 2,
+        categories: [1],
+        contracts: [{ name: 'Ok', scriptId: 0, artifact: okArtifact, seeds: [], abiIndices: [0] }],
+      }),
+    ).toThrow(RangeError);
   });
 });
