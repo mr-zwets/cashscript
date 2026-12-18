@@ -2595,6 +2595,58 @@ class FunctionScheduler {
   private emitBinaryNode(node: IRBinaryNode, stmtReads: Map<ValueId, number>, liveAfterStmt: Set<ValueId>): void {
     const canCommute = isCommutativeBinaryOp(node);
     const flippedOp = flippedComparisonOp(node.op);
+
+    // Zero-op fast path: both operands of a commutative op are already at stack top [0, 1] as final-use rolls!
+    if (
+      canCommute &&
+      node.left !== node.right &&
+      this.mainStack.length >= 2 &&
+      ((this.mainStack[0] === node.right && this.mainStack[1] === node.left) ||
+        (this.mainStack[0] === node.left && this.mainStack[1] === node.right)) &&
+      !this.pendingSizeChecks.has(node.left) &&
+      !this.pendingSizeChecks.has(node.right) &&
+      (stmtReads.get(node.left) ?? 1) === 1 &&
+      !liveAfterStmt.has(node.left) &&
+      (stmtReads.get(node.right) ?? 1) === 1 &&
+      !liveAfterStmt.has(node.right)
+    ) {
+      stmtReads.set(node.left, 0);
+      stmtReads.set(node.right, 0);
+      const ops = compileBinaryOp(node.op, node.numeric);
+      this.emitOpSequence(ops, 2, 1);
+      return;
+    }
+
+    // Altstack-park fast path for non-commutative `left op right` (e.g. `a * b / c` on `[c, b, a]`):
+    // When `right` sits at stack[0] as a final-use roll and `left` is a sub-expression reading
+    // deeper items (without calling user functions or reading altstack items), parking `right` via
+    // `OP_TOALTSTACK ... OP_FROMALTSTACK` avoids both the +1 depth tax across `left` AND the trailing `OP_SWAP`!
+    if (
+      !canCommute &&
+      flippedOp === undefined &&
+      this.mainStack.length >= 2 &&
+      this.mainStack[0] === node.right &&
+      !this.pendingSizeChecks.has(node.right) &&
+      (stmtReads.get(node.right) ?? 1) === 1 &&
+      !liveAfterStmt.has(node.right) &&
+      this.mainStack.indexOf(node.left) === -1 &&
+      this.shouldParkTopRightOnAlt(node.left, node.right, stmtReads, liveAfterStmt)
+    ) {
+      stmtReads.set(node.right, 0);
+      this.pushToAlt();
+      const prevAltBase = this.altBaseDepth;
+      this.altBaseDepth = this.altStack.length;
+      try {
+        this.evalValue(node.left, stmtReads, liveAfterStmt);
+      } finally {
+        this.altBaseDepth = prevAltBase;
+      }
+      this.popFromAlt();
+      const ops = compileBinaryOp(node.op, node.numeric);
+      this.emitOpSequence(ops, 2, 1);
+      return;
+    }
+
     if (
       (canCommute || flippedOp !== undefined) &&
       this.shouldFlipOperands(node.left, node.right, stmtReads, liveAfterStmt)
@@ -2611,6 +2663,66 @@ class FunctionScheduler {
     this.evalValue(node.right, stmtReads, liveAfterStmt);
     const ops = compileBinaryOp(node.op, node.numeric);
     this.emitOpSequence(ops, 2, 1);
+  }
+
+  private shouldParkTopRightOnAlt(
+    leftId: ValueId,
+    rightId: ValueId,
+    stmtReads: Map<ValueId, number>,
+    liveAfterStmt: Set<ValueId>,
+  ): boolean {
+    const leftReads = this.countExprReads(leftId);
+    if (leftReads.size === 0 || leftReads.has(rightId)) return false;
+    for (const vid of leftReads.keys()) {
+      if (this.isOnAltStack(vid)) return false;
+    }
+    if (this.exprContainsUserCall(leftId)) return false;
+
+    // Special case: `left` is a binary op whose two direct operands are mainStack[1] and mainStack[2]
+    // as final-use rolls (e.g. `(a * b) / c` on `[c, b, a]` -> `OP_TOALTSTACK OP_MUL OP_FROMALTSTACK OP_DIV`).
+    const leftNode = this.fn.values.get(leftId);
+    if (
+      leftNode?.kind === 'Binary' &&
+      this.mainStack.length >= 3 &&
+      leftNode.left !== leftNode.right &&
+      (stmtReads.get(leftNode.left) ?? 1) === 1 &&
+      !liveAfterStmt.has(leftNode.left) &&
+      (stmtReads.get(leftNode.right) ?? 1) === 1 &&
+      !liveAfterStmt.has(leftNode.right)
+    ) {
+      const topTwo =
+        (this.mainStack[1] === leftNode.right && this.mainStack[2] === leftNode.left) ||
+        (isCommutativeBinaryOp(leftNode) && this.mainStack[1] === leftNode.left && this.mainStack[2] === leftNode.right);
+      if (topTwo) return true;
+    }
+
+    let costWithoutPark = 1; // trailing OP_SWAP to bring `right` above `left`'s result
+    let costWithPark = 2; // OP_TOALTSTACK + OP_FROMALTSTACK
+    for (const [vid, cnt] of leftReads) {
+      const idx = this.mainStack.indexOf(vid);
+      if (idx <= 0) continue;
+      const totalAfter = (stmtReads.get(vid) ?? cnt) - cnt;
+      const lastRoll = totalAfter <= 0 && !liveAfterStmt.has(vid);
+      const beforeCost =
+        cnt > 1 ? (cnt - 1) * accessCost(idx, false) + accessCost(idx, lastRoll) : accessCost(idx, lastRoll);
+      const afterCost =
+        cnt > 1 ? (cnt - 1) * accessCost(idx - 1, false) + accessCost(idx - 1, lastRoll) : accessCost(idx - 1, lastRoll);
+      costWithoutPark += beforeCost;
+      costWithPark += afterCost;
+    }
+    return costWithPark < costWithoutPark;
+  }
+
+  private exprContainsUserCall(rootId: ValueId, visited = new Set<ValueId>()): boolean {
+    if (visited.has(rootId)) return false;
+    visited.add(rootId);
+    const node = this.fn.values.get(rootId);
+    if (!node) return false;
+    if (node.kind === 'UserCall' || node.kind === 'CallPart') return true;
+    for (const opId of getNodeOperands(node)) {
+      if (this.exprContainsUserCall(opId, visited)) return true;
+    }
+    return false;
   }
 
   /**

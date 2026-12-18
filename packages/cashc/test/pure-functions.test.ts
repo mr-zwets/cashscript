@@ -16,7 +16,7 @@ import {
   sha256,
   vmNumberToBigInt,
 } from '@bitauth/libauth';
-import { type ArtifactPureFunction, decodeInt } from '@cashscript/utils';
+import { type ArtifactPureFunction, bytecodeToScript, decodeInt, Op } from '@cashscript/utils';
 import { describe, expect, it } from 'vitest';
 import { stripArtifact } from '../src/artifact/Artifact.js';
 import {
@@ -24,6 +24,8 @@ import {
   compilePureLibraryString,
   compileString,
   compileStringWithIR,
+  compileStructLibraryFile,
+  compileStructLibraryString,
   MissingContractError,
   superoptimizeArtifact,
 } from '../src/index.js';
@@ -1197,6 +1199,91 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
 
       const overflowNeg = executePureBytecode(packFn.bytecode, [intArg(-128n)]);
       expect(overflowNeg.ok).toBe(false);
+    });
+
+    it('inlines global constants directly into pure functions (ZERO OP_DEFINE / OP_INVOKE for constants)', () => {
+      const source = `
+        int constant SCALE = 10000;
+        int constant BASE_BPS = 10;
+        int constant EXTRA_BPS = BASE_BPS * 2 + 5;
+        int constant MIN_OUT = 1000;
+
+        function netAmount(int gross) returns (int) {
+          int fee = gross * EXTRA_BPS / SCALE;
+          int net = gross - fee;
+          require(net >= MIN_OUT, "below min out");
+          return net;
+        }
+      `;
+
+      const lib = compilePureLibraryString(source);
+      const netFn = getPureFn(lib.pureFunctions, 'netAmount');
+      const outerScript = bytecodeToScript(hexToBin(netFn.bytecode));
+
+      // Only the target pure function itself gets 1 OP_DEFINE + 1 OP_INVOKE; ZERO OP_DEFINE for SCALE/BASE_BPS/EXTRA_BPS/MIN_OUT!
+      expect(outerScript.filter((op) => op === Op.OP_DEFINE)).toHaveLength(1);
+      expect(outerScript.filter((op) => op === Op.OP_INVOKE)).toHaveLength(1);
+
+      // Inside netAmount's OP_DEFINE body, ZERO OP_INVOKE calls exist — all constants (including transitive chains) are folded!
+      const defineIdx = outerScript.indexOf(Op.OP_DEFINE);
+      const bodyPush = outerScript[defineIdx - 2];
+      expect(bodyPush).toBeInstanceOf(Uint8Array);
+      const bodyScript = bytecodeToScript(bodyPush as Uint8Array);
+      expect(bodyScript.filter((op) => op === Op.OP_INVOKE)).toHaveLength(0);
+
+      // Live BCH-2026 VM execution
+      const resOk = executePureBytecode(netFn.bytecode, [intArg(100_000n)]);
+      expect(resOk.ok, resOk.error).toBe(true);
+      // 100_000 - (100_000 * 25 / 10000) = 99_750
+      expect(vmNumberToBigInt(resOk.stack[0])).toBe(99_750n);
+
+      const resLow = executePureBytecode(netFn.bytecode, [intArg(500n)]);
+      expect(resLow.ok).toBe(false);
+    });
+
+    it('compiles standalone struct-only libraries (0 pure functions) and exports structs in topological order', () => {
+      const source = `
+        pragma cashscript ^0.14.0;
+
+        struct Envelope {
+          Header hdr;
+          uint4 timestamp;
+          bytes payload;
+        }
+
+        struct Header {
+          byte version;
+          uint2 flags;
+        }
+      `;
+
+      const viaPureLib = compilePureLibraryString(source);
+      const viaStructLib = compileStructLibraryString(source);
+      expect(viaPureLib.pureFunctions).toEqual([]);
+      expect(viaStructLib.pureFunctions).toEqual([]);
+      expect(viaPureLib.structs?.map((s) => s.name)).toEqual(['Header', 'Envelope']);
+      expect(viaStructLib.structs).toEqual(viaPureLib.structs);
+      expect(viaStructLib.structs![0].fields).toEqual([
+        { name: 'version', type: 'bytes1', size: 1, offset: 0 },
+        { name: 'flags', type: 'uint2', size: 2, offset: 1 },
+      ]);
+      expect(viaStructLib.structs![1].fields).toEqual([
+        { name: 'hdr', type: 'bytes3', struct: 'Header', size: 3, offset: 0 },
+        { name: 'timestamp', type: 'uint4', size: 4, offset: 3 },
+        { name: 'payload', type: 'bytes', offset: 7 },
+      ]);
+
+      // File-based compileStructLibraryFile
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cashc-struct-lib-'));
+      try {
+        const libFile = path.join(tmpDir, 'schemas.cash');
+        fs.writeFileSync(libFile, source, 'utf8');
+        const fromFile = compileStructLibraryFile(libFile);
+        expect(fromFile.pureFunctions).toEqual([]);
+        expect(fromFile.structs?.map((s) => s.name)).toEqual(['Header', 'Envelope']);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

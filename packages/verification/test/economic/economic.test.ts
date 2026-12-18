@@ -616,4 +616,68 @@ describe.skipIf(Z3_BIN === undefined)('ParyonUSD v1 manage.cash economic invaria
     expect(byName.get('DistinctVacuous')?.status).toBe('VACUOUS');
     expect(byName.get('DistinctVacuous')?.positiveControl.status).toBe('VACUOUS');
   });
+
+  it('returns UNKNOWN (instead of aborting the batch) when a function fails bytecode inlining or symbolic interpretation', async () => {
+    const validArtifact = compileString(`pragma cashscript ^0.14.0;
+      contract GoodVault() {
+        function spend(int amount) {
+          require(amount >= 10);
+          require(tx.outputs[0].value >= amount);
+        }
+      }`) as Artifact;
+
+    // Synthetic artifact with an unhandled opcode (OP_CHECKDATASIG) that causes symbolic interpretation to throw.
+    const unsupportedArtifact: Artifact = {
+      ...validArtifact,
+      contractName: 'OpaqueVault',
+      bytecode: 'OP_CHECKDATASIG OP_VERIFY OP_1',
+    };
+    // Synthetic artifact with an invalid OP_INVOKE target that causes bytecode inlining to throw.
+    const badInlineArtifact: Artifact = {
+      ...validArtifact,
+      contractName: 'BrokenInlineVault',
+      bytecode: 'OP_0 OP_INVOKE OP_1',
+    };
+
+    const parsed = parseSystemCash(
+      `system BatchResilience {
+        contract OpaqueVault from "./OpaqueVault.cash" {}
+        contract BrokenInlineVault from "./BrokenInlineVault.cash" {}
+        contract GoodVault from "./GoodVault.cash" {}
+        invariant OpaqueCheck on OpaqueVault.spend {
+          assert(out[0].value >= 10);
+        }
+        invariant BrokenInlineCheck on BrokenInlineVault.spend {
+          assert(out[0].value >= 10);
+        }
+        invariant GoodCheck on GoodVault.spend {
+          assert(out[0].value >= 10);
+        }
+      }`,
+      '/tmp/batch-resilience.system.cash',
+    );
+
+    const report = await verifyEconomicInvariants(
+      {
+        system: 'BatchResilience',
+        contracts: [
+          { name: 'OpaqueVault', artifact: unsupportedArtifact },
+          { name: 'BrokenInlineVault', artifact: badInlineArtifact },
+          { name: 'GoodVault', artifact: validArtifact },
+        ],
+        invariants: parsed.invariants,
+      },
+      { z3: Z3_BIN, inputs: 1, outputs: 1 },
+    );
+
+    const byName = new Map(report.invariants.map((r) => [r.name, r]));
+    expect(byName.get('OpaqueCheck')?.status).toBe('UNKNOWN');
+    expect(byName.get('OpaqueCheck')?.positiveControl.status).toBe('UNKNOWN');
+    expect(byName.get('OpaqueCheck')?.reason).toContain('failed to interpret OpaqueVault.spend');
+    expect(byName.get('BrokenInlineCheck')?.status).toBe('UNKNOWN');
+    expect(byName.get('BrokenInlineCheck')?.positiveControl.status).toBe('UNKNOWN');
+    expect(byName.get('BrokenInlineCheck')?.reason).toContain('failed to inline contract bytecode');
+    // Sibling contract in the same verification batch still proves cleanly!
+    expect(byName.get('GoodCheck')?.status).toBe('PROVED');
+  });
 });

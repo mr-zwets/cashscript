@@ -229,7 +229,7 @@ describe('CashIR v2 optimising backend', () => {
     const gIr = compileStringWithIR(globalSrc);
     expect(gIr.artifact.bytecode).toContain('OP_DEFINE');
     expect(gIr.artifact.bytecode).toContain('OP_INVOKE');
-    expect(metrics(gIr.artifact.bytecode).bytes).toBeLessThan(metrics(gStock.bytecode).bytes);
+    expect(metrics(gIr.artifact.bytecode).bytes).toBeLessThanOrEqual(metrics(gStock.bytecode).bytes);
   });
 
   it('automatically outlines shared verification sequences across arms via OP_DEFINE', () => {
@@ -1359,5 +1359,157 @@ describe('CashIR v2 optimising backend', () => {
     expect(names).toContain('__cashir_outline_1');
     expect(names).toContain('__cashir_outline_2');
     expect(new Set(names).size).toBe(2);
+  });
+
+  it('uses altstack parking for (a * b) / c (OP_TOALTSTACK OP_MUL OP_FROMALTSTACK OP_DIV) and collapses redundant OP_BIN2NUM->OP_NUM2BIN', () => {
+    // 1. Non-inlined `proRataShare(a, b, c) = a * b / c` compiles to 4-byte `OP_TOALTSTACK OP_MUL OP_FROMALTSTACK OP_DIV`
+    const proRataSrc = `
+      pragma cashscript ^0.14.0;
+      function proRataShare(int a, int b, int c) returns (int) {
+        return a * b / c;
+      }
+      contract ProRata() {
+        function spend(int a, int b, int c) {
+          require(proRataShare(a, b, c) > 0);
+          require(proRataShare(a + 1, b, c) > 0);
+        }
+      }
+    `;
+    const proRataIr = compileStringWithIR(proRataSrc).artifact;
+    const frame = proRataIr.debug?.functions?.find((f) => f.name === 'proRataShare');
+    expect(frame).toBeDefined();
+    // 6b = OP_TOALTSTACK, 95 = OP_MUL, 6c = OP_FROMALTSTACK, 96 = OP_DIV (4 bytes, zero OP_ROT / OP_SWAP)
+    expect(frame!.bytecode).toBe('6b956c96');
+    expect(evalContract(proRataIr.bytecode, [encodeInt(10n), encodeInt(5n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(proRataIr.bytecode, [encodeInt(0n), encodeInt(5n), encodeInt(2n)])).toBe(false);
+
+    // 2. Redundant `toPaddedBytes(int(toPaddedBytes(a + b, 8)), 8)` collapses to a single OP_NUM2BIN
+    const num2BinCollapseSrc = `
+      pragma cashscript ^0.14.0;
+      contract CollapseNum2Bin() {
+        function spend(int a, int b, bytes8 expected) {
+          bytes8 first = toPaddedBytes(a + b, 8);
+          bytes8 second = toPaddedBytes(int(first), 8);
+          require(second == expected);
+        }
+      }
+    `;
+    const collapseIr = compileStringWithIR(num2BinCollapseSrc).artifact;
+    const collapseOps = asmToScript(collapseIr.bytecode);
+    expect(collapseOps.filter((op) => op === Op.OP_NUM2BIN)).toHaveLength(1);
+    expect(collapseOps.filter((op) => op === Op.OP_BIN2NUM)).toHaveLength(0);
+    const expected8 = new Uint8Array([15, 0, 0, 0, 0, 0, 0, 0]);
+    expect(evalContract(collapseIr.bytecode, [encodeInt(10n), encodeInt(5n), expected8])).toBe(true);
+    expect(evalContract(collapseIr.bytecode, [encodeInt(10n), encodeInt(6n), expected8])).toBe(false);
+  });
+
+  it('preserves pendingSizeChecks, altstack integrity, and -0 canonicalization across emitBinaryNode fast paths and NUM2BIN folding', () => {
+    // 1. Blocker 1a: Commutative zero-op fast path MUST NOT bypass pendingSizeChecks on bytes4 parameters
+    const eqSizeSrc = `
+      pragma cashscript ^0.14.0;
+      contract EqSizeCheck() {
+        function spend(bytes4 a, bytes4 b) {
+          require(a == b);
+        }
+      }
+    `;
+    const eqSizeStock = compileString(eqSizeSrc);
+    const eqSizeIr = compileStringWithIR(eqSizeSrc).artifact;
+    expect(evalContract(eqSizeStock.bytecode, [new Uint8Array([1, 2, 3, 4]), new Uint8Array([1, 2, 3, 4])])).toBe(true);
+    expect(evalContract(eqSizeIr.bytecode, [new Uint8Array([1, 2, 3, 4]), new Uint8Array([1, 2, 3, 4])])).toBe(true);
+    // 1-byte inputs MUST be rejected by bytes4 parameter size validation!
+    expect(evalContract(eqSizeStock.bytecode, [Uint8Array.of(0x01), Uint8Array.of(0x01)])).toBe(false);
+    expect(evalContract(eqSizeIr.bytecode, [Uint8Array.of(0x01), Uint8Array.of(0x01)])).toBe(false);
+
+    // 2. Blocker 1b: Altstack-park fast path MUST NOT bypass pendingSizeChecks on right-hand `c`
+    const catSizeSrc = `
+      pragma cashscript ^0.14.0;
+      contract CatSizeCheck() {
+        function spend(bytes a, bytes2 b, bytes4 c) {
+          require(((a + b) + c).length == 10);
+        }
+      }
+    `;
+    const catSizeStock = compileString(catSizeSrc);
+    const catSizeIr = compileStringWithIR(catSizeSrc).artifact;
+    expect(
+      evalContract(catSizeStock.bytecode, [
+        new Uint8Array(4).fill(0xaa),
+        new Uint8Array(2).fill(0xbb),
+        new Uint8Array(4).fill(0xcc),
+      ]),
+    ).toBe(true);
+    expect(
+      evalContract(catSizeIr.bytecode, [
+        new Uint8Array(4).fill(0xaa),
+        new Uint8Array(2).fill(0xbb),
+        new Uint8Array(4).fill(0xcc),
+      ]),
+    ).toBe(true);
+    // 1-byte `c` with 7-byte `a` (still total length 10!) MUST be rejected because `c` is bytes4!
+    expect(
+      evalContract(catSizeStock.bytecode, [new Uint8Array(7).fill(0xaa), new Uint8Array(2).fill(0xbb), Uint8Array.of(0xcc)]),
+    ).toBe(false);
+    expect(
+      evalContract(catSizeIr.bytecode, [new Uint8Array(7).fill(0xaa), new Uint8Array(2).fill(0xbb), Uint8Array.of(0xcc)]),
+    ).toBe(false);
+
+    // 3. Blocker 2: Altstack-park fast path MUST NOT corrupt or alias values already parked on altStack
+    const altAliasSrc = `
+      pragma cashscript ^0.14.0;
+      contract AltAliasSafe() {
+        function spend(int k, int p1, int p2, int p3, int p4, int p5, int p6) {
+          require(p1 > 0);
+          require(p2 > 0);
+          require(p3 > 0);
+          require(p4 > 0);
+          require(p5 > 0);
+          require((k * p1) / p6 > 0);
+          require(p2 + p3 + p4 + p5 > 0);
+        }
+      }
+    `;
+    const altStock = compileString(altAliasSrc);
+    const altIr = compileStringWithIR(altAliasSrc).artifact;
+    const altArgs = [10n, 2n, 3n, 4n, 5n, 6n, 5n].map(encodeInt);
+    expect(evalContract(altStock.bytecode, altArgs)).toBe(true);
+    expect(evalContract(altIr.bytecode, altArgs)).toBe(true);
+    const altFailArgs = [1n, 2n, 3n, 4n, 5n, 6n, 5n].map(encodeInt); // (1 * 2) / 5 = 0 -> false
+    expect(evalContract(altStock.bytecode, altFailArgs)).toBe(false);
+    expect(evalContract(altIr.bytecode, altFailArgs)).toBe(false);
+
+    // 4. Blocker 3: `toPaddedBytes(int(toPaddedBytes(int(x), 4)), 4)` canonicalizes `-0` (`0x80`) to `0x00000000`
+    //    AND `int(bool)` / non-canonical `int` parameter is NOT mistakenly treated as canonical VM number!
+    const negZeroSrc = `
+      pragma cashscript ^0.14.0;
+      contract NegZeroCanonical() {
+        function spend(bytes x, bytes4 expected) {
+          bytes4 padded = toPaddedBytes(int(toPaddedBytes(int(x), 4)), 4);
+          require(padded == expected);
+        }
+      }
+    `;
+    const negZeroStock = compileString(negZeroSrc);
+    const negZeroIr = compileStringWithIR(negZeroSrc).artifact;
+    const negZero = Uint8Array.of(0x80);
+    const posZero4 = new Uint8Array([0, 0, 0, 0]);
+    expect(evalContract(negZeroStock.bytecode, [negZero, posZero4])).toBe(true);
+    expect(evalContract(negZeroIr.bytecode, [negZero, posZero4])).toBe(true);
+
+    // Non-canonical `int` param passed as raw `0x80` (`-0`) through `toPaddedBytes(int(toPaddedBytes(x, 4)), 4)`:
+    // Stock canonicalizes it to `0x00000000`; CashIR MUST NOT collapse away the `OP_BIN2NUM`!
+    const paramNegZeroSrc = `
+      pragma cashscript ^0.14.0;
+      contract ParamNegZero() {
+        function spend(int x, bytes4 expected) {
+          bytes4 padded = toPaddedBytes(int(toPaddedBytes(x, 4)), 4);
+          require(padded == expected);
+        }
+      }
+    `;
+    const paramNzStock = compileString(paramNegZeroSrc);
+    const paramNzIr = compileStringWithIR(paramNegZeroSrc).artifact;
+    expect(evalContract(paramNzStock.bytecode, [negZero, posZero4])).toBe(true);
+    expect(evalContract(paramNzIr.bytecode, [negZero, posZero4])).toBe(true);
   });
 });

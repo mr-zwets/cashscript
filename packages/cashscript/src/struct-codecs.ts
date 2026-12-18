@@ -1,4 +1,4 @@
-import { Artifact, StructCodec, createStructCodec } from '@cashscript/utils';
+import { Artifact, StructCodec, StructCodecOptions, createStructCodec } from '@cashscript/utils';
 import { ArtifactStructs, StructsToCodecMap } from './types/type-inference.js';
 
 export type StructCodecSource = Pick<Artifact, 'structs'>;
@@ -11,11 +11,12 @@ export type StructCodecSource = Pick<Artifact, 'structs'>;
  */
 export function createStructCodecs<TSource extends StructCodecSource>(
   source: TSource,
+  options?: StructCodecOptions,
 ): StructsToCodecMap<ArtifactStructs<TSource>> {
   const codecs: Record<string, StructCodec> = Object.create(null);
   const schemas = source.structs ?? [];
   for (const schema of schemas) {
-    codecs[schema.name] = createStructCodec(schema, schemas);
+    codecs[schema.name] = createStructCodec(schema, schemas, options);
   }
   return codecs as StructsToCodecMap<ArtifactStructs<TSource>>;
 }

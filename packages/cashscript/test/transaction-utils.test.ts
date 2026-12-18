@@ -136,16 +136,36 @@ describe('transaction-utils', () => {
       });
     });
 
-    it('allows supplying a full token or full NFT on a UTXO without one, but throws on partial patches', () => {
+    it('allows attaching a new token onto a tokenless UTXO when category is provided, and throws on partial patches without category', () => {
       const bchOnly = makeSpendableUtxo();
+      const cat = '55'.repeat(32);
+
+      // FT-only token attached to tokenless UTXO
+      expect(continueOutput(bchOnly, { token: { category: cat, amount: 100n } }).token).toEqual({
+        category: cat,
+        amount: 100n,
+      });
+
+      // NFT-only token attached to tokenless UTXO (amount defaults to 0n)
+      expect(
+        continueOutput(bchOnly, { token: { category: cat, nft: { capability: 'mutable', commitment: 'ab' } } }).token,
+      ).toEqual({
+        category: cat,
+        amount: 0n,
+        nft: { capability: 'mutable', commitment: 'ab' },
+      });
+
+      // Full FT+NFT token attached to tokenless UTXO
       const fullToken = {
-        category: '55'.repeat(32),
+        category: cat,
         amount: 10n,
         nft: { capability: 'minting' as const, commitment: '01' },
       };
       expect(continueOutput(bchOnly, { token: fullToken }).token).toEqual(fullToken);
 
+      // Rejects missing or empty category when patching tokenless UTXO
       expect(() => continueOutput(bchOnly, { token: { amount: 10n } })).toThrow(/without a token/);
+      expect(() => continueOutput(bchOnly, { token: { category: '', amount: 10n } })).toThrow(/without a token/);
       expect(() => continueOutput(bchOnly, { token: { nft: { commitment: '01' } } })).toThrow(/without a token/);
 
       const ftOnly = makeSpendableUtxo({ token: { category: '66'.repeat(32), amount: 100n } });

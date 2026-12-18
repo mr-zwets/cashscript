@@ -7,6 +7,7 @@ import {
   PureFunctionEvaluationError,
   PureFunctionSource,
   SignatureTemplate,
+  StructCodecError,
   TransactionBuilder,
   TypeError as CashScriptTypeError,
   createPureEvaluator,
@@ -857,6 +858,11 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
       debt: hexToBin('e80300000000'),
       redeemed: hexToBin('00'),
     });
+
+    // Forward strictHex default option through createStructCodecs
+    const strictCodecs = createStructCodecs(mathAndStructLibrary, { strictHex: true });
+    expect(() => strictCodecs.LoanState.decode(`0x${hex}`)).toThrow(StructCodecError);
+    expect(strictCodecs.LoanState.decode(hex)).toEqual(codecs.LoanState.decode(hex));
   });
 
   it('invalidates cached struct codecs if a caller mutates source.structs in place', () => {

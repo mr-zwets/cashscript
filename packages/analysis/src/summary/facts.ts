@@ -144,7 +144,7 @@ export function atomsOf(e: SymValue, negated = false): Atom[] {
   if (e.t === 'un' && e.op === '!') return atomsOf(e.e, !negated);
   if (e.t === 'bool') return e.v !== negated ? [] : [{ t: 'false' }];
   if (e.t === 'bin' && COMPARISONS.has(e.op)) return [{ t: 'cmp', op: negated ? NEGATED[e.op] : e.op, l: e.l, r: e.r }];
-  if (e.t === 'call' && e.fn === 'within' && e.args.length === 3) {
+  if (e.t === 'call' && !e.isAsm && e.fn === 'within' && e.args.length === 3) {
     const [x, low, high] = e.args;
     return atomsOf(binary('&&', binary('>=', x, low), binary('<', x, high)), negated);
   }

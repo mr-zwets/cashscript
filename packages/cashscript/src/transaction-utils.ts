@@ -43,7 +43,8 @@ export interface ContinueOutputOverrides {
    * Override or patch the UTXO's token details:
    * - omitted / `undefined`: preserve a deep clone of `utxo.token`
    * - `null`: remove all tokens from the output
-   * - object: replace or partially patch `category`, `amount`, and `nft` (`nft: null` removes the NFT)
+   * - object: replace or partially patch `category`, `amount`, and `nft` (`nft: null` removes the NFT).
+   *   On a tokenless UTXO, providing `category` attaches a new token (`amount` defaults to `0n`).
    */
   token?: ContinueOutputTokenOverride | null;
 }
@@ -99,8 +100,8 @@ function resolveContinuationToken(
   }
 
   const category = overrideToken.category ?? baseToken?.category;
-  if (category === undefined) {
-    throw new Error("Cannot patch token fields on a UTXO without a token; provide a full token object including 'category'");
+  if (!category) {
+    throw new Error("Cannot patch token fields on a UTXO without a token; provide a non-empty 'category'");
   }
 
   const amount = overrideToken.amount ?? baseToken?.amount ?? 0n;

@@ -1,5 +1,5 @@
 import { binToHex, hexToBin } from '@bitauth/libauth';
-import { ArtifactStruct, createStructCodec } from '../src/index.js';
+import { ArtifactStruct, StructCodecError, createStructCodec } from '../src/index.js';
 
 const loanStateSchema: ArtifactStruct = {
   name: 'LoanState',
@@ -621,6 +621,97 @@ describe('createStructCodec', () => {
         // @ts-expect-error optional structs output may be Uint8Array, not guaranteed decoded object
         void decodedOptional.cfg.minRate;
       }
+    });
+  });
+
+  describe('unsigned fixed-width integer fields (uint1..uint8), StructCodecError, and strictHex', () => {
+    const uintSchema = {
+      name: 'TimestampHeader',
+      fields: [
+        { name: 'version', type: 'uint1', size: 1, offset: 0 },
+        { name: 'timestamp', type: 'uint4', size: 4, offset: 1 },
+        { name: 'nonce', type: 'uint8', size: 8, offset: 5 },
+      ],
+      fixedSize: 13,
+      hasDynamicTail: false,
+    } as const;
+
+    it('round-trips uint1..uint8 values including Y2038 timestamp 0xffffffffn and uint64 max with static bigint inference', () => {
+      const codec = createStructCodec(uintSchema);
+      const packed = codec.encode({
+        version: 0x80n,
+        timestamp: 0xffffffffn,
+        nonce: 0xffffffffffffffffn,
+      });
+
+      expect(binToHex(packed)).toBe('80ffffffffffffffffffffffff');
+      const decoded = codec.decode(packed);
+      const version: bigint = decoded.version;
+      const timestamp: bigint = decoded.timestamp;
+      const nonce: bigint = decoded.nonce;
+      expect(version).toBe(128n);
+      expect(timestamp).toBe(0xffffffffn);
+      expect(nonce).toBe(0xffffffffffffffffn);
+
+      const zeroPacked = codec.encode({ version: 0n, timestamp: 0n, nonce: 0n });
+      expect(codec.decode(zeroPacked)).toEqual({ version: 0n, timestamp: 0n, nonce: 0n });
+
+      if (false as boolean) {
+        // @ts-expect-error uint4 field requires bigint, not hex string
+        codec.encode({ version: 1n, timestamp: 'ffffffff', nonce: 0n });
+      }
+    });
+
+    it('throws StructCodecError on negative/overflow uint values, invalid schemas, and validation failures', () => {
+      const codec = createStructCodec(uintSchema);
+      expect(() => codec.encode({ version: -1n, timestamp: 0n, nonce: 0n })).toThrow(StructCodecError);
+      expect(() => codec.encode({ version: 256n, timestamp: 0n, nonce: 0n })).toThrow(StructCodecError);
+      expect(() => codec.encode({ version: 0n, timestamp: 1n << 32n, nonce: 0n })).toThrow(StructCodecError);
+      expect(() => codec.encode({ version: 0n, timestamp: 0n, nonce: 1n << 64n })).toThrow(StructCodecError);
+      expect(() => codec.decode('00')).toThrow(StructCodecError);
+      expect(() => codec.decode('zz')).toThrow(StructCodecError);
+
+      try {
+        codec.encode({ version: -1n, timestamp: 0n, nonce: 0n });
+        expect.unreachable();
+      } catch (err) {
+        expect(err).toBeInstanceOf(StructCodecError);
+        expect((err as Error).name).toBe('StructCodecError');
+      }
+
+      expect(() =>
+        createStructCodec({
+          name: 'BadUintWidth',
+          fields: [{ name: 'ts', type: 'uint4', size: 8, offset: 0 }],
+          fixedSize: 8,
+          hasDynamicTail: false,
+        }),
+      ).toThrow(StructCodecError);
+    });
+
+    it('rejects 0x-prefixed hex strings with StructCodecError when strictHex is enabled', () => {
+      const strictCodec = createStructCodec(loanStateSchema, undefined, { strictHex: true });
+      const lenientCodec = createStructCodec(loanStateSchema);
+
+      const rawHex = '01e8030000000000';
+      const prefixedHex = `0x${rawHex}`;
+      const upperPrefixedHex = `0X${rawHex}`;
+
+      // Codec-level strictHex: true rejects 0x/0X on decode and encode
+      expect(strictCodec.decode(rawHex)).toEqual(lenientCodec.decode(rawHex));
+      expect(() => strictCodec.decode(prefixedHex)).toThrow(StructCodecError);
+      expect(() => strictCodec.decode(upperPrefixedHex)).toThrow(StructCodecError);
+      expect(() => strictCodec.encode({ id: '0x01', debt: 'e80300000000', redeemed: '00' })).toThrow(StructCodecError);
+
+      // Call-level { strictHex: true } on default codec rejects 0x-prefixed strings
+      expect(lenientCodec.decode(prefixedHex)).toEqual(lenientCodec.decode(rawHex));
+      expect(() => lenientCodec.decode(prefixedHex, { strictHex: true })).toThrow(StructCodecError);
+      expect(() => lenientCodec.encode({ id: '0x01', debt: 'e80300000000', redeemed: '00' }, { strictHex: true })).toThrow(
+        StructCodecError,
+      );
+
+      // Call-level { strictHex: false } overrides codec-level { strictHex: true }
+      expect(strictCodec.decode(prefixedHex, { strictHex: false })).toEqual(lenientCodec.decode(rawHex));
     });
   });
 });

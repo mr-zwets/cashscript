@@ -62,6 +62,7 @@ import type {
   StructFieldDefinitionContext,
   StructDestructuringContext,
   StructLiteralContext,
+  UnsafeStructCastContext,
   StructWithContext,
   FieldAccessContext,
   StructFieldInitContext,
@@ -493,6 +494,19 @@ export default class AstBuilder extends ParseTreeVisitor<Node> implements CashSc
     const node = new StructLiteralNode(identifier, fields);
     node.location = Location.fromCtx(ctx);
     return node;
+  }
+
+  visitUnsafeStructCast(ctx: UnsafeStructCastContext): FunctionCallNode {
+    const identifier = new IdentifierNode(ctx.ident().getText());
+    identifier.location = Location.fromCtx(ctx.ident());
+    const parameters = ctx
+      .expressionList()
+      .expression_list()
+      .map((e) => this.visit(e));
+    const functionCall = new FunctionCallNode(identifier, parameters);
+    functionCall.isUnsafeStructCast = true;
+    functionCall.location = Location.fromCtx(ctx);
+    return functionCall;
   }
 
   visitStructWith(ctx: StructWithContext): StructWithNode {

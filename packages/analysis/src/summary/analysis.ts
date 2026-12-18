@@ -276,11 +276,21 @@ function notAnalysedFieldsAtUnknownIndex(constraints: Constraint[], pin: number 
   const fields = new Set<string>();
   for (const c of constraints) {
     if (c.category !== 'notAnalysed') continue;
-    walk(c.fact.e, (x) => {
-      if (x.t === 'intro' && x.io === 'out' && (unknownPart(x.idx) || linearIndex(x.idx, pin).kind === 'symbolic'))
-        fields.add(x.field);
-      return true;
-    });
+    const values: SymValue[] = [
+      c.fact.e,
+      ...c.guards,
+      ...c.loops.flatMap((l) => [l.from, l.to]).filter((v): v is SymValue => v !== undefined),
+    ];
+    for (const v of values) {
+      walk(v, (x) => {
+        if (x.t === 'intro' && x.io === 'out' && (unknownPart(x.idx) || linearIndex(x.idx, pin).kind === 'symbolic'))
+          fields.add(x.field);
+        if (x.t === 'opaque' && x.reads) {
+          for (const r of x.reads) if (r.io === 'out') fields.add(r.field);
+        }
+        return true;
+      });
+    }
   }
   return fields;
 }

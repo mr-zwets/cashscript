@@ -67,6 +67,7 @@ export function generateArtifact(
 export function buildArtifactStructs(
   ast: Ast,
   activeFunctions: readonly FunctionDefinitionNode[] = ast.functions,
+  topologicalOrder: boolean = false,
 ): ArtifactStruct[] | undefined {
   const includedNames = new Set<string>();
 
@@ -105,7 +106,30 @@ export function buildArtifactStructs(
   const includedStructs = ast.structs.filter((struct) => includedNames.has(struct.name));
   if (includedStructs.length === 0) return undefined;
 
-  return includedStructs.map((struct) => {
+  let orderedStructs = includedStructs;
+  if (topologicalOrder) {
+    // Export structs in topological order (nested dependencies before dependents, preserving source order on ties)
+    const includedMap = new Map(includedStructs.map((struct) => [struct.name, struct]));
+    orderedStructs = [];
+    const visited = new Set<string>();
+    const visitStruct = (name: string): void => {
+      if (visited.has(name)) return;
+      visited.add(name);
+      const structNode = includedMap.get(name);
+      if (!structNode) return;
+      for (const field of structNode.structType?.fields ?? []) {
+        if (field.type instanceof StructType && includedMap.has(field.type.name)) {
+          visitStruct(field.type.name);
+        }
+      }
+      orderedStructs.push(structNode);
+    };
+    for (const struct of includedStructs) {
+      visitStruct(struct.name);
+    }
+  }
+
+  return orderedStructs.map((struct) => {
     const structType = struct.structType!;
     return {
       name: structType.name,
@@ -118,9 +142,10 @@ export function buildArtifactStructs(
 
 function buildArtifactStructField(field: StructFieldLayout): ArtifactStructField {
   if (field.intWidth !== undefined) {
+    const prefix = field.intUnsigned ? 'uint' : 'int';
     return {
       name: field.name,
-      type: `int${field.intWidth}`,
+      type: `${prefix}${field.intWidth}`,
       size: field.intWidth,
       offset: field.offset,
     };

@@ -457,6 +457,9 @@ function parseContractDecl(
         );
         p.expect(';');
       } else if (key === 'companion') {
+        if (companion !== undefined) {
+          throw new KindsError(`${file}: contract ${name}: duplicate companion declaration`);
+        }
         p.expect(':');
         const target = p.expectKind('ident', 'companion contract name').value;
         let offset: 1 | -1 = 1;

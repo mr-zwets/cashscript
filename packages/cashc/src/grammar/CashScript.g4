@@ -215,6 +215,7 @@ expression
     : '(' expression ')' # Parenthesised
     | typeCast '(' castable=expression ','? ')' # Cast
     | ident '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructLiteral
+    | ident '.' 'unsafe' expressionList # UnsafeStructCast
     | functionCall # FunctionCallExpression
     | 'new' ident expressionList #Instantiation
     | expression '[' index=NumberLiteral ']' # TupleIndexOp
@@ -285,6 +286,7 @@ typeName
 ident
     : Identifier
     | 'asm'
+    | 'unsafe'
     ;
 
 typeCast

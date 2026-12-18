@@ -580,7 +580,7 @@ function keyComparison(pk: SymValue, all: Constraint[]): SymValue | undefined {
     const sides = [c.expression.l, c.expression.r];
     const hashes = ['hash160', 'sha256', 'hash256'];
     const bindsKey = sides.some(
-      (s) => key(s) === pkKey || (s.t === 'call' && hashes.includes(s.fn) && key(s.args[0]) === pkKey),
+      (s) => key(s) === pkKey || (s.t === 'call' && !s.isAsm && hashes.includes(s.fn) && key(s.args[0]) === pkKey),
     );
     if (bindsKey && sides.some(isConstantKey)) return c.expression;
   }

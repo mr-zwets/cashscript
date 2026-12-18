@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  Ast,
   FunctionDefinitionNode,
   Node,
   parseAndCheckFile,
@@ -9,7 +10,9 @@ import {
   RequireNode,
   TimeOpNode,
 } from 'cashc/dist/frontend.js';
+import { LowerStructsTraversal } from 'cashc/dist/semantic/LowerStructsTraversal.js';
 import { ContractSummary, FieldEntry, summarizeFile, summarizeString } from '../src/index.js';
+import { asmHasChecks } from '../src/summary/asm.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,7 +39,13 @@ function countChecks(node: unknown, expanding: FunctionDefinitionNode[]): number
     count += countChecks(value, expanding);
   }
   const definition = calledDefinition(node);
-  if (definition) count += expanding.includes(definition) ? 1 : countChecks(definition.body, [...expanding, definition]);
+  if (definition) {
+    if (definition.asmBody !== undefined) {
+      if (asmHasChecks(definition)) count += 1;
+    } else {
+      count += expanding.includes(definition) ? 1 : countChecks(definition.body, [...expanding, definition]);
+    }
+  }
   return count;
 }
 
@@ -47,8 +56,9 @@ function calledDefinition(node: Node): FunctionDefinitionNode | undefined {
   return definition instanceof FunctionDefinitionNode ? definition : undefined;
 }
 
-function staticCheckCounts(ast: { contract?: { functions: FunctionDefinitionNode[] } }): Map<string, number> {
-  return new Map(ast.contract!.functions.map((f) => [f.name, countChecks(f.body, [f])]));
+function staticCheckCounts(ast: Ast): Map<string, number> {
+  const lowered = ast.accept(new LowerStructsTraversal(true)) as Ast;
+  return new Map(lowered.contract!.functions.map((f) => [f.name, countChecks(f.body, [f])]));
 }
 
 const fileCounts = (file: string): Map<string, number> =>

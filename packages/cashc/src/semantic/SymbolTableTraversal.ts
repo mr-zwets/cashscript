@@ -56,7 +56,7 @@ export default class SymbolTableTraversal extends AstTraversal {
 
     const structNodesByName = new Map<string, StructDefinitionNode>();
     node.structs.forEach((structNode) => {
-      if (parseFixedIntWidth(structNode.name) !== undefined) {
+      if (parseFixedIntSpec(structNode.name) !== undefined) {
         throw new InvalidStructDefinitionError(
           structNode,
           `Struct name '${structNode.name}' is reserved for fixed-width integer struct fields`,
@@ -85,7 +85,7 @@ export default class SymbolTableTraversal extends AstTraversal {
           throw new InvalidStructDefinitionError(
             field,
             `Unsupported field type '${targetName}' for field '${field.name}' in struct '${structNode.name}'; ` +
-              'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8), nested structs, or a trailing bytes field',
+              'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8, uint1..uint8), nested structs, or a trailing bytes field',
           );
         }
 
@@ -337,6 +337,14 @@ export default class SymbolTableTraversal extends AstTraversal {
   }
 
   visitFunctionCall(node: FunctionCallNode): Node {
+    if (node.isUnsafeStructCast) {
+      this.expectedSymbolType = SymbolType.STRUCT;
+      node.identifier = this.visit(node.identifier) as IdentifierNode;
+      this.expectedSymbolType = SymbolType.VARIABLE;
+      node.parameters = this.visitList(node.parameters);
+      return node;
+    }
+
     const existingSymbol = this.symbolTables[0].get(node.identifier.name);
     if (!existingSymbol && node.identifier.name.startsWith('unsafe_')) {
       const structName = node.identifier.name.slice('unsafe_'.length);
@@ -509,11 +517,16 @@ function validateModifiers(node: ParameterNode | VariableDefinitionNode, modifie
 }
 
 const RESERVED_STRUCT_FIELD_NAMES = new Set(['length', 'reverse', 'split', 'slice', 'with']);
-const FIXED_INT_TYPE_REGEX = /^int([1-8])$/;
+const FIXED_INT_TYPE_REGEX = /^(u?)int([1-8])$/;
 
-function parseFixedIntWidth(typeName: string): number | undefined {
+interface FixedIntSpec {
+  width: number;
+  unsigned: boolean;
+}
+
+function parseFixedIntSpec(typeName: string): FixedIntSpec | undefined {
   const match = FIXED_INT_TYPE_REGEX.exec(typeName);
-  return match ? Number(match[1]) : undefined;
+  return match ? { width: Number(match[2]), unsigned: match[1] === 'u' } : undefined;
 }
 
 function buildStructType(
@@ -543,11 +556,18 @@ function buildStructType(
     }
 
     if (field.type instanceof StructType) {
-      const intWidth = parseFixedIntWidth(field.type.name);
-      if (intWidth !== undefined) {
+      const intSpec = parseFixedIntSpec(field.type.name);
+      if (intSpec !== undefined) {
         field.type = PrimitiveType.INT;
-        layoutFields.push({ name: field.name, type: PrimitiveType.INT, size: intWidth, offset, intWidth });
-        offset += intWidth;
+        layoutFields.push({
+          name: field.name,
+          type: PrimitiveType.INT,
+          size: intSpec.width,
+          offset,
+          intWidth: intSpec.width,
+          ...(intSpec.unsigned ? { intUnsigned: true } : {}),
+        });
+        offset += intSpec.width;
         return;
       }
 
@@ -606,7 +626,7 @@ function getStructFieldSize(structNode: StructDefinitionNode, field: StructField
   throw new InvalidStructDefinitionError(
     field,
     `Unsupported field type '${field.type}' for field '${field.name}' in struct '${structNode.name}'; ` +
-      'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8), nested structs, or a trailing bytes field',
+      'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8, uint1..uint8), nested structs, or a trailing bytes field',
   );
 }
 

@@ -39,6 +39,53 @@ export function encodeIntAsFixedBytes(int: bigint, byteLength: number): Uint8Arr
   return padMinimallyEncodedVmNumber(minimal, byteLength);
 }
 
+/**
+ * Encode a non-negative integer as a fixed-width little-endian unsigned byte array.
+ *
+ * @param value - Non-negative integer in `[0n, (1n << BigInt(8 * byteLength)) - 1n]`.
+ * @param byteLength - Positive safe integer byte width (e.g. 1..8).
+ * @returns Little-endian unsigned bytes of exact length `byteLength`.
+ * @throws If `byteLength` is not a positive safe integer, or if `value` is negative or overflows `byteLength` bytes.
+ */
+export function encodeUintAsFixedBytes(value: bigint, byteLength: number): Uint8Array {
+  if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
+    throw new Error(`byteLength must be a positive safe integer, got ${byteLength}`);
+  }
+
+  const maxValue = (1n << BigInt(byteLength * 8)) - 1n;
+  if (value < 0n || value > maxValue) {
+    throw new Error(`Value ${value} overflows unsigned ${byteLength}-byte integer (allowed range: [0, ${maxValue}])`);
+  }
+
+  const bytes = new Uint8Array(byteLength);
+  let remaining = value;
+  for (let i = 0; i < byteLength; i += 1) {
+    bytes[i] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+  return bytes;
+}
+
+/**
+ * Decode a fixed-width little-endian unsigned byte array to a non-negative `bigint`.
+ *
+ * @param bytes - Little-endian unsigned bytes.
+ * @param byteLength - Optional expected byte length to validate.
+ * @returns The decoded non-negative `bigint`.
+ * @throws If `byteLength` is provided and `bytes.length !== byteLength`.
+ */
+export function decodeUintFromFixedBytes(bytes: Uint8Array, byteLength?: number): bigint {
+  if (byteLength !== undefined && bytes.length !== byteLength) {
+    throw new Error(`Expected ${byteLength} bytes, got ${bytes.length}`);
+  }
+
+  let result = 0n;
+  for (let i = bytes.length - 1; i >= 0; i -= 1) {
+    result = (result << 8n) | BigInt(bytes[i]);
+  }
+  return result;
+}
+
 export function decodeInt(encodedInt: Uint8Array, maxLength: number = Infinity): bigint {
   const options = { maximumVmNumberByteLength: maxLength };
   const result = vmNumberToBigInt(encodedInt, options);

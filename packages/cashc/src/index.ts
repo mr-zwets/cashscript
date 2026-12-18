@@ -6,6 +6,8 @@ export {
   compileFile,
   compilePureLibraryFile,
   compilePureLibraryString,
+  compileStructLibraryFile,
+  compileStructLibraryString,
   compileString,
   type CompileOptions,
   type CompileStringOptions,

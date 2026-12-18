@@ -1,50 +1,192 @@
-// The solver interface. Terms are built with the z3-solver wasm bindings (which also decide the small queries of the
-// unit and oracle tests); every verification query is written out as SMT-LIB text and decided by an external native z3
-// process, one process per query. A query that does not come back with exactly `sat` or `unsat` is never a verdict.
+// The solver interface. Terms and SMT-LIB2 scripts are built in pure TypeScript (`smt.ts`) with zero WASM overhead;
+// verification queries and `SmtSolver.check()` run against the native `z3` binary (via persistent `z3 -in` workers or
+// one-shot processes), falling back to lazily-loaded `z3-solver` WASM only when no native `z3` binary is installed.
+// A query that does not come back with exactly `sat` or `unsat` is never a verdict.
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { init, type Context } from 'z3-solver';
+import {
+  createSmtContext,
+  serializeSmtChunk,
+  type SmtBool,
+  type SmtCheckBackend,
+  type SmtCheckResult,
+  type SmtChunk,
+  type SmtContext,
+  type SmtInt,
+  type SmtLogic,
+  type SmtModel,
+  type SmtOptimize,
+  type SmtSolver,
+} from './smt.js';
 
-/** The Z3 context, pinned to a single name so every expression of the package is interoperable. */
-export type Z3 = Context<'main'>;
-/** A Z3 integer expression in the context. */
-export type Num = ReturnType<Z3['Int']['const']>;
-/** A Z3 boolean expression in the context. */
-export type Bool = ReturnType<Z3['Bool']['const']>;
-/** A solver instance in the context. */
-export type Z3Solver = InstanceType<Z3['Solver']>;
+/** The pure-TS SMT context used to build expressions across the package. */
+export type Z3 = SmtContext;
+/** An integer expression in the SMT context. */
+export type Num = SmtInt;
+/** A boolean expression in the SMT context. */
+export type Bool = SmtBool;
+/** A solver instance in the SMT context. */
+export type Z3Solver = SmtSolver;
+export type { SmtChunk, SmtLogic, SmtModel, SmtOptimize };
 
-// Memoised on `process`: the wasm build allocates a WebAssembly.Memory that is never freed, so Z3 boots at most once
-// per process. vitest resets the module registry between test files, which a module-level memo would not survive.
-const CONTEXT_KEY = '__cashscript_verification_z3_context__';
-type ProcessWithZ3 = NodeJS.Process & { [CONTEXT_KEY]?: Promise<Z3> };
+const CONTEXT_KEY = '__cashscript_verification_smt_context__';
+const WASM_LOADED_KEY = '__cashscript_verification_z3_wasm_loaded__';
+const WASM_CONTEXT_KEY = '__cashscript_verification_z3_wasm_context__';
+const NATIVE_POOLS_KEY = '__cashscript_verification_native_solver_pools__';
 
-/**
- * The shared Z3 context. `enable_concurrent_dec_ref` is required: the bindings drop references from a garbage-collection
- * finalizer on the main thread while `check()` runs in a worker thread, and the Z3 API is not thread-safe.
- */
-export async function getContext(): Promise<Z3> {
-  const holder = process as ProcessWithZ3;
-  holder[CONTEXT_KEY] ??= init()
+export interface WasmZ3FuncDecl {
+  arity(): number;
+  name(): string | number;
+}
+
+export interface WasmZ3Interp {
+  sexpr?(): string;
+  toString(): string;
+}
+
+export interface WasmZ3Model {
+  decls(): WasmZ3FuncDecl[];
+  getInterp(decl: WasmZ3FuncDecl): WasmZ3Interp | null | undefined;
+}
+
+type WasmZ3Context = {
+  Solver: new (logic?: string) => {
+    set(key: string, value: string | number | boolean): void;
+    fromString(smt: string): void;
+    check(): Promise<'sat' | 'unsat' | 'unknown'>;
+    model(): WasmZ3Model;
+  };
+  Optimize: new () => {
+    set(key: string, value: string | number | boolean): void;
+    fromString(smt: string): void;
+    check(): Promise<'sat' | 'unsat' | 'unknown'>;
+    model(): WasmZ3Model;
+  };
+};
+
+/** Extract 0-ary constant interpretations from a `z3-solver` WASM `Model` into the canonical `name -> value` map. */
+export function extractWasmModel(model: WasmZ3Model): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const decl of model.decls()) {
+    if (decl.arity() !== 0) continue;
+    const interp = model.getInterp(decl);
+    if (interp === null || interp === undefined) continue;
+    const rawName = String(decl.name());
+    const name = rawName.startsWith('|') && rawName.endsWith('|') && rawName.length >= 2 ? rawName.slice(1, -1) : rawName;
+    const rawVal = (typeof interp.sexpr === 'function' ? interp.sexpr() : interp.toString()).trim();
+    const negMatch = /^\(\s*-\s*(\d+)\s*\)$/.exec(rawVal);
+    result.set(name, negMatch ? `-${negMatch[1]}` : rawVal);
+  }
+  return result;
+}
+
+type ProcessWithSmt = NodeJS.Process & {
+  [CONTEXT_KEY]?: Z3;
+  [WASM_LOADED_KEY]?: boolean;
+  [WASM_CONTEXT_KEY]?: Promise<WasmZ3Context>;
+  [NATIVE_POOLS_KEY]?: Map<string, Z3WorkerPool>;
+};
+
+/** Returns true iff the `z3-solver` WASM fallback has been loaded in this process. */
+export function isWasmLoaded(): boolean {
+  return (process as ProcessWithSmt)[WASM_LOADED_KEY] === true;
+}
+
+const DEFAULT_SOLVER_CHECK_TIMEOUT_MS = 30_000;
+
+function getNativeSolverPool(logic: SmtLogic): Z3WorkerPool {
+  const holder = process as ProcessWithSmt;
+  holder[NATIVE_POOLS_KEY] ??= new Map<string, Z3WorkerPool>();
+  const bin = z3Binary({});
+  const key = `${bin}::${logic}`;
+  let pool = holder[NATIVE_POOLS_KEY].get(key);
+  if (!pool) {
+    pool = new Z3WorkerPool({
+      bin,
+      concurrency: 2,
+      logic,
+      idleTimeoutMs: 500,
+    });
+    holder[NATIVE_POOLS_KEY].set(key, pool);
+  }
+  return pool;
+}
+
+async function getWasmContextFallback(): Promise<WasmZ3Context> {
+  const holder = process as ProcessWithSmt;
+  holder[WASM_LOADED_KEY] = true;
+  holder[WASM_CONTEXT_KEY] ??= import('z3-solver')
+    .then(({ init }) => init())
     .then(({ Context, Z3: lowLevel }) => {
       const context = Context('main');
       lowLevel.enable_concurrent_dec_ref(context.ptr);
-      return context;
+      return context as unknown as WasmZ3Context;
     })
     .catch((error) => {
-      delete holder[CONTEXT_KEY];
+      delete holder[WASM_CONTEXT_KEY];
       throw error;
     });
+  return holder[WASM_CONTEXT_KEY];
+}
+
+async function checkOptimizeNative(script: string, timeoutMs: number): Promise<SmtCheckResult> {
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const file = writeQuery(`${script}\n(check-sat)\n(get-model)\n`, 'smt-optimize');
+  try {
+    const outcome = await runProcess(z3Binary({}), [`-T:${seconds}`, '-smt2', file], timeoutMs + 15_000);
+    const result = interpretOutcome(outcome);
+    if (result.verdict === 'sat') return { verdict: 'sat', model: parseModel(result.stdout) };
+    if (result.verdict === 'unsat') return { verdict: 'unsat' };
+    return { verdict: 'unknown' };
+  } finally {
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+}
+
+const defaultCheckBackend: SmtCheckBackend = {
+  async check({ logic, script, options, optimize }): Promise<SmtCheckResult> {
+    if (await supportsInteractiveZ3()) {
+      if (optimize) {
+        return checkOptimizeNative(script, DEFAULT_SOLVER_CHECK_TIMEOUT_MS);
+      }
+      const pool = getNativeSolverPool(logic);
+      const decision = await pool.withSession(async (session) => {
+        if (script.length > 0) session.send(`${script}\n`);
+        return session.checkSat(DEFAULT_SOLVER_CHECK_TIMEOUT_MS, true);
+      });
+      if (decision.verdict === 'sat') return { verdict: 'sat', model: decision.model };
+      if (decision.verdict === 'unsat') return { verdict: 'unsat' };
+      return { verdict: 'unknown' };
+    }
+    const wasmCtx = await getWasmContextFallback();
+    const solver = optimize ? new wasmCtx.Optimize() : new wasmCtx.Solver(logic);
+    for (const [key, value] of options) solver.set(key, value);
+    if (script.length > 0) solver.fromString(script);
+    const verdict = await solver.check();
+    if (verdict === 'sat') {
+      return { verdict: 'sat', model: extractWasmModel(solver.model()) };
+    }
+    return { verdict };
+  },
+};
+
+/**
+ * The shared pure-TS SMT context. Constructing expressions and serializing SMT-LIB2 runs entirely in TypeScript with
+ * zero WASM boot; `.check()` routes through the native `z3` binary whenever installed.
+ */
+export async function getContext(): Promise<Z3> {
+  const holder = process as ProcessWithSmt;
+  holder[CONTEXT_KEY] ??= createSmtContext(defaultCheckBackend);
   return holder[CONTEXT_KEY];
 }
 
 /**
- * A wasm solver for the small queries of the tests. Everything the model emits is linear integer arithmetic over
- * booleans, so the logic is pinned to QF_LIA; the default auto-configuration was observed to stall on these problems.
+ * A solver for unit/oracle queries and SMT-LIB serialization. Logic defaults to `QF_LIA` (linear integer arithmetic
+ * over booleans) and uses native `z3` when available, falling back to lazy `z3-solver` WASM otherwise.
  */
 export function newSolver(z3: Z3, logic: 'QF_LIA' | 'QF_NIA' = 'QF_LIA'): Z3Solver {
   const solver = new z3.Solver(logic);
@@ -285,13 +427,6 @@ function closingParenthesis(text: string, from: number): number {
 
 // ---- incremental SMT-LIB chunks & persistent `z3 -in` worker pool ----
 
-/** A pre-serialized SMT-LIB fragment split into deduplicable `(declare-fun ...)` declarations and `(assert ...)` forms. */
-export interface SmtChunk {
-  decls: Map<string, string>;
-  asserts: string;
-  bytes: number;
-}
-
 /** Split SMT-LIB text (e.g. from `solver.toString()`) into top-level declarations and assertions. */
 export function splitSmtChunk(text: string): SmtChunk {
   const decls = new Map<string, string>();
@@ -385,12 +520,9 @@ function scanBalancedSexpr(text: string, from: number): number {
   return i;
 }
 
-/** Serialize Z3 `Bool` assertions into a reusable `SmtChunk` with deduplicable declarations and compact `(let ...)` sharing. */
-export function toSmtChunk(z3: Z3, assertions: Bool[], logic: 'QF_LIA' | 'QF_NIA' = 'QF_LIA'): SmtChunk {
-  if (assertions.length === 0) return { decls: new Map(), asserts: '', bytes: 0 };
-  const solver = newSolver(z3, logic);
-  solver.add(...assertions);
-  return splitSmtChunk(solver.toString());
+/** Serialize SMT `Bool` assertions directly into a reusable `SmtChunk` with deduplicable declarations and compact `(let ...)` sharing. */
+export function toSmtChunk(_z3: Z3, assertions: Bool[], _logic: 'QF_LIA' | 'QF_NIA' = 'QF_LIA'): SmtChunk {
+  return serializeSmtChunk(assertions);
 }
 
 /** Combine multiple `SmtChunk`s into a single standalone SMT-LIB body (declarations deduplicated, no logic/check-sat). */

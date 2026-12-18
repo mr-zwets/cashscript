@@ -259,6 +259,15 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
           }
         }
       }
+      // Collapse `bytesN(int(toPaddedBytes(x, N)))` / `bytesN(int(bytesN(x)))` -> inner `OP_NUM2BIN(x, N)`
+      // when `x` is guaranteed to be a minimally encoded VM number (never `-0`).
+      if (!node.isUnsafe && node.from === PrimitiveType.INT && node.to instanceof BytesType && node.to.bound !== undefined) {
+        const innerPadded = findSameWidthPaddedInner(fn, resolve, node.operand, node.to.bound);
+        if (innerPadded !== undefined) {
+          remap.set(id, innerPadded);
+          continue;
+        }
+      }
       continue;
     }
 
@@ -429,6 +438,15 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
             }
           }
         }
+        // Collapse `toPaddedBytes(int(toPaddedBytes(x, N)), N)` -> inner `toPaddedBytes(x, N)`
+        // when `x` is guaranteed to be a minimally encoded VM number (100% sound, never loses range checks).
+        if (lenC?.kind === 'int' && lenC.value >= 0n && lenC.value <= BigInt(MAX_STACK_ITEM_SIZE)) {
+          const innerPadded = findSameWidthPaddedInner(fn, resolve, node.args[0], Number(lenC.value));
+          if (innerPadded !== undefined) {
+            remap.set(id, innerPadded);
+            continue;
+          }
+        }
       }
       if (node.fn === GlobalFunction.ABS && node.args.length === 1) {
         const c = getConst(fn, node.args[0]);
@@ -512,6 +530,51 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
   if (remap.size > 0) {
     rewriteFunctionValues(fn, remap);
   }
+}
+
+function findSameWidthPaddedInner(
+  fn: IRFunction,
+  resolve: (id: ValueId) => ValueId,
+  operandId: ValueId,
+  targetLen: number,
+): ValueId | undefined {
+  const opNode = fn.values.get(resolve(operandId));
+  if (
+    !opNode ||
+    opNode.kind !== 'Cast' ||
+    opNode.isUnsafe ||
+    !(opNode.from instanceof BytesType) ||
+    opNode.to !== PrimitiveType.INT
+  ) {
+    return undefined;
+  }
+
+  const innerId = resolve(opNode.operand);
+  const innerNode = fn.values.get(innerId);
+  if (!innerNode) return undefined;
+
+  if (innerNode.kind === 'BuiltinCall' && innerNode.fn === GlobalFunction.TO_PADDED_BYTES && innerNode.args.length === 2) {
+    const innerLen = getConst(fn, resolve(innerNode.args[1]));
+    const srcNode = fn.values.get(resolve(innerNode.args[0]));
+    if (innerLen?.kind === 'int' && innerLen.value === BigInt(targetLen) && srcNode && producesValidVmNumber(srcNode)) {
+      return innerId;
+    }
+  }
+
+  if (
+    innerNode.kind === 'Cast' &&
+    !innerNode.isUnsafe &&
+    innerNode.from === PrimitiveType.INT &&
+    innerNode.to instanceof BytesType &&
+    innerNode.to.bound === targetLen
+  ) {
+    const srcNode = fn.values.get(resolve(innerNode.operand));
+    if (srcNode && producesValidVmNumber(srcNode)) {
+      return innerId;
+    }
+  }
+
+  return undefined;
 }
 
 function negatedComparisonOp(op: BinaryOperator): BinaryOperator | undefined {

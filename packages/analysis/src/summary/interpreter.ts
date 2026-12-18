@@ -43,6 +43,7 @@ import {
   VariableDefinitionNode,
   WhileNode,
 } from 'cashc/dist/frontend.js';
+import { analyzeAsmBody, asmNotAnalysedReason } from './asm.js';
 import { executeLoop, LoopInfo } from './loops.js';
 import { occurrenceKey, occurrencesIn } from './occurrences.js';
 import {
@@ -51,6 +52,7 @@ import {
   bytes,
   capSize,
   concreteBool,
+  concreteInt,
   ifThenElse,
   int,
   IoKind,
@@ -59,6 +61,7 @@ import {
   opaque,
   SymValue,
   unary,
+  walk,
   withAlias,
 } from './values.js';
 
@@ -275,8 +278,9 @@ export class Interpreter {
   }
 
   // a value named after the local it is assigned to; a helper's locals are marked, so the summary can prefer the
-  // contract's own names
+  // contract's own names. Compiler-generated struct lowering temporaries (`($struct_N)`) are not aliased.
   private named(v: SymValue, name: string): SymValue {
+    if (name.startsWith('($')) return v;
     return withAlias(v, name, this.callChain.length > 0);
   }
 
@@ -421,6 +425,7 @@ export class Interpreter {
   // facts of the calling function, under the caller's guards; its return value is the call's value. A recursive
   // call, or a call nested deeper than the call-depth limit, is not followed: its checks are registered as not analysed.
   private inline(definition: FunctionDefinitionNode, args: SymValue[], call: FunctionCallNode): SymValue {
+    if (definition.asmBody !== undefined) return this.evaluateAsmCall(definition, args, call);
     if (this.definitions.includes(definition)) {
       this.skipped.push(this.skippedCall(call, 'recursive call, not followed'));
       return opaque(this.text(call), 'recursive call');
@@ -462,7 +467,41 @@ export class Interpreter {
     return result;
   }
 
-  private skippedCall(call: FunctionCallNode, reason: string): Skipped {
+  private evaluateAsmCall(definition: FunctionDefinitionNode, args: SymValue[], call: FunctionCallNode): SymValue {
+    const info = analyzeAsmBody(definition.asmBody!);
+    if (info.hasChecks) {
+      const reason = this.exhausted ? BUDGET_EXCEEDED : asmNotAnalysedReason(definition.name, info);
+      const loopBounds = this.loopStack.flatMap((l) => [l.from, l.to]).filter((v): v is SymValue => v !== undefined);
+      const reads = [
+        ...info.introspectionReads.map((r) => ({ ...r, index: null })),
+        ...symFieldReads([...args, ...this.guards, ...loopBounds]),
+      ];
+      this.skipped.push(this.skippedCall(call, reason, reads));
+    }
+    if (this.exhausted) return opaque(`${definition.name}(...)`, BUDGET_EXCEEDED);
+    const returnCount = definition.returnTypes?.length ?? 0;
+    if (returnCount === 0) return bool(true);
+    if (!info.isPure) {
+      const why = asmNotAnalysedReason(definition.name, info);
+      const reads = info.introspectionReads.length ? info.introspectionReads : undefined;
+      return returnCount === 1
+        ? opaque(`${definition.name}(...)`, why, reads)
+        : {
+            t: 'valueTuple',
+            vals: definition.returnTypes!.map((_, i) => opaque(`${definition.name}#${i}(...)`, why, reads)),
+          };
+    }
+    return returnCount === 1
+      ? capSize({ t: 'call', fn: definition.name, args, isAsm: true })
+      : {
+          t: 'valueTuple',
+          vals: definition.returnTypes!.map((_, i) =>
+            capSize({ t: 'call', fn: `${definition.name}#${i}`, args, isAsm: true }),
+          ),
+        };
+  }
+
+  private skippedCall(call: FunctionCallNode, reason: string, reads: FieldRead[] = []): Skipped {
     const location = this.location(call);
     return {
       occurrence: occurrenceKey(this.callChain, call),
@@ -470,7 +509,7 @@ export class Interpreter {
       text: this.text(call),
       reason,
       status: 'notAnalysed',
-      reads: [],
+      reads,
     };
   }
 }
@@ -494,6 +533,32 @@ class FieldReadCollector extends AstTraversal {
     }
     return super.visitUnaryOp(node);
   }
+
+  visitFunctionCall(node: FunctionCallNode): Node {
+    const definition = node.identifier.symbol?.definition;
+    if (definition instanceof FunctionDefinitionNode && definition.asmBody !== undefined) {
+      for (const r of analyzeAsmBody(definition.asmBody).introspectionReads) {
+        this.reads.push({ io: r.io, field: r.field, index: null });
+      }
+    }
+    return super.visitFunctionCall(node);
+  }
+}
+
+function symFieldReads(values: SymValue[]): FieldRead[] {
+  const reads: FieldRead[] = [];
+  for (const v of values) {
+    walk(v, (x) => {
+      if (x.t === 'intro') {
+        const c = concreteInt(x.idx);
+        reads.push({ io: x.io, field: x.field, index: c !== undefined ? Number(c) : null });
+      } else if (x.t === 'opaque' && x.reads) {
+        for (const r of x.reads) reads.push({ io: r.io, field: r.field, index: null });
+      }
+      return true;
+    });
+  }
+  return reads;
 }
 
 function returnValue(state: { values?: SymValue[]; insideBranch: boolean }, definition: FunctionDefinitionNode): SymValue {
@@ -529,7 +594,8 @@ function mergeScope(
   for (const name of before.keys()) {
     const a = afterThen.get(name)!;
     const b = afterElse.get(name)!;
-    merged.set(name, a === b ? a : withAlias(ifThenElse(condition, a, b), name, inHelper));
+    const mergedValue = a === b ? a : ifThenElse(condition, a, b);
+    merged.set(name, a === b || name.startsWith('($') ? mergedValue : withAlias(mergedValue, name, inHelper));
   }
   return merged;
 }

@@ -1,8 +1,6 @@
 import { binToHex } from '@bitauth/libauth';
 import {
   Artifact,
-  ArtifactPureFunction,
-  CompilerOptions,
   computeBytecodeFingerprintWithConstructorArgs,
   generateInlineRanges,
   generateSourceMap,
@@ -13,24 +11,8 @@ import fs, { PathLike } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { generateArtifact } from '../artifact/Artifact.js';
-import { Ast, FunctionDefinitionNode } from '../ast/AST.js';
-import { checkVersionConstraints } from '../ast/Pragma.js';
-import { CompileOptions, CompileStringOptions, DEFAULT_COMPILER_OPTIONS } from '../compiler.js';
-import { createDiskResolver, createMemoryResolver, ImportResolver, resolveDependencies } from '../dependency-resolution.js';
-import { MissingContractError } from '../Errors.js';
-import { parseCode, parsePragmas } from '../parser.js';
-import { collectExportedPureClosure, compilePureFunctions } from '../pure/compilePureFunctions.js';
-import DeadCodeEliminationTraversal from '../semantic/DeadCodeEliminationTraversal.js';
-import EnsureFinalRequireTraversal from '../semantic/EnsureFinalRequireTraversal.js';
-import EnsureFunctionsSafeTraversal from '../semantic/EnsureFunctionsSafeTraversal.js';
-import { FoldGlobalConstantsTraversal } from '../semantic/FoldGlobalConstantsTraversal.js';
-import InjectLocktimeGuardTraversal from '../semantic/InjectLocktimeGuardTraversal.js';
-import { LowerGlobalConstantsTraversal } from '../semantic/LowerGlobalConstantsTraversal.js';
-import { LowerStructsTraversal } from '../semantic/LowerStructsTraversal.js';
-import SymbolTableTraversal from '../semantic/SymbolTableTraversal.js';
-import TypeCheckTraversal from '../semantic/TypeCheckTraversal.js';
-import UnusedCodeWarningsTraversal from '../semantic/UnusedCodeTraversal.js';
-import { defaultWarningListener } from '../Warnings.js';
+import { CompileOptions, CompileStringOptions, prepareAstForCodegen } from '../compiler.js';
+import { createDiskResolver, createMemoryResolver, ImportResolver } from '../dependency-resolution.js';
 import { IRContract } from './CashIR.js';
 import { lowerAstToIR } from './LowerAst.js';
 import { optimizeIRContract } from './OptimizeIR.js';
@@ -54,51 +36,11 @@ export function compileFileWithIR(codeFile: PathLike, compilerOptions: CompileOp
 }
 
 function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: CompileOptions = {}): CashIRCompileResult {
-  const { errorListener, warningListener } = compilerOptions;
-  const mergedOptions: CompilerOptions = {
-    enforceFunctionParameterTypes:
-      compilerOptions.enforceFunctionParameterTypes ?? DEFAULT_COMPILER_OPTIONS.enforceFunctionParameterTypes,
-    enforceLocktimeGuard: compilerOptions.enforceLocktimeGuard ?? DEFAULT_COMPILER_OPTIONS.enforceLocktimeGuard,
-    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: compilerOptions.exportPureFunctions } : {}),
-  };
-
-  checkVersionConstraints(parsePragmas(code));
-
-  let ast = parseCode(code, errorListener);
-  const sources = resolveDependencies(ast, resolver, errorListener);
-  if (!ast.contract) throw new MissingContractError();
-
-  const constructorParamLength = ast.contract.parameters.length;
-
-  // Run the standard CashScript semantic analysis pipeline
-  ast = ast.accept(new FoldGlobalConstantsTraversal()) as Ast;
-  ast = ast.accept(new SymbolTableTraversal()) as Ast;
-  ast = ast.accept(new UnusedCodeWarningsTraversal(warningListener ?? defaultWarningListener)) as Ast;
-  ast = ast.accept(new TypeCheckTraversal()) as Ast;
-  ast = ast.accept(new EnsureFunctionsSafeTraversal()) as Ast;
-  ast = ast.accept(new EnsureFinalRequireTraversal()) as Ast;
-  if (mergedOptions.enforceLocktimeGuard) {
-    ast = ast.accept(new InjectLocktimeGuardTraversal()) as Ast;
-  }
-  ast = ast.accept(new LowerStructsTraversal(mergedOptions.enforceFunctionParameterTypes)) as Ast;
-  ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
-
-  let pureFunctions: ArtifactPureFunction[] | undefined;
-  let extraStructFunctions: FunctionDefinitionNode[] = [];
-
-  if (mergedOptions.exportPureFunctions === 'all') {
-    pureFunctions = compilePureFunctions(ast, mergedOptions);
-    extraStructFunctions = collectExportedPureClosure(ast);
-    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
-  } else {
-    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
-    if (mergedOptions.exportPureFunctions) {
-      pureFunctions = compilePureFunctions(ast, mergedOptions);
-    }
-  }
+  const { ast, sources, mergedCompilerOptions, constructorParamLength, pureFunctions, extraStructFunctions } =
+    prepareAstForCodegen(code, resolver, compilerOptions);
 
   // CashIR pipeline: AST -> SSA IR -> IR Optimisations -> Stack+Altstack Scheduler -> Peephole
-  const loweredIR = lowerAstToIR(ast, mergedOptions);
+  const loweredIR = lowerAstToIR(ast, mergedCompilerOptions);
   const optimisedIR = optimizeIRContract(loweredIR);
   const scheduled = scheduleIRContract(optimisedIR);
 
@@ -119,7 +61,7 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
     scheduled.optimisedScript,
     code,
     debug,
-    mergedOptions,
+    mergedCompilerOptions,
     fingerprint,
     pureFunctions,
     extraStructFunctions,

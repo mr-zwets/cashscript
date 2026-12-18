@@ -105,7 +105,7 @@ export interface TxSpec {
 }
 
 const artifacts = new Map<string, Artifact>();
-const quiet = { warningListener: (): void => undefined };
+const quiet = { warningListener: (): void => undefined, exportPureFunctions: 'all' as const };
 
 export function artifactOf(spec: Pick<TxSpec, 'src' | 'file'>): Artifact {
   const cacheKey = spec.file ?? spec.src!;
@@ -207,6 +207,7 @@ function environment(spec: TxSpec, hex: string, sources: Fields[]): TxEnv {
     locktime: BigInt(tx.locktime),
     version: BigInt(tx.version),
     params,
+    pureSource: artifact.pureFunctions?.length ? { pureFunctions: artifact.pureFunctions } : undefined,
   };
 }
 

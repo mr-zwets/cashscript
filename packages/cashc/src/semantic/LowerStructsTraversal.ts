@@ -319,7 +319,7 @@ export class LowerStructsTraversal extends AstTraversal {
     const orderedExpressions = structType.fields.map((field) => {
       const init = initMap.get(field.name)!;
       return field.intWidth !== undefined
-        ? createToPaddedBytes(init.expression, field.intWidth, init.location)
+        ? this.lowerIntFieldWrite(init.expression, field, init.location, node)
         : init.expression;
     });
     return concatenateExpressions(orderedExpressions, node.location, structType.underlyingType);
@@ -332,7 +332,7 @@ export class LowerStructsTraversal extends AstTraversal {
     const loweredTarget = this.visit(node.target) as ExpressionNode;
 
     const extracted = extractFieldExpression(loweredTarget, structType, fieldIndex, field, node.location);
-    return field.intWidth !== undefined ? createBytesToIntCast(extracted, node.location) : extracted;
+    return field.intWidth !== undefined ? createBytesToIntFieldRead(extracted, field, node.location) : extracted;
   }
 
   visitStructWith(node: StructWithNode): Node {
@@ -346,7 +346,7 @@ export class LowerStructsTraversal extends AstTraversal {
       const visitedExpr = this.visit(update.expression) as ExpressionNode;
       updatesByIndex.set(
         fieldIndex,
-        field.intWidth !== undefined ? createToPaddedBytes(visitedExpr, field.intWidth, update.location) : visitedExpr,
+        field.intWidth !== undefined ? this.lowerIntFieldWrite(visitedExpr, field, update.location, node) : visitedExpr,
       );
     }
 
@@ -444,7 +444,8 @@ export class LowerStructsTraversal extends AstTraversal {
 
       if (isLastSelected) {
         const rawExpr = extractRelativeField(currentExpr, gap, layout.size, isLastInStruct, node.location, rawFieldType);
-        const valueExpr = layout.intWidth !== undefined ? createBytesToIntCast(rawExpr, target.location) : rawExpr;
+        const valueExpr =
+          layout.intWidth !== undefined ? createBytesToIntFieldRead(rawExpr, layout, target.location) : rawExpr;
         statements.push(createBindingVarDef(target, valueExpr, node.location));
         break;
       }
@@ -485,11 +486,15 @@ export class LowerStructsTraversal extends AstTraversal {
 
         // Convert the second (top-of-stack) int field before the first to avoid an extra OP_SWAP
         if (secondIntTemp) {
-          const castExpr = createBytesToIntCast(createTempRef(secondIntTemp, next.target.location), next.target.location);
+          const castExpr = createBytesToIntFieldRead(
+            createTempRef(secondIntTemp, next.target.location),
+            next.layout,
+            next.target.location,
+          );
           statements.push(createBindingVarDef(next.target, castExpr, next.target.location));
         }
         if (firstIntTemp) {
-          const castExpr = createBytesToIntCast(createTempRef(firstIntTemp, target.location), target.location);
+          const castExpr = createBytesToIntFieldRead(createTempRef(firstIntTemp, target.location), layout, target.location);
           statements.push(createBindingVarDef(target, castExpr, target.location));
         }
 
@@ -508,7 +513,7 @@ export class LowerStructsTraversal extends AstTraversal {
         statements.push(tupleAssign);
 
         if (firstIntTemp) {
-          const castExpr = createBytesToIntCast(createTempRef(firstIntTemp, target.location), target.location);
+          const castExpr = createBytesToIntFieldRead(createTempRef(firstIntTemp, target.location), layout, target.location);
           statements.push(createBindingVarDef(target, castExpr, target.location));
         }
 
@@ -518,6 +523,52 @@ export class LowerStructsTraversal extends AstTraversal {
     }
 
     return statements;
+  }
+
+  private lowerIntFieldWrite(
+    expression: ExpressionNode,
+    field: StructFieldLayout,
+    location: Location,
+    ownerNode: Node,
+  ): ExpressionNode {
+    const width = field.intWidth!;
+    if (!isUnsignedIntField(field)) {
+      return createToPaddedBytes(expression, width, location);
+    }
+
+    // Unsigned uintN encoding: `toPaddedBytes(val, N + 1)` encodes `val` in N + 1 bytes little-endian
+    // sign-magnitude. Splitting at N yields `(lo, hi)` where `hi == 0x00` iff `0 <= val < 2^(8N)`
+    // (negative values have sign bit 0x80 in `hi`; values >= 2^(8N) have non-zero `hi` or overflow OP_NUM2BIN).
+    if (!this.canHoistStatements) {
+      throw new InvalidStructOperationError(
+        ownerNode,
+        `Cannot construct or update unsigned integer field '${field.name}' (uint${width}) inside a loop header; ` +
+          'bind the struct value to a variable first',
+      );
+    }
+
+    const padded = createToPaddedBytes(expression, width + 1, location);
+    const splitExpr = createSplit(padded, width, location, new BytesType(width), new BytesType(1));
+    const loSymbol = this.createTempSymbol(new BytesType(width), splitExpr, location);
+    const hiSymbol = this.createTempSymbol(new BytesType(1), splitExpr, location);
+    const tupleAssign = new TupleAssignmentNode(
+      [createTempTupleTarget(loSymbol, location), createTempTupleTarget(hiSymbol, location)],
+      splitExpr,
+    );
+    tupleAssign.location = location;
+    this.pendingStatements.push(tupleAssign);
+
+    const zeroByte = new HexLiteralNode(Uint8Array.of(0x00));
+    zeroByte.location = location;
+    zeroByte.type = new BytesType(1);
+    const cond = new BinaryOpNode(createTempRef(hiSymbol, location), BinaryOperator.EQ, zeroByte);
+    cond.location = location;
+    cond.type = PrimitiveType.BOOL;
+    const req = new RequireNode(cond, `Field '${field.name}' out of range for uint${width}`);
+    req.location = location;
+    this.pendingStatements.push(req);
+
+    return createTempRef(loSymbol, location);
   }
 
   private visitWithoutHoisting<T extends Node>(node: T): T {
@@ -705,6 +756,30 @@ function buildWithSegments(structType: StructType, updatesByIndex: Map<number, E
 function rawFieldBytesType(field: StructFieldLayout): Type {
   if (field.intWidth !== undefined) return new BytesType(field.intWidth);
   return lowerType(field.type);
+}
+
+function isUnsignedIntField(field: StructFieldLayout): boolean {
+  return Boolean(field.intUnsigned);
+}
+
+function createBytesToIntFieldRead(
+  expression: ExpressionNode,
+  field: StructFieldLayout,
+  location: Location,
+): ExpressionNode {
+  if (!isUnsignedIntField(field)) {
+    return createBytesToIntCast(expression, location);
+  }
+
+  // Appending a single 0x00 byte forces positive sign-magnitude interpretation in OP_BIN2NUM
+  // for all N-byte little-endian unsigned bit patterns (including high bit set, e.g. 0x80000000..0xffffffff).
+  const zeroByte = new HexLiteralNode(Uint8Array.of(0x00));
+  zeroByte.location = location;
+  zeroByte.type = new BytesType(1);
+  const padded = new BinaryOpNode(expression, BinaryOperator.PLUS, zeroByte);
+  padded.location = location;
+  padded.type = new BytesType(field.intWidth! + 1);
+  return createBytesToIntCast(padded, location);
 }
 
 function createBytesToIntCast(expression: ExpressionNode, location: Location): CastNode {

@@ -848,8 +848,9 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
       // 2. OP_DEFINE global helper whose body is superoptimized: frame bytecode & frame-local requires stay aligned!
       const defineSrc = [
         'pragma cashscript >=0.14.0;',
+        'asm function addCheck(int a, int b) returns (int) { OP_OVER OP_DUP OP_DUP OP_DUP OP_DUP OP_DUP OP_ADD OP_ADD OP_ADD OP_ADD OP_ADD OP_DROP OP_ADD }',
         'function checkSum(int a, int b, int target) {',
-        '  int s = a - (-b);',
+        '  int s = addCheck(a, b);',
         '  require(s >= target, "Helper sum too small");',
         '  require(s <= target + 100, "Helper sum too big");',
         '}',
@@ -884,7 +885,7 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
       );
       expect(helperFail.frameBytecodeHex).toBe(helperFrame.bytecode);
       const helperReq = helperFrame.requires.find((r) => r.ip === helperFail.errorIp);
-      expect(helperReq).toEqual({ ip: helperFail.errorIp, line: 4, message: 'Helper sum too small' });
+      expect(helperReq).toEqual({ ip: helperFail.errorIp, line: 5, message: 'Helper sum too small' });
 
       // 3. Engine C (--superopt-outline): remaps debug cleanly for outlined chunks without conflicting messages
       const outlineSrc = [

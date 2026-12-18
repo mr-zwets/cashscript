@@ -16,6 +16,7 @@ import {
   utf8ToBin,
   vmNumberToBigInt,
 } from '@bitauth/libauth';
+import { evalPureFunction, type FunctionArgument, type PureFunctionSource } from 'cashscript';
 import type {
   Check,
   SequenceLock,
@@ -54,6 +55,8 @@ export interface TxEnv {
   params: Record<string, Value>;
   // the public key of the signer of each signature argument
   signers: Record<string, string>;
+  // compiled pure functions (including pure asm functions), for evaluating uninterpreted pure calls on the VM
+  pureSource?: PureFunctionSource;
 }
 
 interface Scope extends TxEnv {
@@ -132,7 +135,7 @@ export function evaluateTerm(term: Term, scope: Scope): Value {
     case 'cast':
       return applyCast(term.cast, ev(term.value));
     case 'call':
-      return call(term.name, term.args.map(ev));
+      return call(term.name, term.args.map(ev), scope);
     case 'new':
       return instantiate(term.name, term.args, scope);
     case 'if':
@@ -246,7 +249,7 @@ function numberToBytes(n: bigint, size: number): string {
   return binToHex(out);
 }
 
-function call(name: string, args: Value[]): Value {
+function call(name: string, args: Value[], scope: Scope): Value {
   const bin = (v: Value): Uint8Array => hexToBin(asBytes(v));
   switch (name) {
     case 'hash160':
@@ -270,8 +273,36 @@ function call(name: string, args: Value[]): Value {
     case 'toPaddedBytes':
       return numberToBytes(asInt(args[0]), Number(asInt(args[1])));
     default:
-      throw new CannotEvaluate(`call ${name}`);
+      return evalPureCall(name, args, scope);
   }
+}
+
+function evalPureCall(name: string, args: Value[], scope: Scope): Value {
+  const pureFunctions = scope.pureSource?.pureFunctions;
+  if (!pureFunctions?.length) throw new CannotEvaluate(`call ${name}`);
+  const match = /^(.*)#(\d+)$/.exec(name);
+  const baseName = match ? match[1] : name;
+  const tupleIndex = match ? Number(match[2]) : undefined;
+  const fn = pureFunctions.find((entry) => entry.name === baseName);
+  if (!fn) throw new CannotEvaluate(`call ${name}`);
+  const encoded: FunctionArgument[] = fn.inputs.map((input, i) => {
+    const arg = args[i];
+    if (input.type === 'int') return asInt(arg);
+    if (input.type === 'bool') return asBool(arg);
+    if (input.type === 'string') return typeof arg === 'string' ? arg : asBytes(arg);
+    return hexToBin(asBytes(arg));
+  });
+  let raw: unknown;
+  try {
+    raw = evalPureFunction({ pureFunctions }, fn, encoded);
+  } catch (error) {
+    throw new CannotEvaluate(error instanceof Error ? error.message : String(error));
+  }
+  const picked = tupleIndex !== undefined && Array.isArray(raw) ? raw[tupleIndex] : raw;
+  if (typeof picked === 'bigint' || typeof picked === 'boolean') return picked;
+  if (picked instanceof Uint8Array) return binToHex(picked);
+  if (typeof picked === 'string') return binToHex(utf8ToBin(picked));
+  throw new CannotEvaluate(`pure call ${name} returned unsupported value`);
 }
 
 function instantiate(name: string, args: Term[], scope: Scope): Value {

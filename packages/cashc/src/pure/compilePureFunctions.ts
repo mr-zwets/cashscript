@@ -247,19 +247,34 @@ function compileSinglePureFunction(
     }
   }
 
-  // Pre-assign deterministic function IDs 0..K-1 before compiling any body so direct and mutual recursion work cleanly
-  closure.forEach((fn, id) => {
+  // Inline lowered global constants (synthetic 0-arg literal functions) directly into callers
+  // so global constants never emit redundant OP_DEFINE / OP_INVOKE frames.
+  const definedClosure: FunctionDefinitionNode[] = [];
+  for (const fn of closure) {
     const symbol = symbolTable.getFromThis(fn.name);
     if (!symbol) {
       throw new Error(`Internal error: missing symbol for global function '${fn.name}'`);
     }
+    if (fn.constant !== undefined) {
+      const compiled = compileGlobalFunctionBody(fn, compilerOptions);
+      symbol.bytecode = compiled.script;
+      symbol.functionId = undefined;
+      symbol.inlinedFrame = undefined;
+    } else {
+      definedClosure.push(fn);
+    }
+  }
+
+  // Pre-assign deterministic function IDs 0..K-1 before compiling any body so direct and mutual recursion work cleanly
+  definedClosure.forEach((fn, id) => {
+    const symbol = symbolTable.getFromThis(fn.name)!;
     symbol.setFunctionId(id);
   });
 
   const script: Script = [];
   const frames: PureFunctionFrame[] = [];
 
-  closure.forEach((fn, id) => {
+  definedClosure.forEach((fn, id) => {
     const compiled = compileGlobalFunctionBody(fn, compilerOptions);
     script.push(scriptToBytecode(compiled.script), encodeInt(BigInt(id)), Op.OP_DEFINE);
 
@@ -273,7 +288,7 @@ function compileSinglePureFunction(
     }
   });
 
-  const targetId = closure.length - 1;
+  const targetId = definedClosure.length - 1;
   script.push(encodeInt(BigInt(targetId)), Op.OP_INVOKE);
 
   const inputs: AbiInput[] = targetFn.parameters.map((parameter) => ({

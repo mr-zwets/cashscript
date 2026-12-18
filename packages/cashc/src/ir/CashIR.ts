@@ -439,7 +439,11 @@ export function producesValidVmNumber(node: IRNode): boolean {
         node.op === BinaryOperator.OR
       );
     case 'Cast':
-      return !node.isUnsafe && (node.to === PrimitiveType.INT || node.to === PrimitiveType.BOOL);
+      return (
+        !node.isUnsafe &&
+        ((node.from instanceof BytesType && node.to === PrimitiveType.INT) ||
+          (node.from === PrimitiveType.INT && node.to === PrimitiveType.BOOL))
+      );
     case 'BuiltinCall':
       return (
         node.fn === GlobalFunction.ABS ||

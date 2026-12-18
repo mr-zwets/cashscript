@@ -10,6 +10,7 @@ import {
   RequireNode,
   TimeOpNode,
 } from 'cashc/dist/frontend.js';
+import { asmHasChecks } from './asm.js';
 
 export interface Occurrence {
   key: string;
@@ -67,6 +68,10 @@ class OccurrenceCollector extends AstTraversal {
     super.visitFunctionCall(node);
     const definition = node.identifier.symbol?.definition;
     if (!(definition instanceof FunctionDefinitionNode)) return node;
+    if (definition.asmBody !== undefined) {
+      if (asmHasChecks(definition)) this.record(node, false);
+      return node;
+    }
     if (this.definitions.includes(definition)) this.record(node, true);
     else this.found.push(...occurrencesIn(definition.body, [...this.chain, node], [...this.definitions, definition]));
     return node;

@@ -1563,4 +1563,185 @@ function five() returns (int) { int r = 2; r = r + 3; return r; }`,
     outputs: [o(1000n), o(2000n)],
     variants: [{ args: [2n], inputs: [S, MF], outputs: [o(1000n), o(2000n)] }],
   },
+  // ---- packed structs (#27) and inline asm functions
+  {
+    name: 'struct fixed covenant with .with() and destructuring',
+    scan: true,
+    src: `struct VaultState {
+  int4 nonce;
+  int8 balance;
+  bytes20 owner;
+}
+contract T(bytes32 cat) {
+  function f(int delta) {
+    require(this.activeInputIndex == 0);
+    require(tx.outputs.length == 1);
+    VaultState cur = VaultState(tx.inputs[0].nftCommitment);
+    VaultState { nonce, balance, owner } = cur;
+    require(delta > 0);
+    require(owner != 0x0000000000000000000000000000000000000000);
+    VaultState next = cur.with({ nonce: nonce + 1, balance: balance + delta });
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].tokenCategory == cat + 0x01);
+    require(tx.outputs[0].value == tx.inputs[0].value - 500);
+    require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+    require(tx.outputs[0].nftCommitment == next);
+  }
+}`,
+    fn: 'f',
+    ctor: [hexToBin(CAT)],
+    args: [500n],
+    inputs: [selfToken(`01000000e803000000000000${'11'.repeat(20)}`, 'mutable')],
+    outputs: [o(99500n, 'self', nft(`02000000dc05000000000000${'11'.repeat(20)}`, 'mutable'))],
+  },
+  {
+    name: 'struct nested and dynamic-tail with unsafe cast',
+    scan: true,
+    src: `struct Header {
+  int4 version;
+  bytes4 tag;
+}
+struct Envelope {
+  Header header;
+  int8 amount;
+  bytes memo;
+}
+contract T() {
+  function f(Envelope extra) {
+    require(this.activeInputIndex == 0);
+    Envelope env = unsafe_Envelope(tx.inputs[0].nftCommitment);
+    require(env.header.version == 1);
+    require(env.amount >= 1000);
+    Header nextHeader = Header({ version: env.header.version + 1, tag: env.header.tag });
+    Envelope nextEnv = env.with({ header: nextHeader, memo: extra.memo });
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].value == tx.inputs[0].value - 500);
+    require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+    require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+    require(tx.outputs[0].nftCommitment == nextEnv);
+  }
+}`,
+    fn: 'f',
+    args: [hexToBin('0100000011223344e803000000000000cafebabe')],
+    inputs: [selfToken('01000000aabbccdde803000000000000deadbeef', 'mutable')],
+    outputs: [o(99500n, 'self', nft('02000000aabbccdde803000000000000cafebabe', 'mutable'))],
+  },
+  {
+    name: 'asm pure helpers with covenant checks',
+    scan: true,
+    src: `asm function doubleVal(int v) returns (int) {
+  OP_2 OP_MUL
+}
+asm function sumAndDiff(int a, int b) returns (int, int) {
+  OP_2DUP OP_ADD OP_ROT OP_ROT OP_SUB
+}
+asm function isLarge(int v) returns (bool) {
+  OP_5 OP_GREATERTHAN
+}
+contract T(bytes20 owner) {
+  function f(int base) {
+    require(this.activeInputIndex == 0);
+    require(tx.outputs.length == 2);
+    int doubled = doubleVal(base);
+    (int total, int net) = sumAndDiff(tx.inputs[0].value, doubled);
+    require(total > 0);
+    if (isLarge(base)) {
+      require(tx.outputs[0].value == net - 500);
+    } else {
+      require(tx.outputs[0].value == net - 1000);
+    }
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+    require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+    require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+    require(tx.outputs[1].value >= doubled);
+    require(tx.outputs[1].lockingBytecode == new LockingBytecodeP2PKH(owner));
+  }
+}`,
+    fn: 'f',
+    ctor: [alice.pkh],
+    args: [500n],
+    inputs: [selfToken('aa', 'mutable')],
+    outputs: [o(98500n, 'self', nft('aa', 'mutable')), o(1000n, alice)],
+    variants: [
+      {
+        args: [3n],
+        inputs: [selfToken('aa', 'mutable')],
+        outputs: [o(98994n, 'self', nft('aa', 'mutable')), o(546n, alice)],
+      },
+    ],
+  },
+  {
+    name: 'struct combined with pure asm helper',
+    scan: true,
+    src: `struct Counter {
+  int4 step;
+  bytes20 owner;
+}
+asm function bumpStep(int n) returns (int) {
+  OP_1ADD
+}
+contract T() {
+  function f() {
+    require(this.activeInputIndex == 0);
+    Counter c = Counter(tx.inputs[0].nftCommitment);
+    Counter updated = c.with({ step: bumpStep(c.step) });
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].value == tx.inputs[0].value - 500);
+    require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+    require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+    require(tx.outputs[0].nftCommitment == updated);
+  }
+}`,
+    fn: 'f',
+    inputs: [selfToken(`01000000${'11'.repeat(20)}`, 'mutable')],
+    outputs: [o(99500n, 'self', nft(`02000000${'11'.repeat(20)}`, 'mutable'))],
+  },
+  {
+    name: 'asm with OP_VERIFY alongside covenant checks',
+    scan: true,
+    src: `asm function assertPositive(int x) returns (int) {
+  OP_DUP OP_0 OP_GREATERTHAN OP_VERIFY
+}
+contract T() {
+  function f(int fee) {
+    require(this.activeInputIndex == 0);
+    int checkedFee = assertPositive(fee);
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].value == tx.inputs[0].value - checkedFee);
+    require(tx.outputs[0].tokenCategory == 0x);
+  }
+}`,
+    fn: 'f',
+    args: [1000n],
+    inputs: [S],
+    outputs: [o(99000n, 'self')],
+  },
+  {
+    name: 'struct uint4 Y2038 unsigned read/write with StructName.unsafe()',
+    scan: true,
+    src: `struct Schedule {
+  uint4 unlockAt;
+  bytes20 beneficiary;
+}
+contract T() {
+  function extend(int delta) {
+    require(this.activeInputIndex == 0);
+    require(delta > 0);
+    Schedule s = Schedule.unsafe(tx.inputs[0].nftCommitment);
+    require(s.unlockAt >= 2500000000);
+    Schedule next = s.with({ unlockAt: s.unlockAt + delta });
+    require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+    require(tx.outputs[0].value == tx.inputs[0].value - 500);
+    require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
+    require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+    require(tx.outputs[0].nftCommitment == next);
+  }
+}`,
+    fn: 'extend',
+    args: [60n],
+    // 2500000000 = 0x9502f900 -> little-endian 00f90295; 2500000060 = 0x9502f93c -> 3cf90295
+    inputs: [selfToken(`00f90295${'11'.repeat(20)}`, 'mutable')],
+    outputs: [o(99500n, 'self', nft(`3cf90295${'11'.repeat(20)}`, 'mutable'))],
+  },
 ];

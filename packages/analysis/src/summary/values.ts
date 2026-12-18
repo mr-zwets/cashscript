@@ -38,7 +38,7 @@ export type SymNode =
   | { t: 'slice'; e: SymValue; s: SymValue; end: SymValue }
   // `from` is the type of the operand, which decides what cashc emits (see castOperation)
   | { t: 'cast'; type: string; from: string; e: SymValue; unsafe: boolean }
-  | { t: 'call'; fn: string; args: SymValue[] }
+  | { t: 'call'; fn: string; args: SymValue[]; isAsm?: boolean }
   | { t: 'new'; cls: string; args: SymValue[] }
   | { t: 'array'; els: SymValue[] }
   | { t: 'ite'; c: SymValue; a: SymValue; b: SymValue }
@@ -48,7 +48,7 @@ export type SymNode =
   // a loop-carried variable after the loop: unknown
   | { t: 'loopResult'; name: string; loop: LoopContext }
   // a value the interpreter could not follow; never equal to anything else
-  | { t: 'opaque'; id: number; text: string; why: string }
+  | { t: 'opaque'; id: number; text: string; why: string; reads?: Array<{ io: IoKind; field: string }> }
   | { t: 'splitTuple'; e: SymValue; at: SymValue }
   | { t: 'valueTuple'; vals: SymValue[] };
 
@@ -67,7 +67,8 @@ let opaqueIds = 0;
 export const int = (v: bigint | number): SymValue => ({ t: 'int', v: BigInt(v) });
 export const bytes = (hex: string): SymValue => ({ t: 'bytes', v: hex });
 export const bool = (v: boolean): SymValue => ({ t: 'bool', v });
-export const opaque = (text: string, why: string): SymValue => ({ t: 'opaque', id: ++opaqueIds, text, why });
+export const opaque = (text: string, why: string, reads?: Array<{ io: IoKind; field: string }>): SymValue =>
+  reads?.length ? { t: 'opaque', id: ++opaqueIds, text, why, reads } : { t: 'opaque', id: ++opaqueIds, text, why };
 
 export function children(v: SymValue): SymValue[] {
   switch (v.t) {
@@ -378,7 +379,7 @@ function canonical(v: SymValue): string {
     case 'cast':
       return `cast:${v.unsafe}:${v.from}>${v.type}(${key(v.e)})`;
     case 'call':
-      return `call:${v.fn}(${list(v.args)})`;
+      return `call:${v.isAsm ? 'asm:' : ''}${v.fn}(${list(v.args)})`;
     case 'new':
       return `new:${v.cls}(${list(v.args)})`;
     case 'array':

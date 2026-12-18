@@ -12,6 +12,7 @@ export { evalPureFunction, createPureEvaluator, PureFunctionEvaluationError, typ
 export { createStructCodecs, type StructCodecSource } from './struct-codecs.js';
 export {
   createStructCodec,
+  StructCodecError,
   reverseHex,
   type Artifact,
   type AbiFunction,
@@ -22,6 +23,7 @@ export {
   type PureFunctionReturn,
   type PureFunctionFrame,
   type StructCodec,
+  type StructCodecOptions,
   type StructFieldInput,
   type StructFieldOutput,
   type StructInputRecord,

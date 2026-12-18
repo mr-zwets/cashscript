@@ -390,4 +390,21 @@ describe('.system.cash layout parser and Feasibility/Conformance', () => {
     },
     30_000,
   );
+
+  it('rejects duplicate companion declarations inside a single contract block', () => {
+    const dupCompanion = `
+      system DupCompanion {
+        token sys { closed: true; }
+        contract SidecarA from "./SidecarA.cash" {}
+        contract SidecarB from "./SidecarB.cash" {}
+        contract Main from "./Main.cash" {
+          holds: sys mutable;
+          companion: SidecarA(1);
+          companion: SidecarB(1);
+        }
+      }
+    `;
+    expect(() => parseSystemCash(dupCompanion, '/tmp/dup-companion.system.cash')).toThrow(KindsError);
+    expect(() => parseSystemCash(dupCompanion, '/tmp/dup-companion.system.cash')).toThrow(/duplicate companion/);
+  });
 });

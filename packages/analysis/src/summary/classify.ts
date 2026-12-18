@@ -108,10 +108,10 @@ function classifyAtom(atom: Atom, base: ConstraintBase): Constraint {
 }
 
 function classifyPredicate(e: SymValue, negated: boolean, base: ConstraintBase): Constraint {
-  if (!negated && e.t === 'call' && (e.fn === 'checkSig' || e.fn === 'checkMultiSig')) {
+  if (!negated && e.t === 'call' && !e.isAsm && (e.fn === 'checkSig' || e.fn === 'checkMultiSig')) {
     return { ...base, category: 'signature', kind: e.fn, key: e.args[1], signature: e.args[0] };
   }
-  if (!negated && e.t === 'call' && e.fn === 'checkDataSig') {
+  if (!negated && e.t === 'call' && !e.isAsm && e.fn === 'checkDataSig') {
     return {
       ...base,
       category: 'signature',
@@ -417,6 +417,7 @@ export function width(v: SymValue, argumentTypesEnforced: boolean): Width | null
 }
 
 function callWidth(v: Extract<SymValue, { t: 'call' }>): Width | null {
+  if (v.isAsm) return null;
   if (v.fn === 'hash256' || v.fn === 'sha256') return { bytes: 32, checked: true };
   if (v.fn === 'hash160' || v.fn === 'ripemd160' || v.fn === 'sha1') return { bytes: 20, checked: true };
   const size = v.fn === 'toPaddedBytes' ? concreteInt(v.args[1]) : undefined;

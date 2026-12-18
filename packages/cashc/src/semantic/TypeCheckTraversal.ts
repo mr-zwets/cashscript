@@ -269,10 +269,10 @@ export default class TypeCheckTraversal extends AstTraversal {
       const structType = symbol.type as StructType;
       if (node.isUnsafeStructCast) {
         if (node.parameters.length !== 1) {
-          throw new InvalidStructOperationError(
-            node,
-            `Unsafe struct cast 'unsafe_${structType.name}(...)' expects 1 bytes argument`,
-          );
+          const castLabel = node.identifier.name.startsWith('unsafe_')
+            ? `unsafe_${structType.name}(...)`
+            : `${structType.name}.unsafe(...)`;
+          throw new InvalidStructOperationError(node, `Unsafe struct cast '${castLabel}' expects 1 bytes argument`);
         }
 
         if (!implicitlyCastable(node.parameters[0].type, new BytesType())) {

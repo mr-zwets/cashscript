@@ -7,8 +7,11 @@ import {
   calculateBytesize,
   countOpcodes,
   encodeNullDataScript,
+  FullLocationData,
   generateContractBytecodeScript,
   Op,
+  optimiseBytecode,
+  PositionHint,
   scriptToAsm,
   scriptToBytecode,
 } from '../src/index.js';
@@ -141,5 +144,54 @@ describe('script utils', () => {
     });
   });
 
-  describe.skip('TODO: optimiseBytecode()', () => {});
+  describe('optimiseBytecode()', () => {
+    const makeLocations = (count: number): FullLocationData =>
+      Array.from({ length: count }, (_, i) => ({
+        location: { start: { line: 1, column: i }, end: { line: 1, column: i + 1 } },
+        positionHint: PositionHint.START,
+      }));
+
+    const runOpt = (asm: string): string => {
+      const script = asmToScript(asm);
+      const result = optimiseBytecode(script, makeLocations(script.length), [], [], [], [], 0);
+      expect(result.locationData).toHaveLength(result.script.length);
+      return scriptToAsm(result.script);
+    };
+
+    it('applies formally verified peephole rules folded into optimisationReplacements', () => {
+      expect(runOpt('OP_SWAP OP_ROT OP_ROT')).toBe('OP_ROT OP_SWAP');
+      expect(runOpt('OP_ROT OP_ROT OP_SWAP')).toBe('OP_SWAP OP_ROT');
+      expect(runOpt('OP_TOALTSTACK OP_DROP OP_FROMALTSTACK')).toBe('OP_NIP');
+      expect(runOpt('OP_TOALTSTACK OP_2DROP OP_FROMALTSTACK')).toBe('OP_NIP OP_NIP');
+      expect(runOpt('OP_SWAP OP_BIN2NUM OP_NIP')).toBe('OP_DROP OP_BIN2NUM');
+      expect(runOpt('OP_NEGATE OP_ADD')).toBe('OP_SUB');
+      expect(runOpt('OP_NEGATE OP_SUB')).toBe('OP_ADD');
+      expect(runOpt('OP_DUP OP_ROT OP_EQUALVERIFY')).toBe('OP_TUCK OP_EQUALVERIFY');
+      expect(runOpt('OP_DUP OP_ROT OP_LESSTHAN')).toBe('OP_TUCK OP_GREATERTHAN');
+      expect(runOpt('OP_ROT OP_LESSTHAN OP_NIP')).toBe('OP_NIP OP_GREATERTHAN');
+      expect(runOpt('OP_ROT OP_GREATERTHAN OP_NIP')).toBe('OP_NIP OP_LESSTHAN');
+      expect(runOpt('OP_ROT OP_LESSTHANOREQUAL OP_NIP')).toBe('OP_NIP OP_GREATERTHANOREQUAL');
+      expect(runOpt('OP_ROT OP_GREATERTHANOREQUAL OP_NIP')).toBe('OP_NIP OP_LESSTHANOREQUAL');
+      expect(runOpt('OP_ROT OP_ADD OP_NIP')).toBe('OP_NIP OP_ADD');
+      expect(runOpt('OP_ROT OP_MUL OP_NIP')).toBe('OP_NIP OP_MUL');
+      expect(runOpt('OP_ROT OP_SWAP OP_ROT OP_CHECKDATASIG')).toBe('OP_SWAP OP_CHECKDATASIG');
+    });
+
+    it('adjusts require instruction pointers accurately when verified rules shorten bytecode', () => {
+      // OP_TOALTSTACK (0) OP_DROP (1) OP_FROMALTSTACK (2) OP_EQUALVERIFY (3) -> OP_NIP (0) OP_EQUALVERIFY (1)
+      const script = asmToScript('OP_TOALTSTACK OP_DROP OP_FROMALTSTACK OP_EQUALVERIFY');
+      const result = optimiseBytecode(
+        script,
+        makeLocations(script.length),
+        [],
+        [{ ip: 3, line: 10, message: 'eq failed' }],
+        [],
+        [],
+        0,
+      );
+      expect(scriptToAsm(result.script)).toBe('OP_NIP OP_EQUALVERIFY');
+      expect(result.locationData).toHaveLength(2);
+      expect(result.requires).toEqual([{ ip: 1, line: 10, message: 'eq failed' }]);
+    });
+  });
 });

@@ -4,10 +4,12 @@ import {
   decodeInt,
   decodeIntFromFixedBytes,
   decodeString,
+  decodeUintFromFixedBytes,
   encodeBool,
   encodeInt,
   encodeIntAsFixedBytes,
   encodeString,
+  encodeUintAsFixedBytes,
   placeholder,
   reverseHex,
 } from '../src/index.js';
@@ -99,6 +101,36 @@ describe('data utils', () => {
       for (const badLength of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20]) {
         expect(() => encodeIntAsFixedBytes(0n, badLength)).toThrow(/byteLength must be a positive safe integer/);
       }
+    });
+  });
+
+  describe('encodeUintAsFixedBytes() and decodeUintFromFixedBytes()', () => {
+    it('should round-trip unsigned little-endian integers across 1..8 bytes including Y2038 and uint64 max', () => {
+      expect(encodeUintAsFixedBytes(0n, 1)).toEqual(hexToBin('00'));
+      expect(encodeUintAsFixedBytes(128n, 1)).toEqual(hexToBin('80'));
+      expect(encodeUintAsFixedBytes(255n, 1)).toEqual(hexToBin('ff'));
+      expect(encodeUintAsFixedBytes(0x01020304n, 4)).toEqual(hexToBin('04030201'));
+      expect(encodeUintAsFixedBytes(0xffffffffn, 4)).toEqual(hexToBin('ffffffff'));
+      expect(encodeUintAsFixedBytes(0xffffffffffffffffn, 8)).toEqual(hexToBin('ffffffffffffffff'));
+
+      expect(decodeUintFromFixedBytes(hexToBin(''))).toBe(0n);
+      expect(decodeUintFromFixedBytes(hexToBin('80'), 1)).toBe(128n);
+      expect(decodeUintFromFixedBytes(hexToBin('04030201'), 4)).toBe(0x01020304n);
+      expect(decodeUintFromFixedBytes(hexToBin('ffffffff'), 4)).toBe(0xffffffffn);
+      expect(decodeUintFromFixedBytes(hexToBin('ffffffffffffffff'), 8)).toBe(0xffffffffffffffffn);
+    });
+
+    it('should reject negative values, overflows, invalid byteLength, and decode length mismatches', () => {
+      expect(() => encodeUintAsFixedBytes(-1n, 4)).toThrow(/overflows unsigned 4-byte integer/);
+      expect(() => encodeUintAsFixedBytes(256n, 1)).toThrow(/overflows unsigned 1-byte integer/);
+      expect(() => encodeUintAsFixedBytes(1n << 32n, 4)).toThrow(/overflows unsigned 4-byte integer/);
+      expect(() => encodeUintAsFixedBytes(1n << 64n, 8)).toThrow(/overflows unsigned 8-byte integer/);
+
+      for (const badLength of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20]) {
+        expect(() => encodeUintAsFixedBytes(0n, badLength)).toThrow(/byteLength must be a positive safe integer/);
+      }
+
+      expect(() => decodeUintFromFixedBytes(hexToBin('0102'), 4)).toThrow('Expected 4 bytes, got 2');
     });
   });
 

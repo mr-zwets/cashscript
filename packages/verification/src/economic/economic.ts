@@ -1072,6 +1072,7 @@ interface PreparedEconomicFn {
   posCache: Map<string, EconomicInvariantResult['positiveControl']>;
   decideDelta: (logic: EconomicLogic, deltaTerms: Bool[], label: string, wantModel: boolean) => Promise<Decision>;
   close: () => Promise<void>;
+  prepareError?: string;
 }
 
 function prepareEconomicFn(
@@ -1143,7 +1144,14 @@ function prepareEconomicFn(
     return { len, val };
   });
 
-  const code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+  let code: ScriptOps;
+  let prepareError: string | undefined;
+  try {
+    code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+  } catch (error) {
+    code = [];
+    prepareError = `failed to inline contract bytecode: ${(error as Error).message}`;
+  }
   const initialStack: SVal[] = [
     ...fnAbi.inputs.map((_input, k) => (argSlots[k] ? argOfLength(argSlots[k].len, argSlots[k].val) : ARG)),
     ...(contract.artifact.abi.length > 1 ? [seedSelector(abiIndex)] : []),
@@ -1159,41 +1167,49 @@ function prepareEconomicFn(
   let totalPaths = 0;
   let bytecodeNonlinear = false;
 
-  for (let activeIndex = 0; activeIndex < bound.inputs; activeIndex += 1) {
-    const stats: InterpretStats = { maxOutputIndex: -1 };
-    const paths = interpretEconomicSite(
-      z3,
-      tx,
-      code,
-      activeIndex,
-      initialStack,
-      referencedSlices,
-      contract.literals,
-      bound,
-      maxPaths,
-      stats,
-    );
-    if (stats.nonlinear) bytecodeNonlinear = true;
-    if (stats.extractedSlices) {
-      for (const sliceKey of stats.extractedSlices) bytecodeExtractedSlices.add(sliceKey);
+  if (prepareError === undefined) {
+    for (let activeIndex = 0; activeIndex < bound.inputs; activeIndex += 1) {
+      const stats: InterpretStats = { maxOutputIndex: -1 };
+      let paths: Path[];
+      try {
+        paths = interpretEconomicSite(
+          z3,
+          tx,
+          code,
+          activeIndex,
+          initialStack,
+          referencedSlices,
+          contract.literals,
+          bound,
+          maxPaths,
+          stats,
+        );
+      } catch (error) {
+        prepareError = `failed to interpret ${contract.name}.${fnName} at site in${activeIndex}: ${(error as Error).message}`;
+        break;
+      }
+      if (stats.nonlinear) bytecodeNonlinear = true;
+      if (stats.extractedSlices) {
+        for (const sliceKey of stats.extractedSlices) bytecodeExtractedSlices.add(sliceKey);
+      }
+      if (stats.beyondCapacity && stats.beyondCapacity.length > 0) {
+        const cuts = stats.beyondCapacity.map((c) => `${c.side}${c.index}`).join(', ');
+        warnings.push(`site in${activeIndex} cut paths reading beyond bound: ${cuts}`);
+      }
+      if (paths.length === 0) continue;
+      activeIndices.push(activeIndex);
+      totalPaths += paths.length;
+      const selSymbol = `${tx.prefix}active.in${activeIndex}`;
+      const selExpr = z3.Bool.const(selSymbol);
+      siteSelectors.push({ index: activeIndex, symbol: selSymbol, expr: selExpr });
+      const pathDisj = any(
+        z3,
+        paths.map((p) => all(z3, p.constraints)),
+      );
+      siteFormulas.push(
+        z3.Eq(selExpr, z3.And(tx.inputs[activeIndex].present, tx.inputs[activeIndex].script.eq(scriptId), pathDisj)),
+      );
     }
-    if (stats.beyondCapacity && stats.beyondCapacity.length > 0) {
-      const cuts = stats.beyondCapacity.map((c) => `${c.side}${c.index}`).join(', ');
-      warnings.push(`site in${activeIndex} cut paths reading beyond bound: ${cuts}`);
-    }
-    if (paths.length === 0) continue;
-    activeIndices.push(activeIndex);
-    totalPaths += paths.length;
-    const selSymbol = `${tx.prefix}active.in${activeIndex}`;
-    const selExpr = z3.Bool.const(selSymbol);
-    siteSelectors.push({ index: activeIndex, symbol: selSymbol, expr: selExpr });
-    const pathDisj = any(
-      z3,
-      paths.map((p) => all(z3, p.constraints)),
-    );
-    siteFormulas.push(
-      z3.Eq(selExpr, z3.And(tx.inputs[activeIndex].present, tx.inputs[activeIndex].script.eq(scriptId), pathDisj)),
-    );
   }
 
   // Pre-encode every invariant's `require(...)` and `assert(...)` separately so linear positive controls stay QF_LIA
@@ -1238,6 +1254,25 @@ function prepareEconomicFn(
       invLogic,
     });
   });
+
+  if (prepareError !== undefined) {
+    return {
+      tx,
+      constructorParams,
+      functionArgs,
+      siteSelectors,
+      activeIndices,
+      totalPaths,
+      warnings,
+      encoded,
+      baseChunk: { decls: new Map(), asserts: '', bytes: 0 },
+      baseDeclared: new Set(),
+      posCache: new Map(),
+      decideDelta: async (): Promise<Decision> => ({ verdict: 'unknown', reason: prepareError, ms: 0 }),
+      close: async (): Promise<void> => {},
+      prepareError,
+    };
+  }
 
   // Scope commitment slice axioms strictly to slots referenced by the invariants OR slices directly extracted by
   // contract bytecode (omitting unconstrained copy-propagated slices on irrelevant slots and >8-byte raw blobs).
@@ -1345,6 +1380,22 @@ async function checkPreparedInvariant(
   const started = Date.now();
   const enc = prepared.encoded.get(inv) as EncodedInvariant;
   const { tx, constructorParams, functionArgs, siteSelectors, activeIndices, totalPaths, warnings } = prepared;
+
+  if (prepared.prepareError !== undefined) {
+    return {
+      name: inv.name,
+      contract: inv.contract,
+      fn: inv.fn,
+      status: 'UNKNOWN',
+      positiveControl: { status: 'UNKNOWN', ms: 0, reason: prepared.prepareError },
+      logic: enc.invLogic,
+      ms: Date.now() - started,
+      paths: totalPaths,
+      activeIndices,
+      warnings,
+      reason: prepared.prepareError,
+    };
+  }
 
   // Positive Control (`SAT` expected): cached per `(contract, fn, canonicalRequires)` so multiple invariants
   // sharing the same function & preconditions solve the reachability witness ONCE instead of redundantly.

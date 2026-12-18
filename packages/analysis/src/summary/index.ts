@@ -1,5 +1,6 @@
 import path from 'path';
-import { CheckedSource, parseAndCheckFile, parseAndCheckString } from 'cashc/dist/frontend.js';
+import { Ast, CheckedSource, parseAndCheckFile, parseAndCheckString } from 'cashc/dist/frontend.js';
+import { LowerStructsTraversal } from 'cashc/dist/semantic/LowerStructsTraversal.js';
 import { AnalysisLimits, DEFAULT_LIMITS, SourceUnit } from './interpreter.js';
 import { summarizeUnit } from './summary-output.js';
 import type { CompilerOptionsUsed, ContractSummary, SummaryOptions } from './types.js';
@@ -21,7 +22,12 @@ export const MAX_ANALYSIS_BUDGET = 1_000_000;
 export function summarizeFile(file: string, options: SummaryOptions = {}): ContractSummary {
   const compilerOptions = compilerOptionsOf(options);
   const checked = parseAndCheckFile(file, { ...compilerOptions, warningListener: ignoreWarnings });
-  return summarizeUnit(toUnit(checked, path.basename(file)), compilerOptions, options.function, limitsOf(options));
+  return summarizeUnit(
+    toUnit(checked, path.basename(file), compilerOptions.enforceFunctionParameterTypes),
+    compilerOptions,
+    options.function,
+    limitsOf(options),
+  );
 }
 
 /**
@@ -33,7 +39,12 @@ export function summarizeString(code: string, options: SummaryOptions & { fileNa
   const compilerOptions = compilerOptionsOf(options);
   const limits = limitsOf(options);
   const checked = parseAndCheckString(code, { ...compilerOptions, files: options.files, warningListener: ignoreWarnings });
-  return summarizeUnit(toUnit(checked, options.fileName ?? 'contract.cash'), compilerOptions, options.function, limits);
+  return summarizeUnit(
+    toUnit(checked, options.fileName ?? 'contract.cash', compilerOptions.enforceFunctionParameterTypes),
+    compilerOptions,
+    options.function,
+    limits,
+  );
 }
 
 function limitsOf(options: SummaryOptions): AnalysisLimits {
@@ -60,8 +71,9 @@ function compilerOptionsOf(options: SummaryOptions): CompilerOptionsUsed {
   };
 }
 
-function toUnit(checked: CheckedSource, fileName: string): SourceUnit {
-  return { ast: checked.ast, code: checked.code, sources: checked.sources, fileName };
+function toUnit(checked: CheckedSource, fileName: string, enforceFunctionParameterTypes: boolean): SourceUnit {
+  const ast = checked.ast.accept(new LowerStructsTraversal(enforceFunctionParameterTypes)) as Ast;
+  return { ast, code: checked.code, sources: checked.sources, fileName };
 }
 
 // the summary is about checks, unused-variable warnings are the compiler's business

@@ -11,7 +11,15 @@
  *   emission, `enforceFunctionParameterTypes: false`, loop-header hoisting, and side-effect retention.
  */
 
-import { asmToScript, calculateBytesize, formatArtifact } from '@cashscript/utils';
+import {
+  bigIntToVmNumber,
+  createVirtualMachineBch2026,
+  hexToBin,
+  sha256,
+  type Output as LibauthOutput,
+  type Transaction,
+} from '@bitauth/libauth';
+import { asmToScript, calculateBytesize, formatArtifact, Op, scriptToBytecode } from '@cashscript/utils';
 import {
   AssignTypeError,
   CastTypeError,
@@ -1405,6 +1413,222 @@ contract Test() {
       );
 
       expect(artifact.structs?.map((s) => s.name)).toEqual(['BodyDestructured', 'BodyUnsafe']);
+    });
+  });
+
+  describe('StructName.unsafe(expr) syntax & uint1..uint8 unsigned fixed-width fields', () => {
+    const vm = createVirtualMachineBch2026(true);
+
+    function evalContractLive(bytecodeAsm: string, args: Uint8Array[], ctorArgs: Uint8Array[] = []): boolean {
+      const redeemScript = scriptToBytecode([...[...ctorArgs].reverse(), ...asmToScript(bytecodeAsm)]);
+      const lockingBytecode = scriptToBytecode([Op.OP_HASH256, sha256.hash(sha256.hash(redeemScript)), Op.OP_EQUAL]);
+      const unlockingBytecode = scriptToBytecode([...[...args].reverse(), redeemScript]);
+      const sourceOutputs: LibauthOutput[] = [{ lockingBytecode, valueSatoshis: 100_000n }];
+      const transaction: Transaction = {
+        version: 2,
+        locktime: 0,
+        inputs: [
+          {
+            outpointIndex: 0,
+            outpointTransactionHash: new Uint8Array(32).fill(0x11),
+            sequenceNumber: 0xffffffff,
+            unlockingBytecode,
+          },
+        ],
+        outputs: [{ lockingBytecode: Uint8Array.of(0x6a), valueSatoshis: 0n }],
+      };
+      return vm.verify({ sourceOutputs, transaction }) === true;
+    }
+
+    it('supports StructName.unsafe(expr), chained Extended.unsafe(expr).base, and keeps `unsafe` usable as an identifier', () => {
+      const source = `
+        struct BaseState {
+          uint4 timestamp;
+          bytes4 tag;
+        }
+        struct ExtendedState {
+          BaseState base;
+          byte flags;
+        }
+        struct HasUnsafeField {
+          byte unsafe;
+          bytes3 rest;
+        }
+        contract UnsafeSyntaxTest() {
+          function spend(bytes rawBase, bytes rawExt, int unsafe) {
+            BaseState b = BaseState.unsafe(rawBase);
+            ExtendedState e = ExtendedState.unsafe(rawExt);
+            BaseState b2 = ExtendedState.unsafe(rawExt).base;
+            HasUnsafeField f = HasUnsafeField.unsafe(rawBase);
+            require(b.tag == b2.tag);
+            require(e.flags == 0x01);
+            require(f.unsafe == 0x00 || unsafe > 0);
+          }
+        }
+      `;
+      const stock = compileString(source);
+      const ir = compileStringWithIR(source).artifact;
+      // Zero runtime length checks (no OP_SIZE) emitted for .unsafe(...)
+      expect(countOp(stock.bytecode, 'OP_SIZE')).toBe(0);
+      expect(countOp(ir.bytecode, 'OP_SIZE')).toBe(0);
+
+      // 8-byte BaseState + 9-byte ExtendedState: timestamp=0 (00000000), tag=aabbccdd, flags=01
+      const validBase = hexToBin('00000000aabbccdd');
+      const validExt = hexToBin('00000000aabbccdd01');
+      expect(evalContractLive(stock.bytecode, [validBase, validExt, bigIntToVmNumber(1n)])).toBe(true);
+      expect(evalContractLive(ir.bytecode, [validBase, validExt, bigIntToVmNumber(1n)])).toBe(true);
+      expect(evalContractLive(stock.bytecode, [validBase, hexToBin('00000000aabbccdd02'), bigIntToVmNumber(1n)])).toBe(
+        false,
+      );
+      expect(evalContractLive(ir.bytecode, [validBase, hexToBin('00000000aabbccdd02'), bigIntToVmNumber(1n)])).toBe(false);
+
+      // Arity error on StructName.unsafe()
+      expect(() =>
+        compileString(`
+          struct S { byte a; }
+          contract Bad() {
+            function f(bytes x) {
+              S s = S.unsafe(x, x);
+              require(s.a == 0x00);
+            }
+          }
+        `),
+      ).toThrow(InvalidStructOperationError);
+    });
+
+    it('reads, writes, destructures, and bounds-checks uint1..uint8 fields live on BCH-2026 VM (Y2038 uint4 + full uint8)', () => {
+      const uint4Src = `
+        struct TimestampRecord {
+          uint1 version;
+          uint4 timestamp;
+          bytes2 tag;
+        }
+        contract Uint4Test() {
+          function checkRoundTrip(bytes7 raw, int expectedTs, int newTs, bytes7 expectedUpdated) {
+            TimestampRecord r = TimestampRecord(raw);
+            TimestampRecord { version, timestamp } = r;
+            require(version == r.version);
+            require(timestamp == expectedTs);
+            TimestampRecord next = r.with({ timestamp: newTs });
+            require(next == expectedUpdated);
+            TimestampRecord built = TimestampRecord({ version: version, timestamp: newTs, tag: r.tag });
+            require(built == expectedUpdated);
+          }
+        }
+      `;
+      const stock4 = compileString(uint4Src);
+      const ir4 = compileStringWithIR(uint4Src).artifact;
+      expect(stock4.structs![0].fields).toEqual([
+        { name: 'version', type: 'uint1', size: 1, offset: 0 },
+        { name: 'timestamp', type: 'uint4', size: 4, offset: 1 },
+        { name: 'tag', type: 'bytes2', size: 2, offset: 5 },
+      ]);
+      expect(ir4.structs).toEqual(stock4.structs);
+
+      // Y2038 boundary: 0x80000000 = 2147483648n (LE: 00000080) -> updated to 0xffffffff = 4294967295n (LE: ffffffff)
+      // Also test version = 0xff = 255n (high bit set in uint1!)
+      const rawY2038 = hexToBin('ff00000080cafe');
+      const expectedMax = hexToBin('ffffffffffcafe');
+      for (const art of [stock4, ir4]) {
+        expect(
+          evalContractLive(art.bytecode, [
+            rawY2038,
+            bigIntToVmNumber(0x80000000n),
+            bigIntToVmNumber(0xffffffffn),
+            expectedMax,
+          ]),
+        ).toBe(true);
+
+        // Zero value round-trip (0 -> 0)
+        const rawZero = hexToBin('0000000000cafe');
+        expect(evalContractLive(art.bytecode, [rawZero, bigIntToVmNumber(0n), bigIntToVmNumber(0n), rawZero])).toBe(true);
+
+        // Out-of-range writes MUST trap: negative (-1) and overflow (0x100000000 = 2^32)
+        expect(
+          evalContractLive(art.bytecode, [rawY2038, bigIntToVmNumber(0x80000000n), bigIntToVmNumber(-1n), expectedMax]),
+        ).toBe(false);
+        expect(
+          evalContractLive(art.bytecode, [
+            rawY2038,
+            bigIntToVmNumber(0x80000000n),
+            bigIntToVmNumber(0x100000000n),
+            expectedMax,
+          ]),
+        ).toBe(false);
+      }
+
+      // Full uint8 range [0, 2^64 - 1]
+      const uint8Src = `
+        struct Counter64 {
+          uint8 value;
+        }
+        contract Uint8Test() {
+          function check(bytes8 raw, int expected, int nextVal, bytes8 expectedNext) {
+            Counter64 c = Counter64(raw);
+            require(c.value == expected);
+            Counter64 updated = Counter64({ value: nextVal });
+            require(updated == expectedNext);
+          }
+        }
+      `;
+      const stock8 = compileString(uint8Src);
+      const ir8 = compileStringWithIR(uint8Src).artifact;
+      expect(stock8.structs![0].fields).toEqual([{ name: 'value', type: 'uint8', size: 8, offset: 0 }]);
+
+      const u64Max = (1n << 64n) - 1n; // 18446744073709551615n
+      const u64MaxBytes = hexToBin('ffffffffffffffff');
+      const u64HighBit = 1n << 63n;
+      const u64HighBitBytes = hexToBin('0000000000000080');
+      for (const art of [stock8, ir8]) {
+        expect(
+          evalContractLive(art.bytecode, [
+            u64HighBitBytes,
+            bigIntToVmNumber(u64HighBit),
+            bigIntToVmNumber(u64Max),
+            u64MaxBytes,
+          ]),
+        ).toBe(true);
+        // Reject -1 and 2^64
+        expect(
+          evalContractLive(art.bytecode, [
+            u64HighBitBytes,
+            bigIntToVmNumber(u64HighBit),
+            bigIntToVmNumber(-1n),
+            u64MaxBytes,
+          ]),
+        ).toBe(false);
+        expect(
+          evalContractLive(art.bytecode, [
+            u64HighBitBytes,
+            bigIntToVmNumber(u64HighBit),
+            bigIntToVmNumber(1n << 64n),
+            u64MaxBytes,
+          ]),
+        ).toBe(false);
+      }
+
+      // Reserved struct name `uint4` rejected, and uintN write inside loop header rejected
+      expect(() =>
+        compileString(`
+          struct uint4 { bytes4 x; }
+          contract Bad() { function f() { require(true); } }
+        `),
+      ).toThrow(InvalidStructDefinitionError);
+
+      expect(() =>
+        compileString(`
+          struct S { uint4 ts; }
+          contract BadLoop() {
+            function f(int n) {
+              int i = 0;
+              while (i < n && S({ ts: i }).length == 4) {
+                i++;
+              }
+              require(i >= 0);
+            }
+          }
+        `),
+      ).toThrow(InvalidStructOperationError);
     });
   });
 });

@@ -95,6 +95,23 @@ export function compilePureLibraryFile(codeFile: PathLike, compilerOptions: Comp
 }
 
 /**
+ * Compile a standalone `.cash` struct library source string (containing structs, with or without pure
+ * global functions — no `contract` block required) into a {@link PureLibraryArtifact} whose `structs`
+ * are exported in topological order.
+ */
+export function compileStructLibraryString(code: string, compilerOptions: CompileStringOptions = {}): PureLibraryArtifact {
+  return compilePureLibraryString(code, compilerOptions);
+}
+
+/**
+ * Read a standalone `.cash` struct library file from disk and compile its structs (and any pure global
+ * functions) into a {@link PureLibraryArtifact}.
+ */
+export function compileStructLibraryFile(codeFile: PathLike, compilerOptions: CompileOptions = {}): PureLibraryArtifact {
+  return compilePureLibraryFile(codeFile, compilerOptions);
+}
+
+/**
  * The checked AST of a contract, its source code, and the sources of every file it imports, keyed by logical
  * import path.
  */
@@ -159,12 +176,24 @@ function readCodeFile(codeFile: PathLike): { code: string; resolver: ImportResol
   return { code, resolver: createDiskResolver(path.dirname(filePath)) };
 }
 
-function compileCode(
+export interface PreparedAstForCodegen {
+  ast: Ast;
+  sources: Record<string, string>;
+  mergedCompilerOptions: CompilerOptions;
+  constructorParamLength: number;
+  pureFunctions?: ArtifactPureFunction[];
+  extraStructFunctions: FunctionDefinitionNode[];
+}
+
+/**
+ * Shared frontend + lowering pipeline used by both the stock code generator (`compileCode`)
+ * and the CashIR v2 backend (`compileWithIR`).
+ */
+export function prepareAstForCodegen(
   code: string,
   resolver: ImportResolver,
-  compilerOptions: CompileOptions & InternalCompilerOptions,
-): Artifact {
-  const { disableInlining } = compilerOptions;
+  compilerOptions: CompileOptions,
+): PreparedAstForCodegen {
   const mergedCompilerOptions = mergeCompilerOptions(compilerOptions);
 
   const { ast: checkedAst, sources } = checkCode(code, resolver, compilerOptions);
@@ -194,6 +223,25 @@ function compileCode(
       pureFunctions = compilePureFunctions(ast, mergedCompilerOptions);
     }
   }
+
+  return {
+    ast,
+    sources,
+    mergedCompilerOptions,
+    constructorParamLength,
+    pureFunctions,
+    extraStructFunctions,
+  };
+}
+
+function compileCode(
+  code: string,
+  resolver: ImportResolver,
+  compilerOptions: CompileOptions & InternalCompilerOptions,
+): Artifact {
+  const { disableInlining } = compilerOptions;
+  const { ast, sources, mergedCompilerOptions, constructorParamLength, pureFunctions, extraStructFunctions } =
+    prepareAstForCodegen(code, resolver, compilerOptions);
 
   // Code generation
   const generated = generateTarget(ast, { ...mergedCompilerOptions, disableInlining });
@@ -247,7 +295,7 @@ function compilePureLibraryCode(
   ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
 
   const pureFunctions = compilePureFunctions(ast, mergedCompilerOptions);
-  const structs = buildArtifactStructs(ast, collectExportedPureClosure(ast));
+  const structs = buildArtifactStructs(ast, collectExportedPureClosure(ast), true);
 
   return {
     ...(structs ? { structs } : {}),
