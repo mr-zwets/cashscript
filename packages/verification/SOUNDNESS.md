@@ -40,7 +40,7 @@ listed under "declarations not used").
 | R12 | `….excludeFunctions.<f>` (extension) | A | `excluded:C.f`: the function never runs (with the given reason) |
 | R12 | `….arguments.<p>` (extension) | A | `deployment`: the deployed value |
 | R12 | `….artifact` (extension) | A | `deployment`: the locking script runs this artifact |
-| R12 | `….commitmentMinLength` / `….commitmentLengths` (extension, in any token shape) | D | commitment length is `>= minLength` or in the finite set `commitmentLengths` (exact in both polarities because commitment lengths are modelled directly; mutually exclusive with other commitment modifiers on the same shape) |
+| R12 | `….commitmentMinLength` / `….commitmentLengths` (extension, in any token shape) | D | commitment length is `>= minLength` or in the finite set `commitmentLengths` (exact in both polarities because commitment lengths are modelled directly; may be conjoined with `commitmentPrefix`, mutually exclusive with `exact` or other length modifiers) |
 | R13 | (always) | A | `base-case`: where verification starts, every UTXO satisfies the declared state invariants |
 | R14 | (always) | – | every declaration appears in the result's `ledger` with its class: nothing is dropped silently |
 
@@ -104,8 +104,10 @@ In `src/engine/consensus.ts`, every UTXO slot also carries the exact BCH consens
 - **Economic invariants (`verifyEconomicInvariants`, `src/economic/economic.ts`):** Symbolically executes target
   contract functions over `QF_LIA` or `QF_NIA` (selected automatically based on bytecode and formula linearity), checks
   a positive-control reachability query (`fnRuns ∧ requires` must be `SAT`, else `VACUOUS` / `UNKNOWN`), and proves
-  `assert(...)` formulas by showing `fnRuns ∧ requires ∧ ¬asserts` is `UNSAT`. Bytecode inlining or interpretation
-  failures on any site yield `UNKNOWN` rather than crashing or dropping sites.
+  `assert(...)` formulas by showing `fnRuns ∧ requires ∧ ¬asserts` is `UNSAT`. Supports all 16 signed (`int8`..`int64`)
+  and unsigned (`uint8`..`uint64`) fixed-width struct fields, modelling unsigned reads (`OP_BIN2NUM(slice || 0x00)`) and
+  writes (`OP_NUM2BIN(v, n+1).split(n)[0]`) over `[0, 2^(8n) - 1]` with a bit-exact signed/unsigned coupling axiom.
+  Bytecode inlining or interpretation failures on any site yield `UNKNOWN` rather than crashing or dropping sites.
 - **Width-overflow safety (`verifyWidthBounds` / `Fits v n`, `src/economic/economic.ts`):** Records every
   `OP_NUM2BIN(val, n)` (`toPaddedBytes`) site with its pre-site path condition `pc`, checks positive-control
   reachability (never claiming `PROVED` on unreachable/contradictory functions), and queries Z3 for
@@ -113,13 +115,25 @@ In `src/engine/consensus.ts`, every UTXO slot also carries the exact BCH consens
   treated as unconditional overflow). Functions whose reachable bytecode (including shared intermediate and trailing
   `OP_ENDIF` epilogues) contains zero `OP_NUM2BIN` opcodes short-circuit to `PROVED` (`sites: []`) after validating
   `requires`.
-- **Load-bearing ablation (`verifyLoadBearing`, `src/verify/loadBearing.ts`):** Re-runs verification while leaving each
-  non-exempt contract unconstrained one at a time, distinguishing contracts whose removal admits a counterexample
-  (`'load-bearing'`) from contracts whose removal still preserves all properties (`'redundant'`).
+- **Load-bearing ablation (`verifyLoadBearing`, `src/verify/loadBearing.ts`):** Runs a baseline check on the intact
+  system first (recording `baselineUnproved` so already-broken properties never falsely blame contracts), then re-runs
+  verification while leaving each non-exempt contract unconstrained one at a time (with `reads: []` so ablated
+  contracts do not falsely trigger read-triggered `singleUse` user tokens), distinguishing contracts whose removal
+  admits a counterexample on a baseline-proved property (`'load-bearing'`) from contracts whose removal preserves all
+  properties (`'redundant'`).
 - **Transaction layout checking (`checkSystemCashLayouts`, `src/layout/checkLayouts.ts`):** Validates anchor function
-  names against contract ABIs, checks layout feasibility (`FEASIBLE` / `INFEASIBLE`), encodes `token(cat fungible)`
-  slots directly via the fungible predicate, and checks anchor conformance (`CONFORMS` / `DRIFT`). An infeasible or
-  unsatisfiable anchor is reported as `VACUOUS`, never `CONFORMS`.
+  names against contract ABIs, inductively verifies declared state invariants via `compose` by default (unless
+  `skipInvariantVerification: true`), checks layout feasibility (`FEASIBLE` / `INFEASIBLE`), encodes
+  `token(cat fungible)` slots directly via the fungible predicate, and checks anchor conformance
+  (`CONFORMS` / `DRIFT` / `VACUOUS` / `UNVERIFIED_ASSUMPTIONS`). An infeasible or unsatisfiable anchor is reported as
+  `VACUOUS`, and any unverified assumed state invariant blocks `CONFORMS` as `UNVERIFIED_ASSUMPTIONS`.
+- **Unsafe struct cast proof-obligation discharge (`verifyProofObligations`, `#548`, `src/verify/proofObligations.ts`):**
+  Remaps compiler-emitted `artifact.debug.proofObligations` and `DebugFrame.proofObligations` (`OP_DEFINE` helpers)
+  through `inlineFunctionsWithObligations` onto flat bytecode IPs (creating one check site per helper call site for
+  calling-context sensitivity), samples `cap.lengthOf(peek(stackIndex))` at each obligation IP during whole-system
+  symbolic execution, and discharges `len == bytes` (`exactLength`) or `len >= bytes` (`minLength`) solely under the
+  inductively proved invariants returned by `compose`. Unreachable obligations, opaque operand lengths, and contracts
+  with havoc sites fail closed as `UNKNOWN`; violations return a concrete `COUNTEREXAMPLE` with `observedLength`.
 
 ## SMT-LIB2 emission & solver execution (`src/engine/smt.ts`, `src/engine/z3.ts`)
 

@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { KindsError, generateSpecification, parseKinds, parseSystemCash, verifyKinds } from '../../src/index.js';
 import { Capability, NO_CATEGORY, declareTx } from '../../src/engine/model.js';
 import { getContext, newSolver } from '../../src/engine/z3.js';
-import { invariantViolation } from '../../src/spec/encode.js';
+import { encodePredicate, evalPredicateOnModel, invariantViolation } from '../../src/spec/encode.js';
 import { on, type PairedInvariant } from '../../src/spec/spec.js';
 import { makeUniverse } from '../../src/verify/system.js';
 import { Z3_BIN } from '../support/corpus.js';
@@ -209,17 +209,83 @@ describe('multi-length commitment shapes, companion predicates, stateLengths, an
     expect(() => generateSpecification(fungibleOnlyKinds)).toThrow(KindsError);
   });
 
-  it('rejects combined commitment modifiers, fungible commitments, out-of-range lengths, and companion conflicts in .system.cash', () => {
-    // combined prefix + len in (24, 36)
+  it('supports conjoined prefix + length/minLength/lengths and rejects invalid commitment combinations in .system.cash and kinds.json', () => {
+    // Valid conjoined prefix + length / minLength / lengths in .system.cash
+    const conjoined = parseSystemCash(
+      `system Conjoined {
+        token vault {}
+        contract Fixed from "./Fixed.cash" {
+          holds: vault mutable prefix 0x01 commitment.length == 79;
+        }
+        contract Multi from "./Multi.cash" {
+          holds: vault mutable prefix 0x01 len in (24, 36);
+        }
+        contract MinLen from "./MinLen.cash" {
+          holds: vault mutable prefix 0x02 commitment.length >= 14;
+        }
+      }`,
+      '/conjoined.system.cash',
+    );
+    expect(conjoined.kinds.contracts.get('Fixed')?.holds[0].commitment).toEqual({ prefix: '01', length: 79 });
+    expect(conjoined.kinds.contracts.get('Multi')?.holds[0].commitment).toEqual({ prefix: '01', lengths: [24, 36] });
+    expect(conjoined.kinds.contracts.get('MinLen')?.holds[0].commitment).toEqual({ prefix: '02', minLength: 14 });
+
+    // Valid conjoined prefix + length in kinds.json
+    const conjoinedJson = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { vault: {} },
+        contracts: {
+          Fixed: {
+            source: 'Fixed.cash',
+            holds: { category: 'vault', capability: 'mutable', commitmentPrefix: '01', commitmentLength: 79 },
+          },
+        },
+      },
+      '/conjoined.json',
+    );
+    expect(conjoinedJson.contracts.get('Fixed')?.holds[0].commitment).toEqual({ prefix: '01', length: 79 });
+
+    // Invalid: exact commitment combined with length modifier
     expect(() =>
       parseSystemCash(
         `system Bad {
           token vault {}
           contract A from "./A.cash" {
-            holds: vault mutable prefix 0x01 len in (24, 36);
+            holds: vault mutable commitment == 0x01 commitment.length == 1;
           }
         }`,
         '/bad.system.cash',
+      ),
+    ).toThrow(KindsError);
+
+    // Invalid: two length modifiers combined (`commitment.length == 24` + `len in (24, 36)`)
+    expect(() =>
+      parseSystemCash(
+        `system Bad {
+          token vault {}
+          contract A from "./A.cash" {
+            holds: vault mutable commitment.length == 24 len in (24, 36);
+          }
+        }`,
+        '/bad.system.cash',
+      ),
+    ).toThrow(KindsError);
+
+    // Invalid: length shorter than prefix
+    expect(() =>
+      parseKinds(
+        {
+          schemaVersion: 1,
+          categories: { vault: {} },
+          contracts: {
+            A: {
+              source: 'A.cash',
+              holds: { category: 'vault', capability: 'mutable', commitmentPrefix: '0102', commitmentLength: 1 },
+            },
+          },
+        },
+        '/bad.json',
       ),
     ).toThrow(KindsError);
 
@@ -353,6 +419,64 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
     expect(await isViolated({ category: sysId, capability: Capability.MUTABLE, fts: 0n, commitLen: 32 })).toBe(true);
     // (b) Minting NFT companion even with 32-byte commitment: tokenCategory is 33 bytes -> VIOLATED
     expect(await isViolated({ category: sysId, capability: Capability.MINTING, fts: 0n, commitLen: 32 })).toBe(true);
+  });
+
+  it('encodes and evaluates conjoined prefix + exact length in both polarities (accepts 01+79B, rejects 02+79B and 01+40B)', async () => {
+    const z3 = await getContext();
+    const kinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { vault: {} },
+        contracts: {
+          Loan: {
+            source: 'Loan.cash',
+            holds: { category: 'vault', capability: 'mutable', commitmentPrefix: '01', commitmentLength: 79 },
+          },
+        },
+      },
+      '/conjoined-z3.json',
+    );
+    const universe = makeUniverse(kinds);
+    const tx = declareTx(z3, 1, 1);
+    const pred = {
+      op: 'token' as const,
+      pattern: {
+        category: 'vault',
+        capability: 'mutable' as const,
+        commitment: { prefix: '01', length: 79 },
+      },
+    };
+
+    const checkSlot = async (polarity: 'over' | 'under', head: number, len: number): Promise<boolean> => {
+      const s = newSolver(z3);
+      const u = tx.outputs[0];
+      s.add(
+        u.present,
+        u.category.eq(universe.categoryId('vault')),
+        u.capability.eq(Capability.MUTABLE),
+        u.commitmentHead.eq(head),
+        u.commitmentLength.eq(len),
+        encodePredicate(z3, u, pred, polarity, universe),
+      );
+      const sat = (await s.check()) === 'sat';
+      const fakeModel = new Map<string, string>([
+        [u.category.toString(), String(universe.categoryId('vault'))],
+        [u.capability.toString(), String(Capability.MUTABLE)],
+        [u.commitmentHead.toString(), String(head)],
+        [u.commitmentLength.toString(), String(len)],
+      ]);
+      expect(evalPredicateOnModel(u, pred, polarity, universe, fakeModel)).toBe(sat);
+      return sat;
+    };
+
+    for (const polarity of ['over', 'under'] as const) {
+      // Exact match: prefix 0x01 AND length 79 -> SAT
+      expect(await checkSlot(polarity, 0x01, 79)).toBe(true);
+      // Wrong prefix: 0x02 with length 79 -> UNSAT
+      expect(await checkSlot(polarity, 0x02, 79)).toBe(false);
+      // Wrong length: prefix 0x01 with length 40 -> UNSAT
+      expect(await checkSlot(polarity, 0x01, 40)).toBe(false);
+    }
   });
 
   it('proves valid [24, 36] sidecar & companionHoldsTokenId (1B immutable NFT keeps 32B tokenCategory) and refutes mutable/20B bugs', async () => {

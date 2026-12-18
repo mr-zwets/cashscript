@@ -670,19 +670,19 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
     expect(evaluator.falsyValues()).toEqual([0n, false, '']);
   });
 
-  it('infers bigint for int1..int8 struct fields and evaluates intN + nested structs + unsafe_StructName end-to-end', async () => {
+  it('infers bigint for int8..int64 struct fields and evaluates intN + nested structs + StructName.unsafe end-to-end', async () => {
     const source = `
       pragma cashscript ^0.14.0;
 
       struct RateCfg {
-        int2 minRate;
-        int2 maxRate;
+        int16 minRate;
+        int16 maxRate;
       }
 
       struct AccountState {
         RateCfg cfg;
-        int6 balance;
-        int1 delta;
+        int48 balance;
+        int8 delta;
       }
 
       function applyStep(AccountState state, int step) returns (AccountState, int) {
@@ -700,7 +700,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
 
       contract AccountVault(AccountState initial) {
         function step(int amount) {
-          AccountState current = unsafe_AccountState(tx.inputs[this.activeInputIndex].nftCommitment);
+          AccountState current = AccountState.unsafe(tx.inputs[this.activeInputIndex].nftCommitment);
           require(current.cfg == initial.cfg);
           AccountState next, int nextBal = applyStep(current, amount);
           require(nextBal >= -1000);
@@ -725,7 +725,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
 
     const contract = new Contract(artifact, [initialObj], { provider });
 
-    // Evaluate pure function off-chain with int1..int8 bigint fields and nested struct input/output
+    // Evaluate pure function off-chain with int8..int64 bigint fields and nested struct input/output
     const [nextState, nextBal] = contract.eval.applyStep(initialObj, 150n) as [
       { cfg: { minRate: bigint; maxRate: bigint }; balance: bigint; delta: bigint },
       bigint,
@@ -770,7 +770,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
       .send();
     expect(tx.txid).toHaveLength(64);
 
-    // Static type inference check for int1..int8 fields on const artifacts
+    // Static type inference check for int8..int64 fields on const artifacts
     const constIntArtifact = {
       contractName: 'TypedIntStruct',
       constructorInputs: [{ name: 's', type: 'bytes7', struct: 'SignedBox' }],
@@ -780,7 +780,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
           name: 'SignedBox',
           fields: [
             { name: 'flag', type: 'bytes1', size: 1, offset: 0 },
-            { name: 'amount', type: 'int6', size: 6, offset: 1 },
+            { name: 'amount', type: 'int48', size: 6, offset: 1 },
           ],
           fixedSize: 7,
           hasDynamicTail: false,
@@ -802,7 +802,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
     expect(typedAmount).toBe(-42n);
 
     if (false as boolean) {
-      // @ts-expect-error int6 field must be bigint, not hex string
+      // @ts-expect-error int48 field must be bigint, not hex string
       typedContract.structs.SignedBox.encode({ flag: '01', amount: '000000000000' });
     }
   });
@@ -868,7 +868,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
   it('invalidates cached struct codecs if a caller mutates source.structs in place', () => {
     const inner = {
       name: 'Inner',
-      fields: [{ name: 'val', type: 'int2', size: 2, offset: 0 }],
+      fields: [{ name: 'val', type: 'int16', size: 2, offset: 0 }],
       fixedSize: 2,
       hasDynamicTail: false,
     };

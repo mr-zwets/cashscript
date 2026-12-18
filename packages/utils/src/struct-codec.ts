@@ -38,8 +38,8 @@ export interface StructCodec<
 
 type Prettify<T> = { [K in keyof T]: T[K] } & {};
 type BytesInput = Uint8Array | string;
-type FixedWidthIntType = 'int1' | 'int2' | 'int3' | 'int4' | 'int5' | 'int6' | 'int7' | 'int8';
-type FixedWidthUintType = 'uint1' | 'uint2' | 'uint3' | 'uint4' | 'uint5' | 'uint6' | 'uint7' | 'uint8';
+type FixedWidthIntType = 'int8' | 'int16' | 'int24' | 'int32' | 'int40' | 'int48' | 'int56' | 'int64';
+type FixedWidthUintType = 'uint8' | 'uint16' | 'uint24' | 'uint32' | 'uint40' | 'uint48' | 'uint56' | 'uint64';
 type FixedWidthNumericType = FixedWidthIntType | FixedWidthUintType;
 
 type StructElement<TStructs> = NonNullable<TStructs> extends readonly (infer E)[] ? E : never;
@@ -113,7 +113,7 @@ export type InferredStructOutput<S, TStructs = readonly [], TVisited extends str
       }>
   : StructOutputRecord;
 
-const FIXED_NUMERIC_TYPE_REGEX = /^(u?)int([1-8])$/;
+const FIXED_NUMERIC_TYPE_REGEX = /^(u?)int(8|16|24|32|40|48|56|64)$/;
 
 interface FixedNumericSpec {
   unsigned: boolean;
@@ -124,8 +124,8 @@ interface FixedNumericSpec {
  * Create a typed binary codec for a packed CashScript struct schema from `artifact.structs`.
  *
  * Encodes a field record into its exact concatenated byte representation and decodes packed bytes
- * back into per-field values (`Uint8Array` copies for bytes fields, `bigint` for `int1`..`int8` and
- * `uint1`..`uint8` fields, and recursively decoded records for nested struct fields when `structs`
+ * back into per-field values (`Uint8Array` copies for bytes fields, `bigint` for `int8`..`int64` and
+ * `uint8`..`uint64` fields, and recursively decoded records for nested struct fields when `structs`
  * is provided), validating field presence, unexpected keys, hex syntax, integer bounds, and
  * fixed/dynamic byte lengths.
  *
@@ -244,7 +244,7 @@ function buildStructCodec<
 function parseFixedNumericType(typeStr: string): FixedNumericSpec | undefined {
   const match = FIXED_NUMERIC_TYPE_REGEX.exec(typeStr);
   if (!match) return undefined;
-  return { unsigned: match[1] === 'u', width: Number(match[2]) };
+  return { unsigned: match[1] === 'u', width: Number(match[2]) / 8 };
 }
 
 function validateStructSchema(schema: ArtifactStruct): void {

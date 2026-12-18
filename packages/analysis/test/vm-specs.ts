@@ -1568,8 +1568,8 @@ function five() returns (int) { int r = 2; r = r + 3; return r; }`,
     name: 'struct fixed covenant with .with() and destructuring',
     scan: true,
     src: `struct VaultState {
-  int4 nonce;
-  int8 balance;
+  int32 nonce;
+  int64 balance;
   bytes20 owner;
 }
 contract T(bytes32 cat) {
@@ -1598,18 +1598,18 @@ contract T(bytes32 cat) {
     name: 'struct nested and dynamic-tail with unsafe cast',
     scan: true,
     src: `struct Header {
-  int4 version;
+  int32 version;
   bytes4 tag;
 }
 struct Envelope {
   Header header;
-  int8 amount;
+  int64 amount;
   bytes memo;
 }
 contract T() {
   function f(Envelope extra) {
     require(this.activeInputIndex == 0);
-    Envelope env = unsafe_Envelope(tx.inputs[0].nftCommitment);
+    Envelope env = Envelope.unsafe(tx.inputs[0].nftCommitment);
     require(env.header.version == 1);
     require(env.amount >= 1000);
     Header nextHeader = Header({ version: env.header.version + 1, tag: env.header.tag });
@@ -1675,7 +1675,7 @@ contract T(bytes20 owner) {
     name: 'struct combined with pure asm helper',
     scan: true,
     src: `struct Counter {
-  int4 step;
+  int32 step;
   bytes20 owner;
 }
 asm function bumpStep(int n) returns (int) {
@@ -1718,10 +1718,10 @@ contract T() {
     outputs: [o(99000n, 'self')],
   },
   {
-    name: 'struct uint4 Y2038 unsigned read/write with StructName.unsafe()',
+    name: 'struct uint32 Y2038 unsigned read/write with StructName.unsafe()',
     scan: true,
     src: `struct Schedule {
-  uint4 unlockAt;
+  uint32 unlockAt;
   bytes20 beneficiary;
 }
 contract T() {

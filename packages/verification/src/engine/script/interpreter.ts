@@ -7,9 +7,15 @@
 // OP_IF / OP_NOTIF on a non-constant condition fork; the interpreter returns one Path per reachable branch. Every limit
 // (paths, branches, loop iterations) throws rather than assumes; so does every opcode it does not handle.
 
-import { getCommitmentSlice, getCommitmentTail, maxScriptNumMagnitude, type SymbolicTx } from '../model.js';
+import {
+  getCommitmentSlice,
+  getCommitmentTail,
+  getUnsignedCommitmentSlice,
+  maxScriptNumMagnitude,
+  type SymbolicTx,
+} from '../model.js';
 import type { Bool, Num, Z3 } from '../z3.js';
-import { commitSliceView, makeCapabilityModel } from './capability.js';
+import { commitSliceView, makeCapabilityModel, type DeclaredSlice } from './capability.js';
 import {
   Op,
   opName,
@@ -66,7 +72,7 @@ export interface InterpretOptions {
    */
   economicMode?: boolean;
   /** Fixed-offset commitment slices (e.g. from struct declarations) to propagate across whole/sub-commitment copies. */
-  declaredSlices?: ReadonlyArray<{ offset: number; len: number }>;
+  declaredSlices?: ReadonlyArray<DeclaredSlice>;
   /** Filled in with what the script touched. */
   stats?: InterpretStats;
   /**
@@ -79,6 +85,11 @@ export interface InterpretOptions {
    * (disables flat-branch merging so every reaching branch preserves its exact path condition).
    */
   recordNum2Bin?: boolean;
+  /**
+   * Optional map from inlined instruction pointer `ip` (`0 .. script.length` inclusive) to proof-obligation checks
+   * sampled BEFORE executing `script[ip]` (disables flat-branch merging so every branch preserves its path condition).
+   */
+  obligationIps?: ReadonlyMap<number, ReadonlyArray<{ id: string; stackIndex: number }>>;
 }
 
 /** One symbolic `OP_NUM2BIN(val, width)` site recorded with its path condition BEFORE width bounds are added. */
@@ -90,6 +101,17 @@ export interface RecordedNum2BinSite {
   /** Symbolic integer value operand, or `null` when opaque/unmodelled. */
   val: Num | null;
   /** Path constraints accumulated BEFORE this `OP_NUM2BIN` executes. */
+  pathConstraints: Bool[];
+}
+
+/** One proof-obligation check point reached on a feasible accepting execution path. */
+export interface RecordedObligationHit {
+  obligationId: string;
+  ip: number;
+  activeIndex: number;
+  /** Exact symbolic byte length of `peek(stackIndex)` at `ip`, or `null` when unknown/out-of-bounds. */
+  lengthExpr: Num | null;
+  /** Path constraints of the completed accepting execution that passed through this obligation. */
   pathConstraints: Bool[];
 }
 
@@ -109,6 +131,8 @@ export interface InterpretStats {
   extractedSlices?: Set<string>;
   /** Recorded `OP_NUM2BIN` sites when `InterpretOptions.recordNum2Bin` is enabled. */
   num2binSites?: RecordedNum2BinSite[];
+  /** Proof-obligation hits recorded on feasible accepting paths when `InterpretOptions.obligationIps` is set. */
+  obligationHits?: RecordedObligationHit[];
   /**
    * Every read of an index at or beyond the model's capacity, which dropped the path that made it. Within the bound
    * this is faithful (no such UTXO exists), but it marks where the capacity, rather than the contract, decided that a
@@ -127,6 +151,8 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const maxBranches = opts.maxBranches ?? 200_000;
   const economic = opts.economicMode === true;
   const recordNum2Bin = opts.recordNum2Bin === true;
+  const obligationIps = opts.obligationIps !== undefined && opts.obligationIps.size > 0 ? opts.obligationIps : undefined;
+  type PendingObligationHit = { obligationId: string; ip: number; lengthExpr: Num | null };
   const cap = makeCapabilityModel(z3, tx, opts.activeIndex, {
     economicMode: economic,
     declaredSlices: opts.declaredSlices,
@@ -134,9 +160,10 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const markNonlinear = (): void => {
     if (opts.stats) opts.stats.nonlinear = true;
   };
-  const recordExtractedSlice = (side: 'in' | 'out', index: number, offset: number, len: number): void => {
+  const recordExtractedSlice = (side: 'in' | 'out', index: number, offset: number, len: number, unsigned = false): void => {
     if (opts.stats) {
-      (opts.stats.extractedSlices ??= new Set()).add(`${side}${index}.commit_${offset}_${len}`);
+      const prefix = unsigned ? 'ucommit' : 'commit';
+      (opts.stats.extractedSlices ??= new Set()).add(`${side}${index}.${prefix}_${offset}_${len}`);
     }
   };
 
@@ -297,6 +324,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     probe?: Probe,
     resolvedVals: Map<SVal, number> = new Map(),
     resolvedExprs: Map<string, number> = new Map(),
+    pendingHits: PendingObligationHit[] = [],
   ): void {
     explored += 1;
     if (explored > maxBranches) throw new Error('branch explosion');
@@ -415,6 +443,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           undefined,
           nextResolvedVals,
           nextResolvedExprs,
+          pendingHits.slice(),
         );
       }
       return true;
@@ -430,11 +459,26 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       push(seeded ?? constBytes(data));
     };
 
+    const sampleObligationsAt = (ipNow: number): void => {
+      if (obligationIps === undefined || probe !== undefined) return;
+      const due = obligationIps.get(ipNow);
+      if (due === undefined) return;
+      for (const ob of due) {
+        const val = ob.stackIndex >= 0 && ob.stackIndex < stack.length ? stack[stack.length - 1 - ob.stackIndex] : undefined;
+        pendingHits.push({
+          obligationId: ob.id,
+          ip: ipNow,
+          lengthExpr: val !== undefined ? cap.lengthOf(val) : null,
+        });
+      }
+    };
+
     for (let i = ip; i < script.length && feasible; i += 1) {
       if (probe !== undefined && i === probe.stopAt) {
         probe.capture(stack, altstack, cons, reads);
         return;
       }
+      sampleObligationsAt(i);
       const instruction = script[i];
       if (instruction instanceof Uint8Array) {
         pushData(instruction);
@@ -570,6 +614,32 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
             push(num(v.val));
           } else if (v.k === 'seed' && v.seed.kind === 'int' && v.seed.expr) {
             push(num(v.seed.expr));
+          } else if (
+            v.k === 'cat' &&
+            v.parts.length === 2 &&
+            v.parts[1].k === 'bytes' &&
+            v.parts[1].v.length === 1 &&
+            v.parts[1].v[0] === 0x00
+          ) {
+            // `#27` unsigned LE read: `OP_BIN2NUM(slice || 0x00)` decodes bytes in `[0, 2^(8*len) - 1]`.
+            const inner = v.parts[0];
+            if (inner.k === 'bytes') {
+              const padded = new Uint8Array(inner.v.length + 1);
+              padded.set(inner.v, 0);
+              push(constBytes(bigNumToBytes(bytesToBigNum(padded))));
+            } else {
+              const innerSlice = commitSliceView(inner);
+              if (innerSlice && innerSlice.len !== null) {
+                recordExtractedSlice(innerSlice.side, innerSlice.index, innerSlice.offset, innerSlice.len, true);
+                push(
+                  num(
+                    getUnsignedCommitmentSlice(z3, tx, innerSlice.side, innerSlice.index, innerSlice.offset, innerSlice.len),
+                  ),
+                );
+              } else {
+                push(num(null));
+              }
+            }
           } else {
             const slice = commitSliceView(v);
             if (slice && slice.offset === 0 && slice.len === null) {
@@ -1026,7 +1096,21 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         // control flow
         case Op.OP_IF:
         case Op.OP_NOTIF:
-          branch(i, op === Op.OP_IF, pop(), stack, altstack, cons, reads, decided, fuel, probe, resolvedVals, resolvedExprs);
+          branch(
+            i,
+            op === Op.OP_IF,
+            pop(),
+            stack,
+            altstack,
+            cons,
+            reads,
+            decided,
+            fuel,
+            probe,
+            resolvedVals,
+            resolvedExprs,
+            pendingHits,
+          );
           return;
         case Op.OP_ELSE:
           // reached only while executing a then-branch: skip to the matching ENDIF
@@ -1069,6 +1153,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
             undefined,
             new Map(resolvedVals),
             new Map(resolvedExprs),
+            pendingHits.slice(),
           );
           run(
             beginIp + 1,
@@ -1081,6 +1166,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
             undefined,
             new Map(resolvedVals),
             new Map(resolvedExprs),
+            pendingHits.slice(),
           );
           return;
         }
@@ -1091,9 +1177,25 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     }
     // a probe that ran off its body (infeasible) records nothing; the caller forks instead
     if (probe !== undefined) return;
+    if (feasible) sampleObligationsAt(script.length);
     // the implicit final verify: a script must end truthy
     if (feasible && stack.length > 0) verify(stack[stack.length - 1]);
-    if (feasible) record(cons, reads);
+    if (feasible) {
+      if (pendingHits.length > 0 && opts.stats) {
+        const hitList = (opts.stats.obligationHits ??= []);
+        const snapshot = cons.slice();
+        for (const hit of pendingHits) {
+          hitList.push({
+            obligationId: hit.obligationId,
+            ip: hit.ip,
+            activeIndex: opts.activeIndex,
+            lengthExpr: hit.lengthExpr,
+            pathConstraints: snapshot,
+          });
+        }
+      }
+      record(cons, reads);
+    }
   }
 
   function branch(
@@ -1109,6 +1211,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     probe: Probe | undefined,
     resolvedVals: Map<SVal, number>,
     resolvedExprs: Map<string, number>,
+    pendingHits: PendingObligationHit[],
   ): void {
     const { elseStart, endIp }: Branch = scanBranch(script, i);
     const condT: Truth = cond.k === 'bool' || (economic && cond.k === 'num') ? truth(cond) : { e: null, lossy: false };
@@ -1134,6 +1237,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         undefined,
         new Map(resolvedVals),
         new Map(resolvedExprs),
+        pendingHits.slice(),
       );
     };
     if (cond.k === 'bytes') {
@@ -1148,6 +1252,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     const mergeable =
       probe === undefined &&
       !recordNum2Bin &&
+      obligationIps === undefined &&
       elseStart === null &&
       condT.e !== null &&
       !condT.lossy &&

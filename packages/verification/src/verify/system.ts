@@ -48,6 +48,8 @@ function required(map: Map<string, number>, name: string, what: string): number 
 export interface LoadContractsOptions {
   /** Allow importing `.js`/`.mjs`/`.cjs` artifact modules (executes code). Disabled by default; only `.json` artifacts are loaded. */
   allowJsArtifacts?: boolean;
+  /** Optional in-memory compiled artifacts keyed by contract name (overrides compiling/loading from disk). */
+  artifacts?: Readonly<Record<string, Artifact>>;
 }
 
 /** Load (or compile) every contract's artifact and turn its constructor arguments into interpreter values. */
@@ -74,8 +76,13 @@ export async function loadContracts(
 }
 
 async function loadArtifact(kinds: SystemKinds, kind: ContractKind, options: LoadContractsOptions): Promise<Artifact> {
+  const preloaded = options.artifacts?.[kind.name];
   const artifact =
-    kind.source !== undefined ? compileSource(kinds, kind.source) : await importArtifact(kinds, kind, options);
+    preloaded !== undefined
+      ? preloaded
+      : kind.source !== undefined
+        ? compileSource(kinds, kind.source)
+        : await importArtifact(kinds, kind, options);
   if (artifact.contractName !== kind.name) {
     throw new KindsError(`contracts.${kind.name}: the artifact is contract ${artifact.contractName}`);
   }

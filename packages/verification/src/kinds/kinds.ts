@@ -417,31 +417,50 @@ function parseCommitment(
   where: string,
   capability: Capability,
 ): CommitmentShape | undefined {
-  const given = ['commitment', 'commitmentPrefix', 'commitmentLength', 'commitmentMinLength', 'commitmentLengths'].filter(
+  const hasExact = entry.commitment !== undefined;
+  const hasPrefix = entry.commitmentPrefix !== undefined;
+  const lengthKeys = ['commitmentLength', 'commitmentMinLength', 'commitmentLengths'].filter(
     (key) => entry[key] !== undefined,
   );
-  if (given.length === 0) return undefined;
-  if (given.length > 1) {
-    throw new KindsError(
-      `${where}: give one of commitment, commitmentPrefix, commitmentLength, commitmentMinLength, commitmentLengths`,
-    );
-  }
+  if (!hasExact && !hasPrefix && lengthKeys.length === 0) return undefined;
   if (capability === 'fungible') throw new KindsError(`${where}: a fungible-only token has no commitment`);
-  if (entry.commitment !== undefined) return { exact: expectHex(entry.commitment, `${where}.commitment`) };
-  if (entry.commitmentPrefix !== undefined) {
+  if (hasExact && (hasPrefix || lengthKeys.length > 0)) {
+    throw new KindsError(`${where}: exact commitment cannot be combined with commitmentPrefix or length modifiers`);
+  }
+  if (lengthKeys.length > 1) {
+    throw new KindsError(`${where}: give at most one of commitmentLength, commitmentMinLength, commitmentLengths`);
+  }
+  if (hasExact) return { exact: expectHex(entry.commitment, `${where}.commitment`) };
+
+  const shape: CommitmentShape = {};
+  if (hasPrefix) {
     const prefix = expectHex(entry.commitmentPrefix, `${where}.commitmentPrefix`);
     if (prefix === '') throw new KindsError(`${where}.commitmentPrefix: empty prefix; leave the commitment out instead`);
-    return { prefix };
+    shape.prefix = prefix;
   }
   if (entry.commitmentLengths !== undefined) {
-    return { lengths: parseLengthList(entry.commitmentLengths, `${where}.commitmentLengths`) };
+    shape.lengths = parseLengthList(entry.commitmentLengths, `${where}.commitmentLengths`);
+  } else if (entry.commitmentLength !== undefined || entry.commitmentMinLength !== undefined) {
+    const key = entry.commitmentLength !== undefined ? 'commitmentLength' : 'commitmentMinLength';
+    const length = entry[key];
+    if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || length > 128) {
+      throw new KindsError(`${where}.${key}: expected an integer from 0 to 128`);
+    }
+    if (key === 'commitmentLength') shape.length = length;
+    else shape.minLength = length;
   }
-  const key = entry.commitmentLength !== undefined ? 'commitmentLength' : 'commitmentMinLength';
-  const length = entry[key];
-  if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || length > 128) {
-    throw new KindsError(`${where}.${key}: expected an integer from 0 to 128`);
+  if (shape.prefix !== undefined) {
+    const prefixLen = shape.prefix.length / 2;
+    if (shape.length !== undefined && shape.length < prefixLen) {
+      throw new KindsError(
+        `${where}: commitmentLength ${shape.length} is shorter than commitmentPrefix (${prefixLen} bytes)`,
+      );
+    }
+    if (shape.lengths !== undefined && shape.lengths.every((l) => l < prefixLen)) {
+      throw new KindsError(`${where}: all commitmentLengths are shorter than commitmentPrefix (${prefixLen} bytes)`);
+    }
   }
-  return key === 'commitmentLength' ? { length } : { minLength: length };
+  return shape;
 }
 
 function parseUserTokens(value: unknown, categories: Map<string, CategoryFacts>): Map<string, UserToken> {

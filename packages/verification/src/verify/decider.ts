@@ -986,7 +986,7 @@ interface ModelReader {
   withPrefix(prefix: string): Record<string, number>;
 }
 
-function modelReader(model: Map<string, string>): ModelReader {
+export function modelReader(model: Map<string, string>): ModelReader {
   return {
     int: (name) => BigInt(model.get(name) ?? '0'),
     bool: (name) => model.get(name) === 'true',
@@ -999,13 +999,13 @@ function modelReader(model: Map<string, string>): ModelReader {
   };
 }
 
-function unmodelledRuns(built: BuiltSystem, reader: ModelReader): string[] {
+export function unmodelledRuns(built: BuiltSystem, reader: ModelReader): string[] {
   return built.sites
     .filter((site) => site.havoc !== undefined && reader.bool(site.selector))
     .map((site) => `${site.name} at input ${site.index} (${site.havoc})`);
 }
 
-function readCounterexample(
+export function readCounterexample(
   tx: SymbolicTx,
   built: BuiltSystem,
   universe: SystemUniverse,

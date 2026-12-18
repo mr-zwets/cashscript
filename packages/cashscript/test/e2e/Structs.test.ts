@@ -510,13 +510,13 @@ describe('Packed Commitment Structs (e2e)', () => {
     const artifact = compileString(
       `
       struct InnerCfg {
-        int2 minFee;
-        int2 maxFee;
+        int16 minFee;
+        int16 maxFee;
       }
 
       struct OuterState {
         InnerCfg cfg;
-        int4 nonce;
+        int32 nonce;
       }
 
       function bumpState(OuterState state) returns (OuterState) {

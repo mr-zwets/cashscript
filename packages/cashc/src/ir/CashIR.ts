@@ -10,6 +10,7 @@ import {
   SingleLocationData,
   Type,
 } from '@cashscript/utils';
+import type { AstProofObligation } from '../ast/AST.js';
 import { Class, GlobalFunction, TimeOp } from '../ast/Globals.js';
 import { BinaryOperator, NullaryOperator, UnaryOperator } from '../ast/Operator.js';
 
@@ -71,6 +72,7 @@ export interface IRCastNode extends IRNodeBase {
   to: Type;
   isUnsafe: boolean;
   operand: ValueId;
+  proofObligation?: AstProofObligation;
 }
 
 export interface IRSplitNode extends IRNodeBase {

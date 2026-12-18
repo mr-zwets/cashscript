@@ -44,6 +44,8 @@ export interface LoadBearingOptions extends VerifyOptions {
 export interface LoadBearingReport {
   kindsFile: string;
   bound: Bound;
+  /** Declared invariants/properties that already failed or were unproved on the un-ablated baseline system. */
+  baselineUnproved: string[];
   contracts: LoadBearingContractResult[];
   loadBearing: string[];
   redundant: string[];
@@ -99,6 +101,58 @@ export async function verifyLoadBearing(
     .filter((facts) => facts.adversarial)
     .map((facts) => universe.categoryId(facts.name));
   const trackReads = spec.properties.some((property) => property.trigger.kind === 'read');
+  const deciderOpts = {
+    timeoutMs: (options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
+    concurrency: options.concurrency ?? Math.max(1, Math.min(4, os.cpus().length - 1)),
+    refineOnSpuriousSat: requestedMode !== 'full',
+    perCategoryRefinement: requestedMode === 'demand-driven',
+    ...(options.z3 === undefined ? {} : { bin: options.z3 }),
+    ...(options.smtDir === undefined ? {} : { smtDir: options.smtDir }),
+  };
+
+  // Baseline full-system check: never blame an ablated contract as 'load-bearing' for a property that ALREADY fails
+  // (or is unknown/unmodelled) on the intact baseline system!
+  const baselineUnproved: string[] = [];
+  const baselineReasons = new Map<string, string>();
+  const baselineBuilt = buildSystem(z3, {
+    nInputs: bound.inputs,
+    nOutputs: bound.outputs,
+    categories: [...universe.categories.values()],
+    adversarialCategories,
+    contracts,
+    trackReads,
+    matchMode: initialMatchMode,
+    ...(options.walksOutputs === undefined ? {} : { walksOutputs: options.walksOutputs }),
+    ...(options.maxLoopIterations === undefined ? {} : { maxLoopIterations: options.maxLoopIterations }),
+    ...(options.maxPathsPerFunction === undefined ? {} : { maxPathsPerFunction: options.maxPathsPerFunction }),
+  });
+  assertExpectedCutSites(baselineBuilt.cutSites, options.expectedCutSites);
+  if (activeTargets.length > 0) {
+    const baselineSolver = makeZ3Decider(z3, baselineBuilt, spec, kinds, universe, deciderOpts);
+    try {
+      for (const target of activeTargets) {
+        const outcome = await baselineSolver.decider.decide({
+          kind: target.kind,
+          target: target.id,
+          hypotheses: allHypotheses,
+        });
+        if (outcome.verdict !== 'unsat') {
+          baselineUnproved.push(target.id);
+          const detail =
+            outcome.verdict === 'sat'
+              ? outcome.unmodelledRuns.length > 0
+                ? `relies on unmodelled function(s): ${outcome.unmodelledRuns.join('; ')}`
+                : 'counterexample exists on baseline system'
+              : outcome.reason;
+          baselineReasons.set(target.id, `${target.id} (baseline: ${detail})`);
+        }
+      }
+    } finally {
+      await baselineSolver.close();
+    }
+  }
+  const baselineUnprovedSet = new Set(baselineUnproved);
+  const provedTargets = activeTargets.filter((t) => !baselineUnprovedSet.has(t.id));
 
   const results: LoadBearingContractResult[] = [];
   for (const contract of kinds.contracts.values()) {
@@ -108,6 +162,17 @@ export async function verifyLoadBearing(
     }
 
     const cStarted = Date.now();
+    if (provedTargets.length === 0 && baselineUnproved.length > 0) {
+      results.push({
+        contract: contract.name,
+        status: 'unknown',
+        brokenProperties: [],
+        reason: `baseline did not prove any target property: ${baselineUnproved.map((id) => baselineReasons.get(id) ?? id).join('; ')}`,
+        ms: Date.now() - cStarted,
+      });
+      continue;
+    }
+
     const built = buildSystem(z3, {
       nInputs: bound.inputs,
       nOutputs: bound.outputs,
@@ -122,21 +187,14 @@ export async function verifyLoadBearing(
       ...(options.maxPathsPerFunction === undefined ? {} : { maxPathsPerFunction: options.maxPathsPerFunction }),
     });
     assertExpectedCutSites(built.cutSites, options.expectedCutSites);
-    const { decider, close } = makeZ3Decider(z3, built, spec, kinds, universe, {
-      timeoutMs: (options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
-      concurrency: options.concurrency ?? Math.max(1, Math.min(4, os.cpus().length - 1)),
-      refineOnSpuriousSat: requestedMode !== 'full',
-      perCategoryRefinement: requestedMode === 'demand-driven',
-      ...(options.z3 === undefined ? {} : { bin: options.z3 }),
-      ...(options.smtDir === undefined ? {} : { smtDir: options.smtDir }),
-    });
+    const { decider, close } = makeZ3Decider(z3, built, spec, kinds, universe, deciderOpts);
 
     const brokenProperties: string[] = [];
     const unknownReasons: string[] = [];
     let firstCounterexample: Counterexample | undefined;
 
     try {
-      for (const target of activeTargets) {
+      for (const target of provedTargets) {
         const outcome = await decider.decide({
           kind: target.kind,
           target: target.id,
@@ -160,6 +218,12 @@ export async function verifyLoadBearing(
       await close();
     }
 
+    if (brokenProperties.length === 0 && baselineUnproved.length > 0) {
+      for (const id of baselineUnproved) {
+        unknownReasons.push(baselineReasons.get(id) ?? `${id} (unproved on baseline)`);
+      }
+    }
+
     const status: LoadBearingStatus =
       brokenProperties.length > 0 ? 'load-bearing' : unknownReasons.length > 0 ? 'unknown' : 'redundant';
     results.push({
@@ -175,6 +239,7 @@ export async function verifyLoadBearing(
   return {
     kindsFile: kinds.file,
     bound,
+    baselineUnproved,
     contracts: results,
     loadBearing: results.filter((r) => r.status === 'load-bearing').map((r) => r.contract),
     redundant: results.filter((r) => r.status === 'redundant').map((r) => r.contract),

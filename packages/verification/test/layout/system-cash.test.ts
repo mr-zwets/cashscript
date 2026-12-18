@@ -407,4 +407,72 @@ describe('.system.cash layout parser and Feasibility/Conformance', () => {
     expect(() => parseSystemCash(dupCompanion, '/tmp/dup-companion.system.cash')).toThrow(KindsError);
     expect(() => parseSystemCash(dupCompanion, '/tmp/dup-companion.system.cash')).toThrow(/duplicate companion/);
   });
+
+  it.skipIf(!Z3_BIN)(
+    'refuses to report CONFORMS when a declared state invariant fails inductive verification (UNVERIFIED_ASSUMPTIONS)',
+    async () => {
+      // BrokenHolder declares `holds: sys mutable` (placement:sys) but its bytecode lets anyone steal `sys` to an
+      // attacker output! Meanwhile Consumer assumes `placement:sys` on inputs to conclude input 0 is BrokenHolder.
+      writeCash(
+        'BrokenHolder.cash',
+        `pragma cashscript ^0.14.0;
+        contract BrokenHolder(bytes32 sysCat) {
+          function leak() {
+            require(tx.inputs[this.activeInputIndex].tokenCategory == sysCat + 0x01);
+            require(tx.outputs[0].value >= 546);
+          }
+        }`,
+      );
+      writeCash(
+        'ConsumerOfBroken.cash',
+        `pragma cashscript ^0.14.0;
+        contract ConsumerOfBroken(bytes32 sysCat) {
+          function use() {
+            require(this.activeInputIndex == 1);
+            require(tx.inputs.length == 2);
+            require(tx.outputs.length == 1);
+            require(tx.inputs[0].tokenCategory == sysCat + 0x01);
+            require(tx.outputs[0].value >= 546);
+          }
+        }`,
+      );
+
+      const brokenInvManifest = `
+        system BrokenInvSys {
+          token sys { closed: true; fungibleSupply: false; }
+          contract BrokenHolder from "./BrokenHolder.cash" {
+            holds: sys mutable;
+            wire { sysCat: category(sys); }
+          }
+          contract ConsumerOfBroken from "./ConsumerOfBroken.cash" {
+            wire { sysCat: category(sys); }
+          }
+          transaction UseHolder {
+            anchor: ConsumerOfBroken.use;
+            inputs: [0: BrokenHolder, 1: ConsumerOfBroken.use];
+            outputs: [0: any];
+          }
+        }
+      `;
+      const parsed = parseSystemCash(brokenInvManifest, path.join(tmpDir, 'broken-inv.system.cash'));
+
+      // Default (sound): inductively checks placement:sys, sees it fails, and blocks CONFORMS!
+      const report = await checkSystemCashLayouts(parsed, { inputs: 2, outputs: 2, z3: Z3_BIN });
+      expect(report.unverifiedInvariants).toContain('placement:sys');
+      expect(report.layouts[0].feasibility.status).toBe('FEASIBLE');
+      expect(report.layouts[0].conformance.status).toBe('UNVERIFIED_ASSUMPTIONS');
+      expect(report.layouts[0].conformance.reason).toContain('placement:sys');
+
+      // Opt-out check: skipInvariantVerification: true bypasses the gate and assumes placement:sys directly
+      const unchecked = await checkSystemCashLayouts(parsed, {
+        inputs: 2,
+        outputs: 2,
+        z3: Z3_BIN,
+        skipInvariantVerification: true,
+      });
+      expect(unchecked.unverifiedInvariants).toEqual([]);
+      expect(unchecked.layouts[0].conformance.status).toBe('CONFORMS');
+    },
+    30_000,
+  );
 });

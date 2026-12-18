@@ -498,11 +498,12 @@ function immutableOfLength(pattern: TokenPattern, length: number): boolean {
   if (pattern.capability !== 'none') return false;
   const commitment = pattern.commitment;
   if (commitment === undefined) return true;
-  if (commitment.length !== undefined) return commitment.length === length;
-  if (commitment.minLength !== undefined) return commitment.minLength <= length;
-  if (commitment.lengths !== undefined) return commitment.lengths.includes(length);
-  if (commitment.prefix !== undefined) return commitment.prefix.length / 2 <= length;
-  return (commitment.exact?.length ?? 0) / 2 === length;
+  if (commitment.exact !== undefined && commitment.exact.length / 2 !== length) return false;
+  if (commitment.prefix !== undefined && commitment.prefix.length / 2 > length) return false;
+  if (commitment.length !== undefined && commitment.length !== length) return false;
+  if (commitment.minLength !== undefined && commitment.minLength > length) return false;
+  if (commitment.lengths !== undefined && !commitment.lengths.includes(length)) return false;
+  return true;
 }
 
 function holderSources(kinds: SystemKinds, categoryName: string): string[] {
@@ -533,17 +534,12 @@ export function toPattern(shape: TokenShape): TokenPattern {
 export function describePattern(pattern: TokenPattern): string {
   const capability = pattern.capability === 'none' ? 'immutable' : pattern.capability;
   const commitment = pattern.commitment;
-  const detail =
-    commitment === undefined
-      ? ''
-      : commitment.exact !== undefined
-        ? ` ${commitment.exact || 'empty'}`
-        : commitment.prefix !== undefined
-          ? ` ${commitment.prefix}..`
-          : commitment.minLength !== undefined
-            ? ` len >= ${commitment.minLength}`
-            : commitment.lengths !== undefined
-              ? ` len in (${commitment.lengths.join(', ')})`
-              : ` len ${commitment.length}`;
-  return `${pattern.category} ${capability}${detail}`;
+  if (commitment === undefined) return `${pattern.category} ${capability}`;
+  if (commitment.exact !== undefined) return `${pattern.category} ${capability} ${commitment.exact || 'empty'}`;
+  const details: string[] = [];
+  if (commitment.prefix !== undefined) details.push(`${commitment.prefix}..`);
+  if (commitment.length !== undefined) details.push(`len ${commitment.length}`);
+  if (commitment.minLength !== undefined) details.push(`len >= ${commitment.minLength}`);
+  if (commitment.lengths !== undefined) details.push(`len in (${commitment.lengths.join(', ')})`);
+  return `${pattern.category} ${capability}${details.length > 0 ? ` ${details.join(' ')}` : ''}`;
 }

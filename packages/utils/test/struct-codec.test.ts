@@ -294,16 +294,16 @@ describe('createStructCodec', () => {
     });
   });
 
-  describe('fixed-width signed integer fields (int1..int8)', () => {
+  describe('fixed-width signed integer fields (int8..int64)', () => {
     const intWidthsSchema: ArtifactStruct = {
       name: 'SignedRecord',
       fields: [
         { name: 'tag', type: 'bytes1', size: 1, offset: 0 },
-        { name: 'i1', type: 'int1', size: 1, offset: 1 },
-        { name: 'i2', type: 'int2', size: 2, offset: 2 },
-        { name: 'i4', type: 'int4', size: 4, offset: 4 },
-        { name: 'i6', type: 'int6', size: 6, offset: 8 },
-        { name: 'i8', type: 'int8', size: 8, offset: 14 },
+        { name: 'i1', type: 'int8', size: 1, offset: 1 },
+        { name: 'i2', type: 'int16', size: 2, offset: 2 },
+        { name: 'i4', type: 'int32', size: 4, offset: 4 },
+        { name: 'i6', type: 'int48', size: 6, offset: 8 },
+        { name: 'i8', type: 'int64', size: 8, offset: 14 },
       ],
       fixedSize: 22,
       hasDynamicTail: false,
@@ -353,7 +353,7 @@ describe('createStructCodec', () => {
         i8: min8,
       });
 
-      // Negative zero (int1: 0x80, int4: 0x00000080) decodes cleanly to 0n (matching OP_BIN2NUM)
+      // Negative zero (int8: 0x80, int32: 0x00000080) decodes cleanly to 0n (matching OP_BIN2NUM)
       const negZeroPacked = hexToBin('01800000000000800000000000000000000000000000');
       const decodedNegZero = codec.decode(negZeroPacked);
       expect(decodedNegZero.i1).toBe(0n);
@@ -362,23 +362,23 @@ describe('createStructCodec', () => {
 
     it('rejects overflow values and non-bigint inputs clearly', () => {
       const base = { tag: '01', i1: 0n, i2: 0n, i4: 0n, i6: 0n, i8: 0n };
-      expect(() => codec.encode({ ...base, i1: 128n })).toThrow(/overflows 'int1'/);
-      expect(() => codec.encode({ ...base, i1: -128n })).toThrow(/overflows 'int1'/);
-      expect(() => codec.encode({ ...base, i2: 32768n })).toThrow(/overflows 'int2'/);
-      expect(() => codec.encode({ ...base, i8: 1n << 63n })).toThrow(/overflows 'int8'/);
-      expect(() => codec.encode({ ...base, i8: -(1n << 63n) })).toThrow(/overflows 'int8'/);
-      expect(() => codec.encode({ ...base, i4: '00000000' })).toThrow(/expected bigint for 'int4'/);
+      expect(() => codec.encode({ ...base, i1: 128n })).toThrow(/overflows 'int8'/);
+      expect(() => codec.encode({ ...base, i1: -128n })).toThrow(/overflows 'int8'/);
+      expect(() => codec.encode({ ...base, i2: 32768n })).toThrow(/overflows 'int16'/);
+      expect(() => codec.encode({ ...base, i8: 1n << 63n })).toThrow(/overflows 'int64'/);
+      expect(() => codec.encode({ ...base, i8: -(1n << 63n) })).toThrow(/overflows 'int64'/);
+      expect(() => codec.encode({ ...base, i4: '00000000' })).toThrow(/expected bigint for 'int32'/);
     });
 
     it('validates intN schema size matches type width', () => {
       expect(() =>
         createStructCodec({
           name: 'BadIntWidth',
-          fields: [{ name: 'n', type: 'int4', size: 8, offset: 0 }],
+          fields: [{ name: 'n', type: 'int32', size: 8, offset: 0 }],
           fixedSize: 8,
           hasDynamicTail: false,
         }),
-      ).toThrow(/type 'int4' must have size 4, got 8/);
+      ).toThrow(/type 'int32' must have size 4, got 8/);
     });
   });
 
@@ -386,8 +386,8 @@ describe('createStructCodec', () => {
     const innerSchema: ArtifactStruct = {
       name: 'RateCfg',
       fields: [
-        { name: 'minRate', type: 'int2', size: 2, offset: 0 },
-        { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+        { name: 'minRate', type: 'int16', size: 2, offset: 0 },
+        { name: 'maxRate', type: 'int16', size: 2, offset: 2 },
         { name: 'flag', type: 'bytes1', size: 1, offset: 4 },
       ],
       fixedSize: 5,
@@ -398,7 +398,7 @@ describe('createStructCodec', () => {
       name: 'VaultHeader',
       fields: [
         { name: 'cfg', type: 'bytes5', struct: 'RateCfg', size: 5, offset: 0 },
-        { name: 'debt', type: 'int6', size: 6, offset: 5 },
+        { name: 'debt', type: 'int48', size: 6, offset: 5 },
       ],
       fixedSize: 11,
       hasDynamicTail: false,
@@ -417,7 +417,7 @@ describe('createStructCodec', () => {
     const dynamicOuterSchema: ArtifactStruct = {
       name: 'Envelope',
       fields: [
-        { name: 'seq', type: 'int4', size: 4, offset: 0 },
+        { name: 'seq', type: 'int32', size: 4, offset: 0 },
         { name: 'body', type: 'bytes', struct: 'TaggedBody', offset: 4 },
       ],
       fixedSize: 5,
@@ -495,7 +495,7 @@ describe('createStructCodec', () => {
       const dynamicTailFixedInner: ArtifactStruct = {
         name: 'BadDynamicTail',
         fields: [
-          { name: 'seq', type: 'int4', size: 4, offset: 0 },
+          { name: 'seq', type: 'int32', size: 4, offset: 0 },
           { name: 'cfg', type: 'bytes', struct: 'RateCfg', offset: 4 },
         ],
         fixedSize: 9,
@@ -509,7 +509,7 @@ describe('createStructCodec', () => {
         name: 'BadFixedField',
         fields: [
           { name: 'body', type: 'bytes1', struct: 'TaggedBody', size: 1, offset: 0 },
-          { name: 'seq', type: 'int4', size: 4, offset: 1 },
+          { name: 'seq', type: 'int32', size: 4, offset: 1 },
         ],
         fixedSize: 5,
         hasDynamicTail: false,
@@ -525,8 +525,8 @@ describe('createStructCodec', () => {
       const rateSchema = {
         name: 'RateCfg',
         fields: [
-          { name: 'minRate', type: 'int2', size: 2, offset: 0 },
-          { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+          { name: 'minRate', type: 'int16', size: 2, offset: 0 },
+          { name: 'maxRate', type: 'int16', size: 2, offset: 2 },
           { name: 'flag', type: 'bytes1', size: 1, offset: 4 },
         ],
         fixedSize: 5,
@@ -537,7 +537,7 @@ describe('createStructCodec', () => {
         name: 'VaultHeader',
         fields: [
           { name: 'cfg', type: 'bytes5', struct: 'RateCfg', size: 5, offset: 0 },
-          { name: 'debt', type: 'int6', size: 6, offset: 5 },
+          { name: 'debt', type: 'int48', size: 6, offset: 5 },
         ],
         fixedSize: 11,
         hasDynamicTail: false,
@@ -603,7 +603,7 @@ describe('createStructCodec', () => {
       expect(binToHex(explicitId)).toBe('01');
 
       if (false as boolean) {
-        // @ts-expect-error int2 field requires bigint, not string
+        // @ts-expect-error int16 field requires bigint, not string
         rateCodec.encode({ minRate: '0500', maxRate: 10n, flag: '01' });
         // @ts-expect-error missing required field
         rateCodec.encode({ minRate: 5n, maxRate: 10n });
@@ -624,19 +624,19 @@ describe('createStructCodec', () => {
     });
   });
 
-  describe('unsigned fixed-width integer fields (uint1..uint8), StructCodecError, and strictHex', () => {
+  describe('unsigned fixed-width integer fields (uint8..uint64), StructCodecError, and strictHex', () => {
     const uintSchema = {
       name: 'TimestampHeader',
       fields: [
-        { name: 'version', type: 'uint1', size: 1, offset: 0 },
-        { name: 'timestamp', type: 'uint4', size: 4, offset: 1 },
-        { name: 'nonce', type: 'uint8', size: 8, offset: 5 },
+        { name: 'version', type: 'uint8', size: 1, offset: 0 },
+        { name: 'timestamp', type: 'uint32', size: 4, offset: 1 },
+        { name: 'nonce', type: 'uint64', size: 8, offset: 5 },
       ],
       fixedSize: 13,
       hasDynamicTail: false,
     } as const;
 
-    it('round-trips uint1..uint8 values including Y2038 timestamp 0xffffffffn and uint64 max with static bigint inference', () => {
+    it('round-trips uint8..uint64 values including Y2038 timestamp 0xffffffffn and uint64 max with static bigint inference', () => {
       const codec = createStructCodec(uintSchema);
       const packed = codec.encode({
         version: 0x80n,
@@ -657,7 +657,7 @@ describe('createStructCodec', () => {
       expect(codec.decode(zeroPacked)).toEqual({ version: 0n, timestamp: 0n, nonce: 0n });
 
       if (false as boolean) {
-        // @ts-expect-error uint4 field requires bigint, not hex string
+        // @ts-expect-error uint32 field requires bigint, not hex string
         codec.encode({ version: 1n, timestamp: 'ffffffff', nonce: 0n });
       }
     });
@@ -682,7 +682,7 @@ describe('createStructCodec', () => {
       expect(() =>
         createStructCodec({
           name: 'BadUintWidth',
-          fields: [{ name: 'ts', type: 'uint4', size: 8, offset: 0 }],
+          fields: [{ name: 'ts', type: 'uint32', size: 8, offset: 0 }],
           fixedSize: 8,
           hasDynamicTail: false,
         }),

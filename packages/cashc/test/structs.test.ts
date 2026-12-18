@@ -20,6 +20,7 @@ import {
   type Transaction,
 } from '@bitauth/libauth';
 import { asmToScript, calculateBytesize, formatArtifact, Op, scriptToBytecode } from '@cashscript/utils';
+import { stripArtifact } from '../src/artifact/Artifact.js';
 import {
   AssignTypeError,
   CastTypeError,
@@ -928,8 +929,8 @@ contract Test() {
     });
   });
 
-  describe('unsafe_StructName escape hatch', () => {
-    it('lowers unsafe_StructName with zero OP_SIZE checks for both fixed-size and dynamic-tail structs', () => {
+  describe('StructName.unsafe escape hatch', () => {
+    it('lowers StructName.unsafe with zero OP_SIZE checks for both fixed-size and dynamic-tail structs', () => {
       const fixedUnsafe = compileString(`
         struct LoanState {
           byte id;
@@ -939,7 +940,7 @@ contract Test() {
 
         contract Test() {
           function spend() {
-            LoanState { id, debt } = unsafe_LoanState(tx.inputs[0].nftCommitment);
+            LoanState { id, debt } = LoanState.unsafe(tx.inputs[0].nftCommitment);
             require(id == 0x01);
             require(int(debt) > 0);
           }
@@ -969,7 +970,7 @@ contract Test() {
 
         contract Test() {
           function spend() {
-            Packet { kind, payload } = unsafe_Packet(tx.inputs[0].nftCommitment);
+            Packet { kind, payload } = Packet.unsafe(tx.inputs[0].nftCommitment);
             require(kind == 0xaa);
             require(payload.length > 0);
           }
@@ -992,18 +993,18 @@ contract Test() {
       expect(countOp(dynamicUnsafe.bytecode, 'OP_SIZE')).toBe(1);
     });
 
-    it('accepts bytes, bytesN, and other structs, works in loop headers, and respects user function shadowing', () => {
+    it('accepts bytes, bytesN, and other structs, works in loop headers, and rejects legacy unsafe_StructName alias', () => {
       const valid = compileString(`
         struct BoxA { bytes4 x; bytes4 y; }
         struct BoxB { bytes8 raw; }
 
         contract Test() {
           function spend(bytes dyn, bytes8 fixed, BoxB other) {
-            BoxA a1 = unsafe_BoxA(dyn);
-            BoxA a2 = unsafe_BoxA(fixed);
-            BoxA a3 = unsafe_BoxA(other);
+            BoxA a1 = BoxA.unsafe(dyn);
+            BoxA a2 = BoxA.unsafe(fixed);
+            BoxA a3 = BoxA.unsafe(other);
             int i = 0;
-            while (i < 1 && unsafe_BoxA(dyn).x == a1.x) {
+            while (i < 1 && BoxA.unsafe(dyn).x == a1.x) {
               i++;
             }
             require(a1.x == a2.x);
@@ -1013,7 +1014,7 @@ contract Test() {
       `);
       expect(valid.bytecode.length).toBeGreaterThan(0);
 
-      // Regular function named `unsafe_BoxA` takes precedence over the escape hatch
+      // Regular function named `unsafe_BoxA` is just a normal function; legacy `unsafe_BoxA` alias is removed
       const shadowed = compileString(`
         struct BoxA { bytes4 x; }
 
@@ -1029,13 +1030,25 @@ contract Test() {
       `);
       expect(shadowed.bytecode.length).toBeGreaterThan(0);
 
+      expect(() =>
+        compileString(`
+          struct BoxA { bytes4 x; }
+          contract Test() {
+            function spend(bytes raw) {
+              BoxA a = unsafe_BoxA(raw);
+              require(a.x == 0x00000000);
+            }
+          }
+        `),
+      ).toThrow(UndefinedReferenceError);
+
       // Rejects non-bytes arguments and wrong arity
       expect(() =>
         compileString(`
           struct BoxA { bytes4 x; }
           contract Test() {
             function spend(int n) {
-              BoxA a = unsafe_BoxA(n);
+              BoxA a = BoxA.unsafe(n);
               require(a.x == 0x00000000);
             }
           }
@@ -1047,7 +1060,7 @@ contract Test() {
           struct BoxA { bytes4 x; }
           contract Test() {
             function spend(bytes a, bytes b) {
-              BoxA x = unsafe_BoxA(a, b);
+              BoxA x = BoxA.unsafe(a, b);
               require(x.x == 0x00000000);
             }
           }
@@ -1058,7 +1071,7 @@ contract Test() {
         compileString(`
           contract Test() {
             function spend(bytes raw) {
-              bytes x = unsafe_MissingStruct(raw);
+              bytes x = MissingStruct.unsafe(raw);
               require(x.length == 0);
             }
           }
@@ -1217,18 +1230,18 @@ contract Test() {
     });
   });
 
-  describe('Fixed-width signed integer struct fields (int1..int8)', () => {
-    it('emits identical bytecode to manual int()/toPaddedBytes() and emits intN artifact metadata', () => {
+  describe('Fixed-width signed integer struct fields (int8..int64)', () => {
+    it('emits identical bytecode to manual int()/toPaddedBytes() and emits bit-width intN artifact metadata', () => {
       const withIntStruct = compileString(`
         struct LoanState {
           byte id;
-          int6 debt;
-          int1 delta;
+          int48 debt;
+          int8 delta;
         }
 
         contract LoanCovenant() {
           function repay(int payment) {
-            LoanState loan = unsafe_LoanState(tx.inputs[0].nftCommitment);
+            LoanState loan = LoanState.unsafe(tx.inputs[0].nftCommitment);
             int nextDebt = loan.debt - payment + loan.delta;
             require(nextDebt >= 0);
             LoanState updated = loan.with({ debt: nextDebt });
@@ -1255,8 +1268,8 @@ contract Test() {
           name: 'LoanState',
           fields: [
             { name: 'id', type: 'bytes1', size: 1, offset: 0 },
-            { name: 'debt', type: 'int6', size: 6, offset: 1 },
-            { name: 'delta', type: 'int1', size: 1, offset: 7 },
+            { name: 'debt', type: 'int48', size: 6, offset: 1 },
+            { name: 'delta', type: 'int8', size: 1, offset: 7 },
           ],
           fixedSize: 8,
           hasDynamicTail: false,
@@ -1264,17 +1277,17 @@ contract Test() {
       ]);
     });
 
-    it('supports all int1..int8 widths across literals, field reads, .with(), and destructuring (stock & CashIR v2)', () => {
+    it('supports all int8..int64 widths across literals, field reads, .with(), and destructuring (stock & CashIR v2)', () => {
       const source = `
         struct AllWidths {
-          int1 a;
-          int2 b;
-          int3 c;
-          int4 d;
-          int5 e;
-          int6 f;
-          int7 g;
-          int8 h;
+          int8 a;
+          int16 b;
+          int24 c;
+          int32 d;
+          int40 e;
+          int48 f;
+          int56 g;
+          int64 h;
         }
 
         contract IntVault() {
@@ -1303,30 +1316,30 @@ contract Test() {
 
       expect(stock.structs?.[0].fixedSize).toBe(36);
       expect(stock.structs?.[0].fields.map((f) => `${f.type}@${f.offset}`)).toEqual([
-        'int1@0',
-        'int2@1',
-        'int3@3',
-        'int4@6',
-        'int5@10',
-        'int6@15',
-        'int7@21',
-        'int8@28',
+        'int8@0',
+        'int16@1',
+        'int24@3',
+        'int32@6',
+        'int40@10',
+        'int48@15',
+        'int56@21',
+        'int64@28',
       ]);
       expect(ir.structs).toEqual(stock.structs);
     });
 
-    it('rejects int1..int8 outside structs, invalid widths (int0/int9), struct named int4, and bytes assigned to intN fields', () => {
+    it('rejects int8..int64 outside structs, invalid widths (int0/int4/int128), struct named int32, and bytes assigned to intN fields', () => {
       expect(() =>
         compileString(`
           contract Test() {
-            function spend(int8 x) {
+            function spend(int64 x) {
               require(x > 0);
             }
           }
         `),
       ).toThrow(UndefinedReferenceError);
 
-      for (const badWidth of ['int0', 'int9', 'int16']) {
+      for (const badWidth of ['int0', 'int1', 'int4', 'int9', 'int72', 'int128', 'uint1', 'uint4', 'uint128']) {
         expect(() =>
           compileString(`
             struct Bad { ${badWidth} x; }
@@ -1337,14 +1350,14 @@ contract Test() {
 
       expect(() =>
         compileString(`
-          struct int4 { bytes4 x; }
+          struct int32 { bytes4 x; }
           contract Test() { function spend() { require(true); } }
         `),
       ).toThrow(InvalidStructDefinitionError);
 
       expect(() =>
         compileString(`
-          struct Box { int4 x; }
+          struct Box { int32 x; }
           contract Test() {
             function spend(bytes4 raw) {
               Box b = Box({ x: raw });
@@ -1389,7 +1402,7 @@ contract Test() {
       expect(ir.structs?.map((s) => s.name)).toEqual(['UsedStruct']);
     });
 
-    it('retains imported structs referenced only inside a contract body via destructuring or unsafe_StructName', () => {
+    it('retains imported structs referenced only inside a contract body via destructuring or StructName.unsafe', () => {
       const files = {
         './types.cash': `
           struct BodyDestructured { byte a; bytes3 b; }
@@ -1404,7 +1417,7 @@ contract Test() {
           contract C() {
             function spend(bytes raw) {
               BodyDestructured { a } = raw;
-              BodyUnsafe u = unsafe_BodyUnsafe(raw);
+              BodyUnsafe u = BodyUnsafe.unsafe(raw);
               require(a == u.a);
             }
           }
@@ -1416,7 +1429,7 @@ contract Test() {
     });
   });
 
-  describe('StructName.unsafe(expr) syntax & uint1..uint8 unsigned fixed-width fields', () => {
+  describe('StructName.unsafe(expr), uint8..uint64, Unlock 1 elision, and #548 proofObligations', () => {
     const vm = createVirtualMachineBch2026(true);
 
     function evalContractLive(bytecodeAsm: string, args: Uint8Array[], ctorArgs: Uint8Array[] = []): boolean {
@@ -1443,7 +1456,7 @@ contract Test() {
     it('supports StructName.unsafe(expr), chained Extended.unsafe(expr).base, and keeps `unsafe` usable as an identifier', () => {
       const source = `
         struct BaseState {
-          uint4 timestamp;
+          uint32 timestamp;
           bytes4 tag;
         }
         struct ExtendedState {
@@ -1496,14 +1509,14 @@ contract Test() {
       ).toThrow(InvalidStructOperationError);
     });
 
-    it('reads, writes, destructures, and bounds-checks uint1..uint8 fields live on BCH-2026 VM (Y2038 uint4 + full uint8)', () => {
-      const uint4Src = `
+    it('reads, writes, destructures, and bounds-checks uint8..uint64 fields live on BCH-2026 VM (Y2038 uint32 + full uint64)', () => {
+      const uint32Src = `
         struct TimestampRecord {
-          uint1 version;
-          uint4 timestamp;
+          uint8 version;
+          uint32 timestamp;
           bytes2 tag;
         }
-        contract Uint4Test() {
+        contract Uint32Test() {
           function checkRoundTrip(bytes7 raw, int expectedTs, int newTs, bytes7 expectedUpdated) {
             TimestampRecord r = TimestampRecord(raw);
             TimestampRecord { version, timestamp } = r;
@@ -1516,20 +1529,20 @@ contract Test() {
           }
         }
       `;
-      const stock4 = compileString(uint4Src);
-      const ir4 = compileStringWithIR(uint4Src).artifact;
-      expect(stock4.structs![0].fields).toEqual([
-        { name: 'version', type: 'uint1', size: 1, offset: 0 },
-        { name: 'timestamp', type: 'uint4', size: 4, offset: 1 },
+      const stock32 = compileString(uint32Src);
+      const ir32 = compileStringWithIR(uint32Src).artifact;
+      expect(stock32.structs![0].fields).toEqual([
+        { name: 'version', type: 'uint8', size: 1, offset: 0 },
+        { name: 'timestamp', type: 'uint32', size: 4, offset: 1 },
         { name: 'tag', type: 'bytes2', size: 2, offset: 5 },
       ]);
-      expect(ir4.structs).toEqual(stock4.structs);
+      expect(ir32.structs).toEqual(stock32.structs);
 
       // Y2038 boundary: 0x80000000 = 2147483648n (LE: 00000080) -> updated to 0xffffffff = 4294967295n (LE: ffffffff)
-      // Also test version = 0xff = 255n (high bit set in uint1!)
+      // Also test version = 0xff = 255n (high bit set in uint8!)
       const rawY2038 = hexToBin('ff00000080cafe');
       const expectedMax = hexToBin('ffffffffffcafe');
-      for (const art of [stock4, ir4]) {
+      for (const art of [stock32, ir32]) {
         expect(
           evalContractLive(art.bytecode, [
             rawY2038,
@@ -1557,12 +1570,12 @@ contract Test() {
         ).toBe(false);
       }
 
-      // Full uint8 range [0, 2^64 - 1]
-      const uint8Src = `
+      // Full uint64 range [0, 2^64 - 1]
+      const uint64Src = `
         struct Counter64 {
-          uint8 value;
+          uint64 value;
         }
-        contract Uint8Test() {
+        contract Uint64Test() {
           function check(bytes8 raw, int expected, int nextVal, bytes8 expectedNext) {
             Counter64 c = Counter64(raw);
             require(c.value == expected);
@@ -1571,15 +1584,15 @@ contract Test() {
           }
         }
       `;
-      const stock8 = compileString(uint8Src);
-      const ir8 = compileStringWithIR(uint8Src).artifact;
-      expect(stock8.structs![0].fields).toEqual([{ name: 'value', type: 'uint8', size: 8, offset: 0 }]);
+      const stock64 = compileString(uint64Src);
+      const ir64 = compileStringWithIR(uint64Src).artifact;
+      expect(stock64.structs![0].fields).toEqual([{ name: 'value', type: 'uint64', size: 8, offset: 0 }]);
 
       const u64Max = (1n << 64n) - 1n; // 18446744073709551615n
       const u64MaxBytes = hexToBin('ffffffffffffffff');
       const u64HighBit = 1n << 63n;
       const u64HighBitBytes = hexToBin('0000000000000080');
-      for (const art of [stock8, ir8]) {
+      for (const art of [stock64, ir64]) {
         expect(
           evalContractLive(art.bytecode, [
             u64HighBitBytes,
@@ -1607,17 +1620,17 @@ contract Test() {
         ).toBe(false);
       }
 
-      // Reserved struct name `uint4` rejected, and uintN write inside loop header rejected
+      // Reserved struct name `uint32` rejected, and uintN write inside loop header rejected
       expect(() =>
         compileString(`
-          struct uint4 { bytes4 x; }
+          struct uint32 { bytes4 x; }
           contract Bad() { function f() { require(true); } }
         `),
       ).toThrow(InvalidStructDefinitionError);
 
       expect(() =>
         compileString(`
-          struct S { uint4 ts; }
+          struct S { uint32 ts; }
           contract BadLoop() {
             function f(int n) {
               int i = 0;
@@ -1629,6 +1642,221 @@ contract Test() {
           }
         `),
       ).toThrow(InvalidStructOperationError);
+    });
+
+    it('elides redundant OP_SIZE on dynamic-tail destructuring reaching fixedSize while keeping guard for partial destructuring (Unlock 1)', () => {
+      const reachingTailSrc = `
+        struct Packet {
+          byte kind;
+          bytes4 seq;
+          bytes payload;
+        }
+        contract ReachTail() {
+          function spend(bytes raw) {
+            Packet { kind, payload } = raw;
+            require(kind == 0x01);
+            require(payload == 0xaa || payload == 0x);
+          }
+        }
+      `;
+      const reachLastFixedSrc = `
+        struct Packet {
+          byte kind;
+          bytes4 seq;
+          bytes payload;
+        }
+        contract ReachLastFixed() {
+          function spend(bytes raw) {
+            Packet { kind, seq } = raw;
+            require(kind == 0x01);
+            require(seq == 0x11223344);
+          }
+        }
+      `;
+      const partialEarlySrc = `
+        struct Packet {
+          byte kind;
+          bytes4 seq;
+          bytes payload;
+        }
+        contract PartialEarly() {
+          function spend(bytes raw) {
+            Packet { kind } = raw;
+            require(kind == 0x01);
+          }
+        }
+      `;
+
+      for (const compile of [(src: string) => compileString(src), (src: string) => compileStringWithIR(src).artifact]) {
+        const reachTail = compile(reachingTailSrc);
+        expect(countOp(reachTail.bytecode, 'OP_SIZE')).toBe(0);
+        // Accepts 5 bytes (empty payload) and 6 bytes, rejects 4-byte input via OP_SPLIT!
+        expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344aa')])).toBe(true);
+        expect(evalContractLive(reachTail.bytecode, [hexToBin('01112233')])).toBe(false);
+
+        const reachFixed = compile(reachLastFixedSrc);
+        expect(countOp(reachFixed.bytecode, 'OP_SIZE')).toBe(0);
+        expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344ff')])).toBe(true);
+        expect(evalContractLive(reachFixed.bytecode, [hexToBin('01112233')])).toBe(false);
+
+        const partial = compile(partialEarlySrc);
+        // Partial destructuring stopping at offset 1 (< fixedSize 5) MUST keep OP_SIZE guard!
+        expect(countOp(partial.bytecode, 'OP_SIZE')).toBe(1);
+        expect(evalContractLive(partial.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(partial.bytecode, [hexToBin('01112233')])).toBe(false);
+      }
+    });
+
+    it('emits IP-anchored artifact.debug.proofObligations for unsafe casts (Stock & CashIR, frames, and stripped cleanly)', () => {
+      const source = [
+        'pragma cashscript ^0.14.0;',
+        'struct FixedRec {',
+        '  byte kind;',
+        '  bytes4 val;',
+        '}',
+        'struct DynRec {',
+        '  bytes3 hdr;',
+        '  bytes body;',
+        '}',
+        'contract ProofObligationTest(bytes4 ctorVal) {',
+        '  function spend(bytes rawFixed, bytes rawDyn, bytes5 alreadyExact) {',
+        '    FixedRec f = FixedRec.unsafe(rawFixed);',
+        '    DynRec d = DynRec.unsafe(rawDyn);',
+        '    FixedRec exact = FixedRec.unsafe(alreadyExact);',
+        '    require(f.val == ctorVal);',
+        '    require(d.hdr == 0x010203);',
+        '    require(exact.val == ctorVal);',
+        '  }',
+        '}',
+      ].join('\n');
+
+      for (const art of [compileString(source), compileStringWithIR(source).artifact]) {
+        const obs = art.debug?.proofObligations;
+        expect(obs).toBeDefined();
+        // `FixedRec.unsafe(alreadyExact)` is statically proven bytes5 === 5 -> emits NO proof obligation!
+        expect(obs).toHaveLength(2);
+        const fixedOb = obs!.find((o) => o.struct === 'FixedRec')!;
+        const dynOb = obs!.find((o) => o.struct === 'DynRec')!;
+        expect(fixedOb).toMatchObject({
+          struct: 'FixedRec',
+          kind: 'exactLength',
+          bytes: 5,
+          line: 12,
+        });
+        expect(fixedOb.stackIndex).toBeGreaterThanOrEqual(0);
+        expect(fixedOb.ip).toBeGreaterThanOrEqual(art.constructorInputs.length);
+        expect(fixedOb.ip).toBeLessThanOrEqual(asmToScript(art.bytecode).length + art.constructorInputs.length);
+
+        expect(dynOb).toMatchObject({
+          struct: 'DynRec',
+          kind: 'minLength',
+          bytes: 3,
+          line: 13,
+        });
+        expect(dynOb.stackIndex).toBeGreaterThanOrEqual(0);
+        expect(dynOb.ip).toBeGreaterThanOrEqual(art.constructorInputs.length);
+        expect(dynOb.ip).toBeLessThanOrEqual(asmToScript(art.bytecode).length + art.constructorInputs.length);
+
+        // Top-level artifact NEVER carries proofObligations, and stripArtifact drops debug cleanly
+        expect('proofObligations' in art).toBe(false);
+        const stripped = stripArtifact(structuredClone(art));
+        expect('debug' in stripped).toBe(false);
+        expect('proofObligations' in stripped).toBe(false);
+      }
+
+      // Defined OP_DEFINE helper in an imported file attaches frame-local proofObligations with sourceFile
+      const files = {
+        './helpers.cash': [
+          'struct Pair { bytes4 a; bytes4 b; }',
+          'function checkPair(bytes raw, bytes4 expected) {',
+          '  Pair p = Pair.unsafe(raw);',
+          '  require(p.a == expected);',
+          '  require(p.b == expected);',
+          '}',
+        ].join('\n'),
+      };
+      const importedSrc = [
+        'import "./helpers.cash";',
+        'contract HelperProof() {',
+        '  function spend(bytes r1, bytes r2, bytes4 e) {',
+        '    checkPair(r1, e);',
+        '    checkPair(r2, e);',
+        '    require(r1.length > 0);',
+        '  }',
+        '}',
+      ].join('\n');
+
+      for (const art of [compileString(importedSrc, { files }), compileStringWithIR(importedSrc, { files }).artifact]) {
+        const frame = art.debug?.functions?.find((f) => f.name === 'checkPair');
+        expect(frame).toBeDefined();
+        expect(frame!.proofObligations).toBeDefined();
+        expect(frame!.proofObligations).toHaveLength(1);
+        expect(frame!.proofObligations![0]).toMatchObject({
+          stackIndex: 0,
+          struct: 'Pair',
+          kind: 'exactLength',
+          bytes: 8,
+          sourceFile: 'helpers.cash',
+          line: 3,
+        });
+      }
+    });
+
+    it('updates proofObligation stackIndex across OP_SWAP peephole elision and never merges distinct unsafe casts', () => {
+      // `require(expected == S.unsafe(raw))` with param stack [raw, expected]:
+      // OP_SWAP OP_EQUAL -> OP_EQUAL leaves `expected` at stack[0] and `raw` at stack[1],
+      // so the proof obligation MUST anchor at OP_EQUAL with stackIndex === 1 (pointing at `raw`, not `expected`).
+      const swapSrc = [
+        'struct S { bytes4 x; }',
+        'contract SwapProof() {',
+        '  function spend(bytes raw, bytes4 expected) {',
+        '    require(expected == S.unsafe(raw));',
+        '  }',
+        '}',
+      ].join('\n');
+
+      for (const art of [compileString(swapSrc), compileStringWithIR(swapSrc).artifact]) {
+        const obs = art.debug?.proofObligations;
+        expect(obs).toBeDefined();
+        expect(obs).toHaveLength(1);
+        const ob = obs![0];
+        const ops = asmToScript(art.bytecode);
+        expect(ops[ob.ip]).toBe(Op.OP_EQUAL);
+        expect(ob).toMatchObject({
+          stackIndex: 1,
+          struct: 'S',
+          kind: 'exactLength',
+          bytes: 4,
+          line: 4,
+        });
+      }
+
+      // Two distinct same-size unsafe casts on the same raw input MUST both emit their own ProofObligations
+      // (CSE must never collapse A.unsafe(raw) and B.unsafe(raw) into one obligation).
+      const multiCastSrc = [
+        'struct A { bytes4 x; }',
+        'struct B { bytes4 y; }',
+        'contract DualUnsafe() {',
+        '  function spend(bytes raw, bytes4 exp1, bytes4 exp2) {',
+        '    require(A.unsafe(raw).x == exp1);',
+        '    require(B.unsafe(raw).y == exp2);',
+        '  }',
+        '}',
+      ].join('\n');
+
+      for (const art of [compileString(multiCastSrc), compileStringWithIR(multiCastSrc).artifact]) {
+        const obs = art.debug?.proofObligations;
+        expect(obs).toBeDefined();
+        expect(obs).toHaveLength(2);
+        expect(obs!.map((o) => o.struct).sort()).toEqual(['A', 'B']);
+        for (const ob of obs!) {
+          expect(ob.stackIndex).toBeGreaterThanOrEqual(0);
+          expect(ob.kind).toBe('exactLength');
+          expect(ob.bytes).toBe(4);
+        }
+      }
     });
   });
 });

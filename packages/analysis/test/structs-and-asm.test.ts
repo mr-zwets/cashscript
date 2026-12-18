@@ -6,11 +6,11 @@ const summarise = (code: string, options: SummaryOptions = {}): FunctionSummary 
   summarizeString(code, options).functions[0];
 
 describe('packed structs (#27)', () => {
-  it('analyses multi-field struct reading, .with(), destructuring, int4/int8, and covenant checks with 0 notAnalysed', () => {
+  it('analyses multi-field struct reading, .with(), destructuring, int32/int64, and covenant checks with 0 notAnalysed', () => {
     const code = `
       struct VaultState {
-        int4 nonce;
-        int8 balance;
+        int32 nonce;
+        int64 balance;
         bytes20 owner;
       }
 
@@ -75,20 +75,20 @@ describe('packed structs (#27)', () => {
   it('analyses nested structs, dynamic-tail structs, struct literals, and unsafe casts', () => {
     const code = `
       struct Header {
-        int4 version;
+        int32 version;
         bytes4 tag;
       }
 
       struct Envelope {
         Header header;
-        int8 amount;
+        int64 amount;
         bytes memo;
       }
 
       contract Relay() {
         function forward(Envelope extra) {
           require(this.activeInputIndex == 0);
-          Envelope env = unsafe_Envelope(tx.inputs[0].nftCommitment);
+          Envelope env = Envelope.unsafe(tx.inputs[0].nftCommitment);
           require(env.header.version == 1);
           require(env.amount >= 1000);
           Header nextHeader = Header({ version: env.header.version + 1, tag: env.header.tag });
@@ -131,8 +131,8 @@ describe('packed structs (#27)', () => {
   it('analyses struct destructuring on unbounded bytes and enforces length check', () => {
     const code = `
       struct Pair {
-        int4 left;
-        int4 right;
+        int32 left;
+        int32 right;
       }
 
       contract Splitter() {
@@ -159,10 +159,10 @@ describe('packed structs (#27)', () => {
     });
   });
 
-  it('analyses StructName.unsafe(), uint4 Y2038 unsigned read/write, and multi-function struct contracts with 0 notAnalysed', () => {
+  it('analyses StructName.unsafe(), uint32 Y2038 unsigned read/write, and multi-function struct contracts with 0 notAnalysed', () => {
     const code = `
       struct Schedule {
-        uint4 unlockAt;
+        uint32 unlockAt;
         bytes20 beneficiary;
       }
 
@@ -195,7 +195,7 @@ describe('packed structs (#27)', () => {
 
     const [extendFn, claimFn] = summary.functions;
 
-    // extend(): StructName.unsafe() emits no length guard; uint4 write emits a range check and 0 notAnalysed
+    // extend(): StructName.unsafe() emits no length guard; uint32 write emits a range check and 0 notAnalysed
     expect(extendFn.accounting.complete).toBe(true);
     expect(extendFn.accounting.notAnalysed).toBe(0);
     expect(extendFn.notAnalysed).toEqual([]);
@@ -367,7 +367,7 @@ describe('inline asm functions (asmBody)', () => {
   it('handles combined packed structs and pure asm function helpers together', () => {
     const code = `
       struct Counter {
-        int4 step;
+        int32 step;
         bytes20 owner;
       }
 

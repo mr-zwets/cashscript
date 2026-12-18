@@ -52,6 +52,17 @@ export interface ArtifactStruct {
   hasDynamicTail: boolean;
 }
 
+export interface ProofObligation {
+  ip: number;
+  stackIndex: number;
+  struct: string;
+  kind: 'exactLength' | 'minLength';
+  bytes: number;
+  sourceFile?: string;
+  line: number;
+  column: number;
+}
+
 export interface DebugInformation {
   bytecode: string; // unlike `bytecode` property above, this is a hex-encoded binary string
   sourceMap: string; // see documentation for `generateSourceMap`
@@ -61,6 +72,7 @@ export interface DebugInformation {
   functions?: readonly DebugFrame[]; // Debug metadata for each global definition (defined frames first, then inlined ones)
   sources?: { readonly [logicalPath: string]: string }; // every imported file's source code (compileString's `files`)
   inlineRanges?: string; // runs where inlined callables' bodies were emitted (see `generateInlineRanges`)
+  proofObligations?: readonly ProofObligation[]; // IP-anchored unsafe struct cast length obligations for formal verifiers
 }
 
 export interface DebugFrame {
@@ -75,6 +87,7 @@ export interface DebugFrame {
   logs: readonly LogEntry[]; // frame-local log entries
   requires: readonly RequireStatement[]; // frame-local require statements
   inlineRanges?: string; // runs where inlined callables' bodies were emitted within this body (frame-local ips)
+  proofObligations?: readonly ProofObligation[]; // frame-local IP-anchored unsafe struct cast proof obligations
 }
 
 export interface InlineRange {

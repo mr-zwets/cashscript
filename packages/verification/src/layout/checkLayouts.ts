@@ -3,6 +3,7 @@
 //   - Feasibility (`SAT` expected): can an accepted transaction matching the layout succeed?
 //   - Conformance (`UNSAT` expected): does EVERY accepted transaction running the layout's anchor(s) satisfy the layout?
 
+import os from 'node:os';
 import { Capability, NO_CATEGORY, Script, type Utxo } from '../engine/model.js';
 import { GENESIS_BASE } from '../engine/script/capability.js';
 import { buildSystem, type BuiltSystem } from '../engine/script/wholeSystem.js';
@@ -21,6 +22,8 @@ import { generateSpecification, toPattern } from '../kinds/generate.js';
 import { KindsError } from '../kinds/kinds.js';
 import { assumptionHypothesis, encodePredicate, invariantHypothesis } from '../spec/encode.js';
 import { and, category, not, token } from '../spec/spec.js';
+import { compose, type FunctionInfo } from '../verify/compose.js';
+import { makeZ3Decider } from '../verify/decider.js';
 import type { Bound } from '../verify/result.js';
 import { loadContracts, makeUniverse, type SystemUniverse } from '../verify/system.js';
 import { assertExpectedCutSites, checkBound, DEFAULT_TIMEOUT_SECONDS, type VerifyOptions } from '../verify/verify.js';
@@ -33,7 +36,15 @@ import {
 } from './systemCash.js';
 
 export type FeasibilityStatus = 'FEASIBLE' | 'INFEASIBLE' | 'UNKNOWN';
-export type ConformanceStatus = 'CONFORMS' | 'DRIFT' | 'VACUOUS' | 'UNKNOWN' | 'SKIPPED';
+export type ConformanceStatus = 'CONFORMS' | 'DRIFT' | 'VACUOUS' | 'UNVERIFIED_ASSUMPTIONS' | 'UNKNOWN' | 'SKIPPED';
+
+export interface LayoutCheckOptions extends VerifyOptions {
+  /**
+   * Skip inductive verification of the system's declared state invariants before assuming them on inputs.
+   * Defaults to `false` (sound: unverified state invariants prevent reporting `CONFORMS`).
+   */
+  skipInvariantVerification?: boolean;
+}
 
 export interface LayoutTxWitness {
   inputs: Array<{ index: number; lockedBy: string; runs: string[]; category?: string; capability?: string }>;
@@ -60,18 +71,20 @@ export interface SystemLayoutReport {
   system: string;
   file: string;
   bound: Bound;
+  /** Declared state invariants that failed inductive verification (empty when all verified or verification skipped). */
+  unverifiedInvariants: string[];
   layouts: LayoutCheckResult[];
   ms: number;
 }
 
-export async function checkSystemCashFile(filePath: string, options: VerifyOptions = {}): Promise<SystemLayoutReport> {
+export async function checkSystemCashFile(filePath: string, options: LayoutCheckOptions = {}): Promise<SystemLayoutReport> {
   const parsed = readSystemCashFile(filePath);
   return checkSystemCashLayouts(parsed, options);
 }
 
 export async function checkSystemCashLayouts(
   parsed: ParsedSystemCash,
-  options: VerifyOptions = {},
+  options: LayoutCheckOptions = {},
 ): Promise<SystemLayoutReport> {
   const started = Date.now();
   const bound: Bound = checkBound(options);
@@ -96,6 +109,42 @@ export async function checkSystemCashLayouts(
     ...(options.maxPathsPerFunction === undefined ? {} : { maxPathsPerFunction: options.maxPathsPerFunction }),
   });
   assertExpectedCutSites(built.cutSites, options.expectedCutSites);
+
+  // Soundness gate: unless the caller explicitly opts out via `skipInvariantVerification: true`, inductively verify
+  // every declared state invariant before assuming them on inputs. Any unverified invariant prevents `CONFORMS`.
+  const unverifiedInvariants: string[] = [];
+  if (options.skipInvariantVerification !== true && spec.invariants.length > 0) {
+    const { decider, close } = makeZ3Decider(z3, built, spec, kinds, universe, {
+      timeoutMs: (options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
+      concurrency: options.concurrency ?? Math.max(1, Math.min(4, os.cpus().length - 1)),
+      refineOnSpuriousSat: false,
+      perCategoryRefinement: false,
+      ...(options.z3 === undefined ? {} : { bin: options.z3 }),
+      ...(options.smtDir === undefined ? {} : { smtDir: options.smtDir }),
+    });
+    try {
+      const functions: FunctionInfo[] = contracts.flatMap((contract) =>
+        contract.artifact.abi.map((fn) => ({
+          name: `${contract.name}.${fn.name}`,
+          declaresToken: (kinds.contracts.get(contract.name)?.holds ?? []).some((shape) => shape.capability !== 'fungible'),
+          ...(Object.hasOwn(kinds.contracts.get(contract.name)?.excludeFunctions ?? {}, fn.name)
+            ? { excluded: `trusted never to run: ${kinds.contracts.get(contract.name)?.excludeFunctions[fn.name]}` }
+            : {}),
+        })),
+      );
+      const composed = await compose({ spec, bound, functions, decider });
+      const inductiveSet = new Set(composed.inductive);
+      const propById = new Map(composed.properties.map((p) => [p.id, p]));
+      for (const inv of spec.invariants) {
+        const prop = propById.get(inv.id);
+        if (!inductiveSet.has(inv.id) || (prop !== undefined && prop.status !== 'PROVED')) {
+          unverifiedInvariants.push(inv.id);
+        }
+      }
+    } finally {
+      await close();
+    }
+  }
 
   // Assume every declared invariant & assumption on the inputs (the system's declared state invariants).
   const hypotheses: Bool[] = [
@@ -152,6 +201,12 @@ export async function checkSystemCashLayouts(
             ms: confDecision.ms + anchorDecision.ms,
             reason: `anchor reachability check returned unknown: ${anchorDecision.reason}`,
           };
+        } else if (unverifiedInvariants.length > 0) {
+          conformance = {
+            status: 'UNVERIFIED_ASSUMPTIONS',
+            ms: confDecision.ms + anchorDecision.ms,
+            reason: `cannot claim CONFORMS while assumed state invariant(s) failed verification: ${unverifiedInvariants.join(', ')}`,
+          };
         } else {
           conformance = { status: 'CONFORMS', ms: confDecision.ms + anchorDecision.ms };
         }
@@ -184,6 +239,7 @@ export async function checkSystemCashLayouts(
     system: parsed.name,
     file: parsed.file,
     bound,
+    unverifiedInvariants,
     layouts: results,
     ms: Date.now() - started,
   };

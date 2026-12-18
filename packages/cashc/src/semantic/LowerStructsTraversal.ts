@@ -60,6 +60,7 @@ export class LowerStructsTraversal extends AstTraversal {
   private tempCounter = 0;
   private pendingStatements: StatementNode[] = [];
   private canHoistStatements = false;
+  private currentSourceFile?: string;
 
   constructor(private enforceFunctionParameterTypes: boolean = true) {
     super();
@@ -105,37 +106,43 @@ export class LowerStructsTraversal extends AstTraversal {
   }
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
+    const previousSourceFile = this.currentSourceFile;
+    this.currentSourceFile = node.sourceFile;
     const paramLengthGuards: StatementNode[] = [];
 
-    if (node.kind === FunctionKind.CONTRACT && this.enforceFunctionParameterTypes) {
-      node.parameters.forEach((parameter) => {
-        if (
-          !parameter.symbol!.isUnused() &&
-          parameter.type instanceof StructType &&
-          parameter.type.hasDynamicTail &&
-          parameter.type.fixedSize > 0
-        ) {
-          const structType = parameter.type;
-          const paramRef = new IdentifierNode(parameter.name);
-          paramRef.location = parameter.location;
-          paramRef.symbol = parameter.symbol;
-          paramRef.type = structType.underlyingType;
-          parameter.symbol!.references.push({ kind: ReferenceKind.READ, node: paramRef });
-          paramLengthGuards.push(createLengthRequire(paramRef, structType, parameter.location));
-        }
-      });
-    }
+    try {
+      if (node.kind === FunctionKind.CONTRACT && this.enforceFunctionParameterTypes) {
+        node.parameters.forEach((parameter) => {
+          if (
+            !parameter.symbol!.isUnused() &&
+            parameter.type instanceof StructType &&
+            parameter.type.hasDynamicTail &&
+            parameter.type.fixedSize > 0
+          ) {
+            const structType = parameter.type;
+            const paramRef = new IdentifierNode(parameter.name);
+            paramRef.location = parameter.location;
+            paramRef.symbol = parameter.symbol;
+            paramRef.type = structType.underlyingType;
+            parameter.symbol!.references.push({ kind: ReferenceKind.READ, node: paramRef });
+            paramLengthGuards.push(createLengthRequire(paramRef, structType, parameter.location));
+          }
+        });
+      }
 
-    node.parameters = this.visitList(node.parameters) as ParameterNode[];
-    if (node.asmBody === undefined) {
-      node.body = this.visit(node.body) as BlockNode;
-    }
+      node.parameters = this.visitList(node.parameters) as ParameterNode[];
+      if (node.asmBody === undefined) {
+        node.body = this.visit(node.body) as BlockNode;
+      }
 
-    if (paramLengthGuards.length > 0) {
-      node.body.statements = [...paramLengthGuards, ...(node.body.statements ?? [])];
-    }
+      if (paramLengthGuards.length > 0) {
+        node.body.statements = [...paramLengthGuards, ...(node.body.statements ?? [])];
+      }
 
-    return node;
+      return node;
+    } finally {
+      this.currentSourceFile = previousSourceFile;
+    }
   }
 
   visitParameter(node: ParameterNode): Node {
@@ -262,8 +269,9 @@ export class LowerStructsTraversal extends AstTraversal {
   }
 
   visitFunctionCall(node: FunctionCallNode): Node {
-    // Explicit struct cast `StructName(bytesExpr)` or `unsafe_StructName(bytesExpr)`:
-    // - `unsafe_StructName(expr)` emits zero extra opcodes (no runtime length guard).
+    // Explicit struct cast `StructName(bytesExpr)` or `StructName.unsafe(bytesExpr)`:
+    // - `StructName.unsafe(expr)` emits zero extra opcodes (no runtime length guard) and attaches a
+    //   ProofObligation on the unsafe CastNode whenever the argument's static type does not prove length.
     // - Statically sized inputs (`bytesN` or matching `StructType`) emit zero extra opcodes.
     // - Unbounded `bytes` inputs on safe `StructName(expr)` emit a runtime length guard (`== fixedSize` or `>= fixedSize`).
     if (node.identifier.symbol?.symbolType === SymbolType.STRUCT) {
@@ -291,7 +299,22 @@ export class LowerStructsTraversal extends AstTraversal {
         }
       }
 
-      return wrapAsBytes(loweredArg, structType.underlyingType, node.location);
+      const wrapped = wrapAsBytes(loweredArg, structType.underlyingType, node.location);
+      if (node.isUnsafeStructCast && needsProofObligation(rawArgType, structType)) {
+        const cast = new CastNode(structType.underlyingType, wrapped, true);
+        cast.location = node.location;
+        cast.proofObligation = {
+          struct: structType.name,
+          kind: structType.hasDynamicTail ? 'minLength' : 'exactLength',
+          bytes: structType.fixedSize,
+          ...(this.currentSourceFile ? { sourceFile: this.currentSourceFile } : {}),
+          line: node.location.start.line,
+          column: node.location.start.column,
+        };
+        return cast;
+      }
+
+      return wrapped;
     }
 
     node.identifier = this.visit(node.identifier) as IdentifierNode;
@@ -424,7 +447,17 @@ export class LowerStructsTraversal extends AstTraversal {
     let cursor = 0;
     let currentExpr = loweredExpr;
 
-    if (needsRuntimeLengthCheck(rawExprType, structType)) {
+    // Unlock 1: When destructuring a checked dynamic-tail struct whose emitted OP_SPLIT chain reaches
+    // `fixedSize` (i.e. rightmost selected field is either the last fixed field or the dynamic tail
+    // starting at `fixedSize`), OP_SPLIT at cumulative offset `fixedSize` already aborts if length < fixedSize,
+    // making an explicit `OP_SIZE N OP_GREATERTHANOREQUAL OP_VERIFY` redundant!
+    const rightmost = selected[selected.length - 1];
+    const destructuringReachesFixedSize =
+      structType.hasDynamicTail &&
+      (rightmost.layout.offset === structType.fixedSize ||
+        (rightmost.layout.size !== undefined && rightmost.layout.offset + rightmost.layout.size === structType.fixedSize));
+
+    if (needsRuntimeLengthCheck(rawExprType, structType) && !destructuringReachesFixedSize) {
       if (loweredExpr instanceof IdentifierNode) {
         statements.push(createLengthRequire(cloneExpression(loweredExpr), structType, node.location));
       } else {
@@ -542,7 +575,7 @@ export class LowerStructsTraversal extends AstTraversal {
     if (!this.canHoistStatements) {
       throw new InvalidStructOperationError(
         ownerNode,
-        `Cannot construct or update unsigned integer field '${field.name}' (uint${width}) inside a loop header; ` +
+        `Cannot construct or update unsigned integer field '${field.name}' (uint${width * 8}) inside a loop header; ` +
           'bind the struct value to a variable first',
       );
     }
@@ -564,7 +597,7 @@ export class LowerStructsTraversal extends AstTraversal {
     const cond = new BinaryOpNode(createTempRef(hiSymbol, location), BinaryOperator.EQ, zeroByte);
     cond.location = location;
     cond.type = PrimitiveType.BOOL;
-    const req = new RequireNode(cond, `Field '${field.name}' out of range for uint${width}`);
+    const req = new RequireNode(cond, `Field '${field.name}' out of range for uint${width * 8}`);
     req.location = location;
     this.pendingStatements.push(req);
 
@@ -662,6 +695,21 @@ function lowerType(type: Type): Type {
 
 function needsRuntimeLengthCheck(rawType: Type | undefined, structType: StructType): boolean {
   return rawType instanceof BytesType && rawType.bound === undefined && structType.fixedSize > 0;
+}
+
+function needsProofObligation(rawType: Type | undefined, structType: StructType): boolean {
+  if (structType.fixedSize === 0) return false;
+  if (rawType instanceof StructType) {
+    if (rawType.name === structType.name) return false;
+    return structType.hasDynamicTail
+      ? rawType.fixedSize < structType.fixedSize
+      : rawType.hasDynamicTail || rawType.fixedSize !== structType.fixedSize;
+  }
+  if (rawType instanceof BytesType) {
+    if (rawType.bound === undefined) return true;
+    return structType.hasDynamicTail ? rawType.bound < structType.fixedSize : rawType.bound !== structType.fixedSize;
+  }
+  return true;
 }
 
 function createLengthRequire(target: ExpressionNode, structType: StructType, location: Location): RequireNode {
@@ -1050,6 +1098,9 @@ function cloneExpression(node: ExpressionNode): ExpressionNode {
   if (node instanceof CastNode) {
     const clone = new CastNode(node.type, cloneExpression(node.expression), node.isUnsafe);
     clone.location = node.location;
+    if (node.proofObligation) {
+      clone.proofObligation = { ...node.proofObligation };
+    }
     return clone;
   }
 

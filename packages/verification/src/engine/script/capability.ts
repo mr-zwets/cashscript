@@ -5,7 +5,15 @@
 // widens the set of admitted transactions. The dual obligation, that the stack routing feeding it is faithful, belongs
 // to the interpreter.
 
-import { Capability, NO_CATEGORY, Script, getCommitmentSlice, type SymbolicTx } from '../model.js';
+import {
+  Capability,
+  NO_CATEGORY,
+  Script,
+  getCommitmentSlice,
+  getUnsignedCommitmentSlice,
+  maxUnsignedScriptNum,
+  type SymbolicTx,
+} from '../model.js';
 import type { Bool, Num, Z3 } from '../z3.js';
 import { Op, bytesToBigNum } from './script.js';
 import { bytesToNum, leadingByte, numToBytes, type SVal } from './value.js';
@@ -71,12 +79,19 @@ export interface CapabilityModel {
   outCount: Num;
 }
 
+/** Fixed-offset commitment slice descriptor (signed or unsigned LE integer). */
+export interface DeclaredSlice {
+  offset: number;
+  len: number;
+  unsigned?: boolean;
+}
+
 /** Options controlling economic-mode slice and arithmetic tracking in the capability model. */
 export interface CapabilityModelOptions {
   /** Enable fixed-offset commitment slice equality and `OP_NUM2BIN` / `OP_CAT` field extraction. */
   economicMode?: boolean;
   /** Fixed-offset commitment slices (e.g. from struct declarations) to propagate across whole/sub-commitment copies. */
-  declaredSlices?: ReadonlyArray<{ offset: number; len: number }>;
+  declaredSlices?: ReadonlyArray<DeclaredSlice>;
 }
 
 /** A canonical byte-slice view of an input or output UTXO's NFT commitment. */
@@ -464,11 +479,42 @@ export function makeCapabilityModel(
     return NONE;
   }
 
-  function knownSlices(): Array<{ offset: number; len: number }> {
-    const unique = new Map<string, { offset: number; len: number }>();
-    for (const s of declaredSlices) unique.set(`${s.offset}_${s.len}`, s);
-    for (const s of tx.slices.values()) unique.set(`${s.offset}_${s.len}`, { offset: s.offset, len: s.len });
+  function knownSlices(): DeclaredSlice[] {
+    const unique = new Map<string, DeclaredSlice>();
+    for (const s of declaredSlices) {
+      unique.set(`${s.offset}_${s.len}_${s.unsigned ? 'u' : 's'}`, s);
+    }
+    for (const s of tx.slices.values()) {
+      const u = s.unsigned === true;
+      unique.set(`${s.offset}_${s.len}_${u ? 'u' : 's'}`, {
+        offset: s.offset,
+        len: s.len,
+        ...(u ? { unsigned: true } : {}),
+      });
+    }
     return [...unique.values()];
+  }
+
+  function sliceExprFor(side: 'in' | 'out', index: number, offset: number, len: number, unsigned?: boolean): Num {
+    return unsigned === true
+      ? getUnsignedCommitmentSlice(z3, tx, side, index, offset, len)
+      : getCommitmentSlice(z3, tx, side, index, offset, len);
+  }
+
+  /** Recognize `#27` unsigned LE encoding: `OP_NUM2BIN(val, len + 1) OP_SPLIT(len)[0]`. */
+  function unsignedNum2BinView(v: SVal): { val: Num; len: number } | null {
+    if (v.k === 'split' && v.side === 'L' && v.v.k === 'num2bin' && v.at >= 1 && v.at === v.v.len - 1) {
+      return { val: v.v.val, len: v.at };
+    }
+    return null;
+  }
+
+  function bytesToUnsignedBigNum(bytes: Uint8Array): bigint {
+    let acc = 0n;
+    for (let k = bytes.length - 1; k >= 0; k -= 1) {
+      acc = (acc << 8n) | BigInt(bytes[k]);
+    }
+    return acc;
   }
 
   function flattenCat(v: SVal): SVal[] {
@@ -490,9 +536,23 @@ export function makeCapabilityModel(
       const ub = sliceSlotUtxo(sb.side, sb.index);
       const ea = getCommitmentSlice(z3, tx, sa.side, sa.index, sa.offset, sa.len);
       const eb = getCommitmentSlice(z3, tx, sb.side, sb.index, sb.offset, sb.len);
-      return lossy(
-        z3.And(ua.commitmentLength.ge(sa.offset + sa.len), ub.commitmentLength.ge(sb.offset + sb.len), ea.eq(eb)),
-      );
+      const eqs: Bool[] = [
+        ua.commitmentLength.ge(sa.offset + sa.len),
+        ub.commitmentLength.ge(sb.offset + sb.len),
+        ea.eq(eb),
+      ];
+      if (
+        knownSlices().some(
+          (s) =>
+            s.unsigned === true &&
+            ((s.offset === sa.offset && s.len === sa.len) || (s.offset === sb.offset && s.len === sb.len)),
+        )
+      ) {
+        const uea = getUnsignedCommitmentSlice(z3, tx, sa.side, sa.index, sa.offset, sa.len);
+        const ueb = getUnsignedCommitmentSlice(z3, tx, sb.side, sb.index, sb.offset, sb.len);
+        eqs.push(uea.eq(ueb));
+      }
+      return lossy(z3.And(...eqs));
     }
     const slice = sa && sa.len !== null ? sa : sb && sb.len !== null ? sb : null;
     const other = sa && sa.len !== null ? b : a;
@@ -504,13 +564,31 @@ export function makeCapabilityModel(
       if (other.v.length !== slice.len) return exact(z3.Bool.val(false));
       const eqs: Bool[] = [guard, expr.eq(z3.Int.val(bytesToBigNum(other.v)))];
       if (slice.offset === 0 && slice.len === 1) eqs.push(utxo.commitmentHead.eq(other.v[0]));
+      if (knownSlices().some((s) => s.unsigned === true && s.offset === slice.offset && s.len === slice.len)) {
+        const uExpr = getUnsignedCommitmentSlice(z3, tx, slice.side, slice.index, slice.offset, slice.len);
+        eqs.push(uExpr.eq(z3.Int.val(bytesToUnsignedBigNum(other.v))));
+      }
       return lossy(z3.And(...eqs));
     }
     if (other.k === 'num2bin') {
       if (other.len !== slice.len) return exact(z3.Bool.val(false));
       return lossy(z3.And(guard, expr.eq(other.val)));
     }
+    const uNum = unsignedNum2BinView(other);
+    if (uNum !== null) {
+      if (uNum.len !== slice.len) return exact(z3.Bool.val(false));
+      const uExpr = getUnsignedCommitmentSlice(z3, tx, slice.side, slice.index, slice.offset, slice.len);
+      const maxU = z3.Int.val(maxUnsignedScriptNum(uNum.len));
+      return lossy(z3.And(guard, z3.Implies(z3.And(uNum.val.ge(0), uNum.val.le(maxU)), uExpr.eq(uNum.val))));
+    }
     return NONE;
+  }
+
+  function hasUnsignedSlice(slices: ReadonlyArray<DeclaredSlice>, off: number, len: number): boolean {
+    for (const s of slices) {
+      if (s.unsigned === true && s.offset === off && s.len === len) return true;
+    }
+    return false;
   }
 
   // Extract fixed-offset slice equalities from `utxo.commitment == rhs` (OP_CAT / OP_NUM2BIN / whole-commitment copy).
@@ -520,9 +598,9 @@ export function makeCapabilityModel(
     const dstUtxo = sliceSlotUtxo(dstSide, dstIndex);
     const rhsSlice = commitSliceView(rhs);
     if (rhsSlice && rhsSlice.offset === 0 && rhsSlice.len === null) {
-      for (const { offset, len } of knownSlices()) {
-        const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, len);
-        const srcExpr = getCommitmentSlice(z3, tx, rhsSlice.side, rhsSlice.index, offset, len);
+      for (const { offset, len, unsigned } of knownSlices()) {
+        const dstExpr = sliceExprFor(dstSide, dstIndex, offset, len, unsigned);
+        const srcExpr = sliceExprFor(rhsSlice.side, rhsSlice.index, offset, len, unsigned);
         constraints.push(z3.Implies(dstUtxo.commitmentLength.ge(offset + len), dstExpr.eq(srcExpr)));
       }
       return constraints;
@@ -538,19 +616,36 @@ export function makeCapabilityModel(
           const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, len);
           constraints.push(dstExpr.eq(z3.Int.val(bytesToBigNum(part.v))));
           if (offset === 0) constraints.push(dstUtxo.commitmentHead.eq(part.v[0]));
+          if (hasUnsignedSlice(slices, offset, len)) {
+            const dstU = getUnsignedCommitmentSlice(z3, tx, dstSide, dstIndex, offset, len);
+            constraints.push(dstU.eq(z3.Int.val(bytesToUnsignedBigNum(part.v))));
+          }
           for (const sub of slices) {
             if (sub.offset >= offset && sub.offset + sub.len <= offset + len && (sub.offset !== offset || sub.len !== len)) {
               const subBytes = part.v.subarray(sub.offset - offset, sub.offset - offset + sub.len);
-              const subExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
-              constraints.push(subExpr.eq(z3.Int.val(bytesToBigNum(subBytes))));
+              const subExpr = sliceExprFor(dstSide, dstIndex, sub.offset, sub.len, sub.unsigned);
+              const subVal = sub.unsigned ? bytesToUnsignedBigNum(subBytes) : bytesToBigNum(subBytes);
+              constraints.push(subExpr.eq(z3.Int.val(subVal)));
             }
           }
         }
         offset += len;
       } else if (part.k === 'num2bin') {
-        const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, part.len);
-        constraints.push(dstExpr.eq(part.val));
+        if (part.len > 0) {
+          const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, part.len);
+          constraints.push(dstExpr.eq(part.val));
+          if (hasUnsignedSlice(slices, offset, part.len)) {
+            const dstU = getUnsignedCommitmentSlice(z3, tx, dstSide, dstIndex, offset, part.len);
+            constraints.push(z3.Implies(part.val.ge(0), dstU.eq(part.val)));
+          }
+        }
         offset += part.len;
+      } else if (unsignedNum2BinView(part) !== null) {
+        const uNum = unsignedNum2BinView(part)!;
+        const dstU = getUnsignedCommitmentSlice(z3, tx, dstSide, dstIndex, offset, uNum.len);
+        const maxU = z3.Int.val(maxUnsignedScriptNum(uNum.len));
+        constraints.push(z3.Implies(z3.And(uNum.val.ge(0), uNum.val.le(maxU)), dstU.eq(uNum.val)));
+        offset += uNum.len;
       } else if (part.k === 'sized') {
         offset += part.len;
       } else {
@@ -559,6 +654,11 @@ export function makeCapabilityModel(
           const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, src.len);
           const srcExpr = getCommitmentSlice(z3, tx, src.side, src.index, src.offset, src.len);
           constraints.push(dstExpr.eq(srcExpr));
+          if (hasUnsignedSlice(slices, offset, src.len)) {
+            const dstU = getUnsignedCommitmentSlice(z3, tx, dstSide, dstIndex, offset, src.len);
+            const srcU = getUnsignedCommitmentSlice(z3, tx, src.side, src.index, src.offset, src.len);
+            constraints.push(dstU.eq(srcU));
+          }
           for (const sub of slices) {
             if (
               sub.offset >= offset &&
@@ -566,8 +666,8 @@ export function makeCapabilityModel(
               (sub.offset !== offset || sub.len !== src.len)
             ) {
               const mappedSrcOff = src.offset + (sub.offset - offset);
-              const dstSub = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
-              const srcSub = getCommitmentSlice(z3, tx, src.side, src.index, mappedSrcOff, sub.len);
+              const dstSub = sliceExprFor(dstSide, dstIndex, sub.offset, sub.len, sub.unsigned);
+              const srcSub = sliceExprFor(src.side, src.index, mappedSrcOff, sub.len, sub.unsigned);
               constraints.push(dstSub.eq(srcSub));
             }
           }
@@ -577,8 +677,8 @@ export function makeCapabilityModel(
           for (const sub of slices) {
             if (sub.offset >= offset) {
               const mappedSrcOff = src.offset + (sub.offset - offset);
-              const dstSub = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
-              const srcSub = getCommitmentSlice(z3, tx, src.side, src.index, mappedSrcOff, sub.len);
+              const dstSub = sliceExprFor(dstSide, dstIndex, sub.offset, sub.len, sub.unsigned);
+              const srcSub = sliceExprFor(src.side, src.index, mappedSrcOff, sub.len, sub.unsigned);
               constraints.push(z3.Implies(dstUtxo.commitmentLength.ge(sub.offset + sub.len), dstSub.eq(srcSub)));
             }
           }

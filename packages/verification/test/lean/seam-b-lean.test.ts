@@ -77,10 +77,14 @@ describe.skipIf(Z3_BIN === undefined || !HAS_LEAN)(
         expect(report.lean?.axiomAudits).toHaveLength(3);
         expect(report.lean?.axiomsOutput).not.toContain('sorryAx');
         expect(report.lean?.axiomsOutput).not.toContain('trustCompiler');
+        expect(report.status).toBe('CERTIFIED');
+        expect(report.boundedZ3Bridge).toBe(true);
+        expect(report.z3Bound).toEqual({ nInputs: 4, nOutputs: 6 });
         expect(report.lean?.axiomsOutput).toContain('RealVaultProtocol_authority_confinement_unbounded');
         expect(report.lean?.axiomsOutput).toContain('RealVaultProtocol_single_use_proof_consumed_unbounded');
         expect(report.lean?.axiomsOutput).toContain('RealVaultProtocol_all_outputs_honest_unbounded');
         expect(fs.existsSync(report.lean!.generatedSpecPath)).toBe(true);
+        expect(fs.readFileSync(report.lean!.generatedSpecPath, 'utf8')).toContain('boundedZ3Bridge = true');
       } finally {
         fs.rmSync(outDir, { recursive: true, force: true });
       }

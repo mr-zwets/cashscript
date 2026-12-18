@@ -680,4 +680,112 @@ describe.skipIf(Z3_BIN === undefined)('ParyonUSD v1 manage.cash economic invaria
     // Sibling contract in the same verification batch still proves cleanly!
     expect(byName.get('GoodCheck')?.status).toBe('PROVED');
   });
+
+  it('supports all 16 signed/unsigned bit-widths and models uint32 values >= 2^31 without signed-bound truncation', async () => {
+    // 1. Parser supports all 16 signed (int8..int64) and unsigned (uint8..uint64) bit-widths with exact offsets & flags
+    const allWidths = parseSystemCash(
+      `system AllWidths {
+        struct SignedPack {
+          int8 s1; int16 s2; int24 s3; int32 s4; int40 s5; int48 s6; int56 s7; int64 s8;
+        }
+        struct UnsignedPack {
+          uint8 u1; uint16 u2; uint24 u3; uint32 u4; uint40 u5; uint48 u6; uint56 u7; uint64 u8;
+        }
+      }`,
+      '/tmp/all-widths.system.cash',
+    );
+    const sp = allWidths.structs.get('SignedPack')!;
+    const up = allWidths.structs.get('UnsignedPack')!;
+    expect(sp.totalLength).toBe(36);
+    expect(up.totalLength).toBe(36);
+    expect(sp.fields.map((f) => [f.len, f.unsigned])).toEqual([
+      [1, undefined],
+      [2, undefined],
+      [3, undefined],
+      [4, undefined],
+      [5, undefined],
+      [6, undefined],
+      [7, undefined],
+      [8, undefined],
+    ]);
+    expect(up.fields.map((f) => [f.len, f.unsigned])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+      [4, true],
+      [5, true],
+      [6, true],
+      [7, true],
+      [8, true],
+    ]);
+
+    // 2. Contract reading a uint32 timestamp via `slice(0, 4) + 0x00 -> int` (exact #27 uint32 read bytecode) and
+    //    packing an updated uint32 via `toPaddedBytes(nextTs, 5).split(4)[0]` (exact #27 uint32 write bytecode).
+    const makeClockArtifact = (minTs: number): Artifact =>
+      compileString(`pragma cashscript ^0.14.0;
+        contract ClockVault() {
+          function tick(int delta) {
+            require(this.activeInputIndex == 0);
+            require(delta >= 0 && delta <= 1000);
+            bytes4 rawTs = tx.inputs[0].nftCommitment.split(4)[0];
+            int ts = int(rawTs + 0x00);
+            require(ts >= ${minTs});
+            int nextTs = ts + delta;
+            require(nextTs <= 4294967295);
+            bytes4 packedNext = toPaddedBytes(nextTs, 5).split(4)[0];
+            require(tx.outputs[0].nftCommitment == packedNext);
+          }
+        }`) as Artifact;
+
+    const validClock = makeClockArtifact(2_500_000_000);
+    const clockSys = parseSystemCash(
+      `system ClockSys {
+        struct Clock { uint32 ts; }
+        contract ClockVault from "./ClockVault.cash" {}
+        invariant OutputAboveY2038 on ClockVault.tick {
+          assert(out[0].Clock.ts >= 2_500_000_000);
+        }
+        invariant FalseBelowInt32Max on ClockVault.tick {
+          assert(in[0].Clock.ts < 2_147_483_648);
+        }
+      }`,
+      '/tmp/clock.system.cash',
+    );
+
+    const report = await verifyEconomicInvariants(
+      {
+        system: 'ClockSys',
+        contracts: [{ name: 'ClockVault', artifact: validClock }],
+        structs: clockSys.structs,
+        invariants: clockSys.invariants,
+      },
+      { z3: Z3_BIN, inputs: 1, outputs: 1 },
+    );
+
+    const byName = new Map(report.invariants.map((r) => [r.name, r]));
+    // Y2038 timestamp >= 2.5e9 (> 2^31) MUST be REACHABLE and PROVED!
+    expect(byName.get('OutputAboveY2038')?.positiveControl.status).toBe('REACHABLE');
+    expect(byName.get('OutputAboveY2038')?.status).toBe('PROVED');
+    // Asserting uint32 < 2^31 MUST be REFUTED (COUNTEREXAMPLE), never falsely PROVED via signed int32 bounds!
+    expect(byName.get('FalseBelowInt32Max')?.positiveControl.status).toBe('REACHABLE');
+    expect(byName.get('FalseBelowInt32Max')?.status).toBe('COUNTEREXAMPLE');
+    expect((byName.get('FalseBelowInt32Max')?.counterexample?.inputs[0]?.fields['Clock.ts'] ?? 0n) >= 2_147_483_648n).toBe(
+      true,
+    );
+
+    // Mutant check: relaxing minTs by 1 MUST be caught as COUNTEREXAMPLE on OutputAboveY2038!
+    const mutatedClock = makeClockArtifact(2_499_999_999);
+    const mutantReport = await verifyEconomicInvariants(
+      {
+        system: 'ClockSysMutant',
+        contracts: [{ name: 'ClockVault', artifact: mutatedClock }],
+        structs: clockSys.structs,
+        invariants: clockSys.invariants.filter((i) => i.name === 'OutputAboveY2038'),
+      },
+      { z3: Z3_BIN, inputs: 1, outputs: 1 },
+    );
+    expect(mutantReport.invariants[0].positiveControl.status).toBe('REACHABLE');
+    expect(mutantReport.invariants[0].status).toBe('COUNTEREXAMPLE');
+    expect(mutantReport.invariants[0].counterexample?.outputs[0]?.fields['Clock.ts']).toBe(2_499_999_999n);
+  });
 });

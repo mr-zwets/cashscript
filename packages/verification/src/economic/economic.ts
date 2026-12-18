@@ -15,9 +15,11 @@ import {
   commitmentSliceAxioms,
   declareTx,
   getCommitmentSlice,
+  getUnsignedCommitmentSlice,
   maxScriptNumMagnitude,
   type SymbolicTx,
 } from '../engine/model.js';
+import type { DeclaredSlice } from '../engine/script/capability.js';
 import {
   ARG,
   argOfLength,
@@ -60,6 +62,7 @@ import {
   type Z3,
 } from '../engine/z3.js';
 import {
+  isUnsignedStructFieldType,
   readSystemCashFile,
   type EconBool,
   type EconExpr,
@@ -657,7 +660,9 @@ async function checkWidthBoundsForFunction(
     maxNumericSliceBytes: 8,
     filter: (slice) =>
       referencedSlots.has(`${slice.side}${slice.index}`) ||
-      bytecodeExtractedSlices.has(`${slice.side}${slice.index}.commit_${slice.offset}_${slice.len}`),
+      bytecodeExtractedSlices.has(
+        `${slice.side}${slice.index}.${slice.unsigned ? 'ucommit' : 'commit'}_${slice.offset}_${slice.len}`,
+      ),
   });
   const noBurnInputs = tx.inputs.map((u) => z3.Not(u.script.eq(Script.BURN)));
   const argLenNonNeg = argSlots.map((a) => a.len.ge(0));
@@ -978,6 +983,7 @@ function mergeArtifactAndDeclaredStructs(
           type: f.type,
           offset: f.offset,
           len: f.size,
+          ...(isUnsignedStructFieldType(f.type) ? { unsigned: true } : {}),
         }));
       merged.set(artStruct.name, {
         name: artStruct.name,
@@ -1002,8 +1008,8 @@ function normalizeStructs(structs?: Map<string, StructDecl> | StructDecl[]): Map
 function collectReferencedSlicesAndSlots(
   invariants: EconomicInvariant[],
   structs: Map<string, StructDecl>,
-): { slices: Array<{ offset: number; len: number }>; slots: Set<string> } {
-  const seenSlices = new Map<string, { offset: number; len: number }>();
+): { slices: DeclaredSlice[]; slots: Set<string> } {
+  const seenSlices = new Map<string, DeclaredSlice>();
   const slots = new Set<string>();
   const visitExpr = (e: EconExpr): void => {
     if (e.kind === 'slotField') {
@@ -1013,7 +1019,12 @@ function collectReferencedSlicesAndSlots(
       const decl = structs.get(e.struct);
       const field = decl?.fields.find((f) => f.name === e.field);
       if (field) {
-        seenSlices.set(`${field.offset}_${field.len}`, { offset: field.offset, len: field.len });
+        const u = field.unsigned === true;
+        seenSlices.set(`${field.offset}_${field.len}_${u ? 'u' : 's'}`, {
+          offset: field.offset,
+          len: field.len,
+          ...(u ? { unsigned: true } : {}),
+        });
       }
     } else if (e.kind === 'unary') {
       visitExpr(e.operand);
@@ -1280,7 +1291,9 @@ function prepareEconomicFn(
     maxNumericSliceBytes: 8,
     filter: (slice) =>
       referencedSlots.has(`${slice.side}${slice.index}`) ||
-      bytecodeExtractedSlices.has(`${slice.side}${slice.index}.commit_${slice.offset}_${slice.len}`),
+      bytecodeExtractedSlices.has(
+        `${slice.side}${slice.index}.${slice.unsigned ? 'ucommit' : 'commit'}_${slice.offset}_${slice.len}`,
+      ),
   });
 
   const noBurnInputs = tx.inputs.map((u) => z3.Not(u.script.eq(Script.BURN)));
@@ -1523,7 +1536,7 @@ function interpretEconomicSite(
   code: ScriptOps,
   activeIndex: number,
   initialStack: SVal[],
-  declaredSlices: ReadonlyArray<{ offset: number; len: number }>,
+  declaredSlices: ReadonlyArray<DeclaredSlice>,
   literals: Map<string, SVal> | undefined,
   bound: { inputs: number; outputs: number },
   maxPaths: number,
@@ -1757,7 +1770,9 @@ function encodeEconExpr(env: EncodeEnv, expr: EconExpr): Num {
       if (!decl) throw new Error(`unknown struct "${expr.struct}"`);
       const field = decl.fields.find((f) => f.name === expr.field);
       if (!field) throw new Error(`unknown field "${expr.struct}.${expr.field}"`);
-      return getCommitmentSlice(z3, tx, expr.side, expr.index, field.offset, field.len);
+      return field.unsigned
+        ? getUnsignedCommitmentSlice(z3, tx, expr.side, expr.index, field.offset, field.len)
+        : getCommitmentSlice(z3, tx, expr.side, expr.index, field.offset, field.len);
     }
     case 'unary':
       return encodeEconExpr(env, expr.operand).neg();
@@ -1814,11 +1829,11 @@ function decodeAssignment(
   const labelScript = (id: number): string =>
     id === Script.BURN ? 'BURN' : id === Script.ATTACKER ? 'ATTACKER' : (scriptNames.get(id) ?? `script#${id}`);
 
-  // Map `(offset, len)` -> struct field names for readable counterexamples
+  // Map `(offset, len, signedness)` -> struct field names for readable counterexamples
   const sliceLabels = new Map<string, string[]>();
   for (const decl of structs.values()) {
     for (const f of decl.fields) {
-      const k = `${f.offset}_${f.len}`;
+      const k = `${f.offset}_${f.len}_${f.unsigned ? 'u' : 's'}`;
       const list = sliceLabels.get(k) ?? [];
       list.push(`${decl.name}.${f.name}`);
       sliceLabels.set(k, list);
@@ -1834,11 +1849,11 @@ function decodeAssignment(
       for (const slice of tx.slices.values()) {
         if (slice.side !== side || slice.index !== index) continue;
         const val = parseBigInt(model, slice.symbol);
-        const labels = sliceLabels.get(`${slice.offset}_${slice.len}`);
+        const labels = sliceLabels.get(`${slice.offset}_${slice.len}_${slice.unsigned ? 'u' : 's'}`);
         if (labels && labels.length > 0) {
           for (const label of labels) fields[label] = val;
         } else {
-          fields[`commit_${slice.offset}_${slice.len}`] = val;
+          fields[`${slice.unsigned ? 'ucommit' : 'commit'}_${slice.offset}_${slice.len}`] = val;
         }
       }
       out.push({

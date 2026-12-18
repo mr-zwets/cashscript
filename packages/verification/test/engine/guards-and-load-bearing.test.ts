@@ -505,6 +505,121 @@ describe.skipIf(Z3_BIN === undefined)(
       const helperRes = report.contracts.find((c) => c.contract === 'StatelessHelper');
       expect(helperRes?.status).toBe('redundant');
       expect(helperRes?.brokenProperties).toEqual([]);
+      expect(report.baselineUnproved).toEqual([]);
+    });
+
+    it('does not falsely mark an unrelated contract load-bearing on singleUse read-triggered user tokens', async () => {
+      const dir = makeTempDir('verify-lb-singleuse-');
+
+      // BurnGuard at input 0 enforces that output 0 carries no ticketCat and caps outputs to 1.
+      const burnGuardSrc = `
+        pragma cashscript ^0.14.0;
+        contract BurnGuard(bytes32 ticketCat) {
+          function enforce() {
+            require(this.activeInputIndex == 0);
+            require(tx.outputs.length == 1);
+            require(tx.outputs[0].tokenCategory == 0x || tx.outputs[0].tokenCategory.split(32)[0] != ticketCat);
+          }
+        }
+      `;
+      // Consumer at input 1 reads input 2's single-use ticket and requires BurnGuard at input 0.
+      const consumerSrc = `
+        pragma cashscript ^0.14.0;
+        contract Consumer(bytes32 ticketCat, bytes guardLocking) {
+          function redeem() {
+            require(this.activeInputIndex == 1);
+            require(tx.inputs.length == 3);
+            require(tx.inputs[0].lockingBytecode == guardLocking);
+            require(tx.inputs[2].tokenCategory == ticketCat);
+          }
+        }
+      `;
+      // Unrelated sibling contract: does not read or touch ticketCat at all.
+      const unrelatedSrc = `
+        pragma cashscript ^0.14.0;
+        contract UnrelatedHelper() {
+          function ping() {
+            require(tx.outputs[0].value >= 546);
+          }
+        }
+      `;
+      fs.writeFileSync(path.join(dir, 'BurnGuard.cash'), burnGuardSrc);
+      fs.writeFileSync(path.join(dir, 'Consumer.cash'), consumerSrc);
+      fs.writeFileSync(path.join(dir, 'UnrelatedHelper.cash'), unrelatedSrc);
+
+      const kinds = parseKinds(
+        {
+          schemaVersion: 1,
+          categories: { ticket: { fungibleSupply: false } },
+          contracts: {
+            BurnGuard: { source: './BurnGuard.cash', parameters: { ticketCat: 'category:ticket' } },
+            Consumer: {
+              source: './Consumer.cash',
+              parameters: { ticketCat: 'category:ticket', guardLocking: 'lockingBytecode:BurnGuard' },
+            },
+            UnrelatedHelper: { source: './UnrelatedHelper.cash' },
+          },
+          userTokens: {
+            ticket: { category: 'ticket', capability: 'none', use: 'singleUse' },
+          },
+        },
+        path.join(dir, 'kinds.json'),
+      );
+
+      const report = await verifyLoadBearing(kinds, { z3: Z3_BIN, inputs: 3, outputs: 2 });
+      expect(report.baselineUnproved).toEqual([]);
+      // Ablating BurnGuard lets Consumer read ticket while ticket escapes; ablating Consumer preserves its real read
+      // of input 2 while dropping its guard requirement -> BOTH BurnGuard and Consumer are load-bearing!
+      expect(report.loadBearing).toEqual(['BurnGuard', 'Consumer']);
+      // Ablating UnrelatedHelper (real reads: []) must NOT falsely trigger singleUse reads -> stays redundant!
+      expect(report.redundant).toEqual(['UnrelatedHelper']);
+    });
+
+    it('runs a baseline check first and never blames contracts as load-bearing for already-broken baseline properties', async () => {
+      const dir = makeTempDir('verify-lb-broken-baseline-');
+
+      // Broken vault: forgets to check output lockingBytecode so placement:vault ALREADY fails on baseline!
+      const brokenVaultSrc = `
+        pragma cashscript ^0.14.0;
+        contract BrokenVault(bytes32 vaultCat) {
+          function spend() {
+            require(tx.inputs[this.activeInputIndex].tokenCategory == vaultCat + 0x01);
+            require(tx.outputs[0].value >= 546);
+          }
+        }
+      `;
+      const innocentSrc = `
+        pragma cashscript ^0.14.0;
+        contract InnocentSibling() {
+          function noop() {
+            require(tx.outputs[0].value >= 546);
+          }
+        }
+      `;
+      fs.writeFileSync(path.join(dir, 'BrokenVault.cash'), brokenVaultSrc);
+      fs.writeFileSync(path.join(dir, 'InnocentSibling.cash'), innocentSrc);
+
+      const kinds = parseKinds(
+        {
+          schemaVersion: 1,
+          categories: { vault: { closed: true, fungibleSupply: false } },
+          contracts: {
+            BrokenVault: {
+              source: './BrokenVault.cash',
+              parameters: { vaultCat: 'category:vault' },
+              holds: { category: 'vault', capability: 'mutable' },
+            },
+            InnocentSibling: { source: './InnocentSibling.cash' },
+          },
+        },
+        path.join(dir, 'kinds.json'),
+      );
+
+      const report = await verifyLoadBearing(kinds, { z3: Z3_BIN, inputs: 2, outputs: 2 });
+      expect(report.baselineUnproved).toContain('placement:vault');
+      // Neither contract may be falsely blamed as load-bearing for a property already broken on the intact baseline!
+      expect(report.loadBearing).toEqual([]);
+      expect(report.unknown).toEqual(['BrokenVault', 'InnocentSibling']);
     });
   },
 );

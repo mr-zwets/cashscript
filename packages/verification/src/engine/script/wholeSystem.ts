@@ -24,9 +24,19 @@ import {
   type InterpretOptions,
   type InterpretStats,
   type Path,
+  type RecordedObligationHit,
   type SVal,
 } from './interpreter.js';
-import { Op, asmToScript, inlineFunctions, type Script as ScriptOps } from './script.js';
+import {
+  Op,
+  asmToScript,
+  inlineFunctions,
+  inlineFunctionsWithObligations,
+  type InlinedObligation,
+  type ProofObligation,
+  type ProofObligationFrame,
+  type Script as ScriptOps,
+} from './script.js';
 
 /** Packed commitment struct schema optionally emitted by `cashc` (#27). */
 export interface ArtifactStructField {
@@ -50,6 +60,10 @@ export interface Artifact {
   constructorInputs: readonly { name: string; type: string }[];
   abi: readonly { name: string; inputs: readonly { name: string; type: string }[] }[];
   structs?: readonly ArtifactStruct[];
+  debug?: {
+    proofObligations?: readonly ProofObligation[];
+    functions?: readonly ProofObligationFrame[];
+  };
 }
 
 /** A contract of the system: the artifact its script runs, with its constructor arguments. */
@@ -87,6 +101,28 @@ export interface BuildConfig {
   unconstrainedContracts?: string[];
   /** How immutable-commitment matching is encoded in `base` consensus rules (default: `'full'`). */
   matchMode?: MatchMode;
+  /**
+   * Collect remapped `debug.proofObligations` and record every reachable cast check point during symbolic execution
+   * (disables flat-branch merging on contracts that have obligations).
+   */
+  collectProofObligations?: boolean;
+}
+
+/** One compiler-emitted proof obligation remapped onto a contract's inlined bytecode. */
+export interface ContractProofObligation extends InlinedObligation {
+  contract: string;
+  scriptId: number;
+  /** Present when inlining failed and this placeholder preserves the raw obligation to fail closed as `UNKNOWN`. */
+  inlineError?: string;
+}
+
+/** One symbolic proof-obligation hit tied to its contract, ABI function, and whole-system site selector. */
+export interface SiteObligationHit extends RecordedObligationHit {
+  contract: string;
+  scriptId: number;
+  abiIndex: number;
+  fn: string;
+  siteSelector: string;
 }
 
 /** One (contract, function, input index) interpretation. */
@@ -156,6 +192,10 @@ export interface BuiltSystem {
   liveInputsByScript: Map<number, Set<number>>;
   sites: FunctionSite[];
   cutSites: CutSite[];
+  /** Remapped proof obligations collected across contracts when `BuildConfig.collectProofObligations` is true. */
+  proofObligations: ContractProofObligation[];
+  /** Feasible accepting hits recorded at proof-obligation IPs when `BuildConfig.collectProofObligations` is true. */
+  obligationHits: SiteObligationHit[];
   stats: BuildStats;
   /** Remarks about the bound that do not stop the build. */
   warnings: string[];
@@ -175,6 +215,8 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   const started = Date.now();
   const sites: FunctionSite[] = [];
   const cutSites: CutSite[] = [];
+  const proofObligations: ContractProofObligation[] = [];
+  const obligationHits: SiteObligationHit[] = [];
   const definitions: Bool[] = [];
   const implications: Bool[] = [];
   const deadExclusions: Bool[] = [];
@@ -193,11 +235,58 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
     const isUnconstrained = unconstrainedSet.has(contract.name);
     let code: ScriptOps | undefined;
     let inlineError: string | undefined;
-    if (!isUnconstrained) {
+    let contractObligationIps: Map<number, Array<{ id: string; stackIndex: number }>> | undefined;
+    if (!isUnconstrained || config.trackReads === true) {
       try {
-        code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+        const rawScript = asmToScript(contract.artifact.bytecode);
+        if (!isUnconstrained && config.collectProofObligations === true) {
+          const inlined = inlineFunctionsWithObligations(rawScript, {
+            contractName: contract.name,
+            ipOffset: contract.artifact.constructorInputs.length,
+            proofObligations: contract.artifact.debug?.proofObligations,
+            frames: contract.artifact.debug?.functions,
+          });
+          code = inlined.script;
+          if (inlined.obligations.length > 0) {
+            contractObligationIps = new Map();
+            for (const ob of inlined.obligations) {
+              proofObligations.push({ ...ob, contract: contract.name, scriptId: contract.scriptId });
+              if (ob.ip >= 0) {
+                const list = contractObligationIps.get(ob.ip) ?? [];
+                list.push({ id: ob.id, stackIndex: ob.obligation.stackIndex });
+                contractObligationIps.set(ob.ip, list);
+              }
+            }
+          }
+        } else {
+          code = inlineFunctions(rawScript);
+        }
       } catch (error) {
         inlineError = (error as Error).message;
+        if (!isUnconstrained && config.collectProofObligations === true) {
+          // Never drop raw proof obligations on inline failure: emit fail-closed placeholders reported as UNKNOWN.
+          const rawList: Array<{ obligation: ProofObligation; helperName?: string }> = [
+            ...(contract.artifact.debug?.proofObligations ?? []).map((obligation) => ({ obligation })),
+            ...(contract.artifact.debug?.functions ?? []).flatMap((frame) =>
+              frame.id !== undefined
+                ? (frame.proofObligations ?? []).map((obligation) => ({ obligation, helperName: frame.name }))
+                : [],
+            ),
+          ];
+          rawList.forEach((entry, idx) => {
+            const ob = entry.obligation;
+            const helperTag = entry.helperName !== undefined ? `[${entry.helperName}]` : '';
+            proofObligations.push({
+              id: `${contract.name}:${ob.struct}@L${ob.line}:${ob.column}${helperTag}#inline-err-${idx}`,
+              ip: -1,
+              obligation: ob,
+              ...(entry.helperName !== undefined ? { helperName: entry.helperName } : {}),
+              contract: contract.name,
+              scriptId: contract.scriptId,
+              inlineError,
+            });
+          });
+        }
       }
     }
     const seededContract = attachOpaqueIntSeedVals(z3, tx, contract);
@@ -211,11 +300,23 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
     for (let index = 0; index < config.nInputs; index += 1) {
       const builtSites: SiteBuild[] = [];
       for (const abiIndex of seededContract.abiIndices) {
-        const site = buildSite(z3, tx, config, seededContract, code, inlineError, abiIndex, index, isUnconstrained);
+        const site = buildSite(
+          z3,
+          tx,
+          config,
+          seededContract,
+          code,
+          inlineError,
+          abiIndex,
+          index,
+          isUnconstrained,
+          contractObligationIps,
+        );
         maxOutputIndex = Math.max(maxOutputIndex, site.maxOutputIndex);
         maxWarningOutputIndex = Math.max(maxWarningOutputIndex, site.maxFixedOutputIndex);
         cutSites.push(...site.cuts);
         sites.push(site.site);
+        if (site.obligationHits.length > 0) obligationHits.push(...site.obligationHits);
         totalPaths += site.site.paths;
         builtSites.push(site);
       }
@@ -294,6 +395,8 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
     liveInputsByScript,
     sites,
     cutSites,
+    proofObligations,
+    obligationHits,
     warnings,
     stats: {
       interpretations: sites.length,
@@ -359,6 +462,7 @@ interface SiteBuild {
   definitions: Bool[];
   commonConstraints: Bool[];
   cuts: CutSite[];
+  obligationHits: SiteObligationHit[];
   maxOutputIndex: number;
   maxFixedOutputIndex: number;
 }
@@ -373,6 +477,7 @@ function buildSite(
   abiIndex: number,
   index: number,
   isUnconstrained = false,
+  obligationIps?: ReadonlyMap<number, ReadonlyArray<{ id: string; stackIndex: number }>>,
 ): SiteBuild {
   const fn = contract.artifact.abi[abiIndex];
   const name = `${contract.name}.${fn.name}`;
@@ -393,13 +498,35 @@ function buildSite(
   let paths: Path[];
   let havoc: string | undefined;
   if (isUnconstrained) {
-    paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
+    // An ablated contract drops its enforcement (`constraints: []`) while preserving the real contract's introspected
+    // input reads (`path.reads`) when `trackReads` is enabled: unrelated contracts stay `reads: []` (avoiding false
+    // positives), while contracts that actually consume a `singleUse` read-triggered token still trigger it (avoiding
+    // false negatives when ablating the reader itself).
+    let preservedReads: number[] = [];
+    if (config.trackReads === true) {
+      if (code === undefined) {
+        preservedReads = tx.inputs.map((_utxo, k) => k);
+      } else {
+        const readStats: InterpretStats = { maxOutputIndex: -1 };
+        try {
+          const realPaths = interpretSite(z3, tx, config, contract, code, abiIndex, index, args, readStats);
+          const readSet = new Set<number>();
+          for (const p of realPaths) {
+            for (const r of p.reads) readSet.add(r);
+          }
+          preservedReads = [...readSet].sort((a, b) => a - b);
+        } catch {
+          preservedReads = tx.inputs.map((_utxo, k) => k);
+        }
+      }
+    }
+    paths = [{ constraints: [], reads: preservedReads }];
   } else if (code === undefined) {
     havoc = inlineError ?? 'failed to inline contract functions';
     paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
   } else {
     try {
-      paths = interpretSite(z3, tx, config, contract, code, abiIndex, index, args, stats);
+      paths = interpretSite(z3, tx, config, contract, code, abiIndex, index, args, stats, obligationIps);
     } catch (error) {
       havoc = (error as Error).message;
       paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
@@ -498,6 +625,17 @@ function buildSite(
     }
   }
 
+  const obligationHits: SiteObligationHit[] =
+    havoc === undefined && stats.obligationHits !== undefined
+      ? stats.obligationHits.map((hit) => ({
+          ...hit,
+          contract: contract.name,
+          scriptId: contract.scriptId,
+          abiIndex,
+          fn: fn.name,
+          siteSelector: selector,
+        }))
+      : [];
   // the selector is defined as "this script is here and one of its paths holds", so it adds no freedom
   definitions.push(z3.Eq(z3.Bool.const(selector), z3.And(tx.inputs[index].script.eq(contract.scriptId), bodyFormula)));
   return {
@@ -515,6 +653,7 @@ function buildSite(
     definitions,
     commonConstraints: common,
     cuts,
+    obligationHits,
     maxOutputIndex: stats.maxOutputIndex,
     maxFixedOutputIndex,
   };
@@ -585,6 +724,7 @@ function interpretSite(
   index: number,
   args: { len: Num; val: Num }[],
   stats: InterpretStats,
+  obligationIps?: ReadonlyMap<number, ReadonlyArray<{ id: string; stackIndex: number }>>,
 ): Path[] {
   const makeOptions = (attemptStats: InterpretStats): InterpretOptions => ({
     activeIndex: index,
@@ -594,6 +734,7 @@ function interpretSite(
     ...(contract.literals ? { literals: contract.literals } : {}),
     maxPaths: contract.maxPaths ?? config.maxPathsPerFunction ?? 4096,
     ...(config.maxLoopIterations === undefined ? {} : { maxLoopIterations: config.maxLoopIterations }),
+    ...(obligationIps !== undefined && obligationIps.size > 0 ? { obligationIps } : {}),
   });
   // Run once per count the capacity allows (inputs: the active index needs at least index + 1): exact, as the counts
   // are exclusive and exhaustive. Tried in order, each only when the plainer run cannot resolve an index or loop bound.
@@ -646,6 +787,7 @@ function interpretSite(
       if (attemptStats.fixedOutputReads !== undefined) stats.fixedOutputReads = attemptStats.fixedOutputReads;
       if (attemptStats.walkedOutputReads !== undefined) stats.walkedOutputReads = attemptStats.walkedOutputReads;
       if (attemptStats.beyondCapacity !== undefined) stats.beyondCapacity = attemptStats.beyondCapacity;
+      if (attemptStats.obligationHits !== undefined) stats.obligationHits = attemptStats.obligationHits;
       return result;
     } catch (error) {
       if (isBudgetError(error)) budgetFailure ??= error;

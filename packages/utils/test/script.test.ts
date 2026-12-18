@@ -193,5 +193,45 @@ describe('script utils', () => {
       expect(result.locationData).toHaveLength(2);
       expect(result.requires).toEqual([{ ip: 1, line: 10, message: 'eq failed' }]);
     });
+
+    it('updates proofObligations accurately across OP_SWAP elision and fails closed on other straddling rewrites', () => {
+      // Exact leading OP_SWAP elision: OP_SWAP (0) OP_EQUAL (1) -> OP_EQUAL (0) flips stackIndex 0 -> 1
+      const swapScript = asmToScript('OP_SWAP OP_EQUAL');
+      const swapResult = optimiseBytecode(swapScript, makeLocations(swapScript.length), [], [], [], [], 0, 1000, [
+        { ip: 1, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 5, column: 10 },
+      ]);
+      expect(scriptToAsm(swapResult.script)).toBe('OP_EQUAL');
+      expect(swapResult.proofObligations).toEqual([
+        { ip: 0, stackIndex: 1, struct: 'S', kind: 'exactLength', bytes: 4, line: 5, column: 10 },
+      ]);
+
+      // Pure stack multi-op combine: OP_3 OP_ROLL (0..1) OP_3 OP_ROLL (2..3) -> OP_2SWAP (0) maps ip=2,stack=0 -> ip=0,stack=3
+      const roll2SwapScript = asmToScript('OP_3 OP_ROLL OP_3 OP_ROLL');
+      const roll2SwapResult = optimiseBytecode(
+        roll2SwapScript,
+        makeLocations(roll2SwapScript.length),
+        [],
+        [],
+        [],
+        [],
+        0,
+        1000,
+        [{ ip: 2, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 6, column: 10 }],
+      );
+      expect(scriptToAsm(roll2SwapResult.script)).toBe('OP_2SWAP');
+      expect(roll2SwapResult.proofObligations).toEqual([
+        { ip: 0, stackIndex: 3, struct: 'S', kind: 'exactLength', bytes: 4, line: 6, column: 10 },
+      ]);
+
+      // Non-stack straddling rewrite (OP_NEGATE OP_ADD -> OP_SUB) fails closed with stackIndex = -1 while preserving bytecode
+      const arithScript = asmToScript('OP_NEGATE OP_ADD');
+      const arithResult = optimiseBytecode(arithScript, makeLocations(arithScript.length), [], [], [], [], 0, 1000, [
+        { ip: 1, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 7, column: 10 },
+      ]);
+      expect(scriptToAsm(arithResult.script)).toBe('OP_SUB');
+      expect(arithResult.proofObligations).toEqual([
+        { ip: 0, stackIndex: -1, struct: 'S', kind: 'exactLength', bytes: 4, line: 7, column: 10 },
+      ]);
+    });
   });
 });

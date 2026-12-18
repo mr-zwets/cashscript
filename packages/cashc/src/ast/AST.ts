@@ -392,7 +392,18 @@ export abstract class ExpressionNode extends Node {
   type?: Type;
 }
 
+export interface AstProofObligation {
+  struct: string;
+  kind: 'exactLength' | 'minLength';
+  bytes: number;
+  sourceFile?: string;
+  line: number;
+  column: number;
+}
+
 export class CastNode extends ExpressionNode implements Typed {
+  proofObligation?: AstProofObligation;
+
   constructor(
     public type: Type,
     public expression: ExpressionNode,
@@ -407,7 +418,7 @@ export class CastNode extends ExpressionNode implements Typed {
 }
 
 export class FunctionCallNode extends ExpressionNode {
-  // Set when this call is an `unsafe_<StructName>(expr)` escape-hatch cast resolved in SymbolTableTraversal.
+  // Set when this call is a `<StructName>.unsafe(expr)` escape-hatch cast.
   isUnsafeStructCast?: boolean;
 
   constructor(

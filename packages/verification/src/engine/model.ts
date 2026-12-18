@@ -70,13 +70,15 @@ export interface Utxo {
   present: Bool;
 }
 
-/** A tracked fixed-offset byte slice of a UTXO's NFT commitment, read as a BCH VM script number (`OP_BIN2NUM`). */
+/** A tracked fixed-offset byte slice of a UTXO's NFT commitment, read as a signed or unsigned LE BCH VM script number. */
 export interface CommitmentSliceVar {
   side: 'in' | 'out';
   index: number;
   offset: number;
   len: number;
-  /** Z3 integer constant representing `OP_BIN2NUM(utxo.commitment[offset .. offset + len))`. */
+  /** True when read as an unsigned little-endian integer (`OP_BIN2NUM(slice || 0x00)`), false/omitted for signed. */
+  unsigned?: boolean;
+  /** Z3 integer constant representing the numeric reading of `utxo.commitment[offset .. offset + len)`. */
   expr: Num;
   /** Z3 symbol name of `expr`. */
   symbol: string;
@@ -178,10 +180,37 @@ export function getCommitmentSlice(
   return expr;
 }
 
+/**
+ * Get (or lazily declare) the symbolic unsigned little-endian reading (`OP_BIN2NUM(slice || 0x00)`) of
+ * `commitment[offset .. offset + len)` on `tx.inputs[index]` or `tx.outputs[index]`.
+ */
+export function getUnsignedCommitmentSlice(
+  z3: Z3,
+  tx: SymbolicTx,
+  side: 'in' | 'out',
+  index: number,
+  offset: number,
+  len: number,
+): Num {
+  const key = `${side}${index}.ucommit_${offset}_${len}`;
+  const existing = tx.slices.get(key);
+  if (existing) return existing.expr;
+  const symbol = `${tx.prefix}${key}`;
+  const expr = z3.Int.const(symbol);
+  tx.slices.set(key, { side, index, offset, len, unsigned: true, expr, symbol });
+  return expr;
+}
+
 /** Maximum signed magnitude of a `len`-byte BCH script number (`2^(8*len - 1) - 1`). */
 export function maxScriptNumMagnitude(len: number): bigint {
   if (len <= 0) return 0n;
   return (1n << BigInt(8 * len - 1)) - 1n;
+}
+
+/** Maximum unsigned value of a `len`-byte little-endian integer (`2^(8*len) - 1`). */
+export function maxUnsignedScriptNum(len: number): bigint {
+  if (len <= 0) return 0n;
+  return (1n << BigInt(8 * len)) - 1n;
 }
 
 /** Options controlling which commitment slices receive axioms in `commitmentSliceAxioms`. */
@@ -204,8 +233,11 @@ export interface CommitmentSliceAxiomOptions {
  * Sound BCH VM axioms for commitment slices declared on `tx`:
  *  - signed magnitude bounds for `len`-byte script numbers (`len <= maxNumericSliceBytes`, default 8):
  *    `[-(2^(8*len-1)-1), +(2^(8*len-1)-1)]`
- *  - `[0..1)` linked exactly to `utxo.commitmentHead` via sign-magnitude decoding
- *  - `[0..len)` linked to `utxo.commitment` when `utxo.commitmentLength == len`
+ *  - unsigned bounds for `len`-byte unsigned slices (`OP_BIN2NUM(slice || 0x00)`): `[0, 2^(8*len) - 1]`
+ *  - bit-exact signed/unsigned coupling when both slices are declared at the same `(side, index, offset, len)`:
+ *    `signed == ite(unsigned < 2^(8*len-1), unsigned, 2^(8*len-1) - unsigned)`
+ *  - `[0..1)` linked exactly to `utxo.commitmentHead`
+ *  - `[0..len)` signed slice linked to `utxo.commitment` when `utxo.commitmentLength == len`
  */
 export function commitmentSliceAxioms(z3: Z3, tx: SymbolicTx, options: CommitmentSliceAxiomOptions = {}): Bool[] {
   const maxNumericBytes = options.maxNumericSliceBytes ?? 8;
@@ -214,6 +246,25 @@ export function commitmentSliceAxioms(z3: Z3, tx: SymbolicTx, options: Commitmen
   for (const slice of tx.slices.values()) {
     if (filter && !filter(slice)) continue;
     const utxo = slice.side === 'in' ? tx.inputs[slice.index] : tx.outputs[slice.index];
+    if (slice.unsigned === true) {
+      if (slice.len === 0) {
+        axioms.push(slice.expr.eq(0));
+      } else if (slice.len <= maxNumericBytes) {
+        const maxUnsigned = maxUnsignedScriptNum(slice.len);
+        axioms.push(slice.expr.ge(0), slice.expr.le(z3.Int.val(maxUnsigned)));
+      }
+      if (slice.offset === 0 && slice.len === 1) {
+        axioms.push(z3.Implies(utxo.commitmentLength.ge(1), slice.expr.eq(utxo.commitmentHead)));
+      }
+      if (slice.len >= 1 && slice.len <= maxNumericBytes) {
+        const signed = tx.slices.get(`${slice.side}${slice.index}.commit_${slice.offset}_${slice.len}`);
+        if (signed && (!filter || filter(signed))) {
+          const signBit = z3.Int.val(1n << BigInt(8 * slice.len - 1));
+          axioms.push(signed.expr.eq(z3.If(slice.expr.lt(signBit), slice.expr, signBit.sub(slice.expr))));
+        }
+      }
+      continue;
+    }
     if (slice.len === 0) {
       axioms.push(slice.expr.eq(0));
     } else if (slice.len <= maxNumericBytes) {
@@ -235,6 +286,7 @@ export function commitmentSliceAxioms(z3: Z3, tx: SymbolicTx, options: Commitmen
   for (const tail of tx.tailSlices.values()) {
     const utxo = tail.side === 'in' ? tx.inputs[tail.index] : tx.outputs[tail.index];
     for (const slice of tx.slices.values()) {
+      if (slice.unsigned === true) continue;
       if (filter && !filter(slice)) continue;
       if (slice.side === tail.side && slice.index === tail.index && slice.offset === tail.offset) {
         axioms.push(z3.Implies(utxo.commitmentLength.eq(slice.offset + slice.len), tail.expr.eq(slice.expr)));

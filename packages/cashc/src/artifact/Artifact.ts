@@ -145,7 +145,7 @@ function buildArtifactStructField(field: StructFieldLayout): ArtifactStructField
     const prefix = field.intUnsigned ? 'uint' : 'int';
     return {
       name: field.name,
-      type: `${prefix}${field.intWidth}`,
+      type: `${prefix}${field.intWidth * 8}`,
       size: field.intWidth,
       offset: field.offset,
     };

@@ -474,8 +474,8 @@ const provider = new MockNetworkProvider();
       {
         name: 'Inner',
         fields: [
-          { name: 'minRate', type: 'int2', size: 2, offset: 0 },
-          { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+          { name: 'minRate', type: 'int16', size: 2, offset: 0 },
+          { name: 'maxRate', type: 'int16', size: 2, offset: 2 },
         ],
         fixedSize: 4,
         hasDynamicTail: false,
@@ -484,7 +484,7 @@ const provider = new MockNetworkProvider();
         name: 'Outer',
         fields: [
           { name: 'cfg', type: 'bytes4', struct: 'Inner', size: 4, offset: 0 },
-          { name: 'balance', type: 'int6', size: 6, offset: 4 },
+          { name: 'balance', type: 'int48', size: 6, offset: 4 },
         ],
         fixedSize: 10,
         hasDynamicTail: false,

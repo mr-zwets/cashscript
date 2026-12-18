@@ -54,6 +54,13 @@ export interface StructField {
   type: string;
   offset: number;
   len: number;
+  /** True for unsigned fixed-width integer fields (`uint8`, `uint16`, ..., `uint64`). */
+  unsigned?: boolean;
+}
+
+/** Whether a struct field type string denotes an unsigned fixed-width integer (`uint8`..`uint64`). */
+export function isUnsignedStructFieldType(type: string): boolean {
+  return /^uint(8|16|24|32|40|48|56|64)$/.test(type);
 }
 
 export interface StructDecl {
@@ -643,21 +650,20 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
     throw new KindsError(`${file}: expected capability none|mutable|minting|fungible, found "${capTok}"`);
   }
   const capability = capTok as Capability;
-  let commitment: CommitmentShape | undefined;
+  let exact: string | undefined;
+  let prefix: string | undefined;
+  let length: number | undefined;
+  let minLength: number | undefined;
+  let lengths: number[] | undefined;
   let unique = false;
   let singleUse = false;
 
-  const setCommitment = (next: CommitmentShape): void => {
-    if (commitment !== undefined) {
-      throw new KindsError(
-        `${file}: give at most one commitment modifier (commitment, prefix, commitment.length, len in, commitmentLengths)`,
-      );
-    }
+  const ensureNotFungible = (): void => {
     if (capability === 'fungible') {
       throw new KindsError(`${file}: a fungible-only token has no commitment`);
     }
-    commitment = next;
   };
+  const hasLengthMod = (): boolean => length !== undefined || minLength !== undefined || lengths !== undefined;
   const checkCommitLength = (n: number, what: string): number => {
     if (!Number.isInteger(n) || n < 0 || n > 128) {
       throw new KindsError(`${file}: ${what}: expected an integer from 0 to 128`);
@@ -678,31 +684,48 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
     } else if (mod === 'singleUse') {
       singleUse = true;
     } else if (mod === 'prefix') {
+      ensureNotFungible();
+      if (exact !== undefined || prefix !== undefined) {
+        throw new KindsError(`${file}: cannot combine prefix with exact commitment or duplicate prefix`);
+      }
       const hex = p.expectKind('hex', 'commitment prefix hex').value.slice(2);
       if (hex === '') throw new KindsError(`${file}: empty commitment prefix; leave the commitment out instead`);
       if (hex.length > 256) throw new KindsError(`${file}: commitment prefix longer than 128 bytes`);
-      setCommitment({ prefix: hex });
+      prefix = hex;
     } else if (mod === 'len') {
+      ensureNotFungible();
+      if (exact !== undefined || hasLengthMod()) {
+        throw new KindsError(`${file}: specify at most one commitment length modifier (and not with exact commitment)`);
+      }
       p.expect('in');
-      setCommitment({ lengths: parseIntList(p, file, `${file}: commitment lengths`) });
+      lengths = parseIntList(p, file, `${file}: commitment lengths`);
     } else if (mod === 'commitmentLengths') {
+      ensureNotFungible();
+      if (exact !== undefined || hasLengthMod()) {
+        throw new KindsError(`${file}: specify at most one commitment length modifier (and not with exact commitment)`);
+      }
       p.match(':');
-      setCommitment({ lengths: parseIntList(p, file, `${file}: commitmentLengths`) });
+      lengths = parseIntList(p, file, `${file}: commitmentLengths`);
     } else if (mod === 'commitment') {
+      ensureNotFungible();
       if (p.match('==')) {
+        if (exact !== undefined || prefix !== undefined || hasLengthMod()) {
+          throw new KindsError(`${file}: exact commitment cannot be combined with prefix or length modifiers`);
+        }
         const hex = p.expectKind('hex', 'exact commitment hex').value.slice(2);
         if (hex.length > 256) throw new KindsError(`${file}: exact commitment longer than 128 bytes`);
-        setCommitment({ exact: hex });
+        exact = hex;
       } else if (p.match('.')) {
+        if (exact !== undefined || hasLengthMod()) {
+          throw new KindsError(`${file}: specify at most one commitment length modifier (and not with exact commitment)`);
+        }
         p.expect('length');
         if (p.match('==')) {
-          setCommitment({ length: checkCommitLength(Number(p.expectKind('number', 'length').value), 'commitment.length') });
+          length = checkCommitLength(Number(p.expectKind('number', 'length').value), 'commitment.length');
         } else if (p.match('>=')) {
-          setCommitment({
-            minLength: checkCommitLength(Number(p.expectKind('number', 'minLength').value), 'commitment.length'),
-          });
+          minLength = checkCommitLength(Number(p.expectKind('number', 'minLength').value), 'commitment.length');
         } else if (p.match('in')) {
-          setCommitment({ lengths: parseIntList(p, file, `${file}: commitment.length`) });
+          lengths = parseIntList(p, file, `${file}: commitment.length`);
         } else {
           throw new KindsError(`${file}: expected ==, >=, or in after commitment.length`);
         }
@@ -713,6 +736,28 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
       throw new KindsError(`${file}: unexpected token modifier "${mod}"`);
     }
   }
+
+  if (prefix !== undefined) {
+    const prefixLen = prefix.length / 2;
+    if (length !== undefined && length < prefixLen) {
+      throw new KindsError(`${file}: commitment length ${length} is shorter than prefix (${prefixLen} bytes)`);
+    }
+    if (lengths !== undefined && lengths.every((l) => l < prefixLen)) {
+      throw new KindsError(`${file}: all commitment lengths are shorter than prefix (${prefixLen} bytes)`);
+    }
+  }
+
+  const commitment: CommitmentShape | undefined =
+    exact !== undefined
+      ? { exact }
+      : prefix !== undefined || hasLengthMod()
+        ? {
+            ...(prefix !== undefined ? { prefix } : {}),
+            ...(length !== undefined ? { length } : {}),
+            ...(minLength !== undefined ? { minLength } : {}),
+            ...(lengths !== undefined ? { lengths } : {}),
+          }
+        : undefined;
 
   if (categories.get(category)?.adversarial === true && (unique || singleUse)) {
     throw new KindsError(`${file}: cannot declare unique or singleUse on adversarial category "${category}"`);
@@ -857,18 +902,20 @@ function parseBool(p: Parser, file: string): boolean {
   throw new KindsError(`${file}:${tok.line}: expected true or false, found "${tok.value}"`);
 }
 
-function structFieldWidth(type: string, file: string, line: number): number {
-  if (type === 'byte' || type === 'bytes1' || type === 'int8') return 1;
-  if (type === 'int16') return 2;
-  if (type === 'int32') return 4;
-  if (type === 'int48') return 6;
-  if (type === 'int64') return 8;
-  const m = /^bytes(\d+)$/.exec(type);
-  if (m) {
-    const n = Number(m[1]);
-    if (n >= 1 && n <= 128) return n;
+function structFieldInfo(type: string, file: string, line: number): { len: number; unsigned: boolean } {
+  if (type === 'byte' || type === 'bytes1') return { len: 1, unsigned: false };
+  const intMatch = /^(u?)int(8|16|24|32|40|48|56|64)$/.exec(type);
+  if (intMatch) {
+    return { len: Number(intMatch[2]) / 8, unsigned: intMatch[1] === 'u' };
   }
-  throw new KindsError(`${file}:${line}: unsupported struct field type "${type}" (expected byte or bytes1..bytes128)`);
+  const bytesMatch = /^bytes(\d+)$/.exec(type);
+  if (bytesMatch) {
+    const n = Number(bytesMatch[1]);
+    if (n >= 1 && n <= 128) return { len: n, unsigned: false };
+  }
+  throw new KindsError(
+    `${file}:${line}: unsupported struct field type "${type}" (expected byte, bytes1..bytes128, int8..int64, or uint8..uint64)`,
+  );
 }
 
 function parseStructDecl(p: Parser, file: string, structs: Map<string, StructDecl>): void {
@@ -881,13 +928,13 @@ function parseStructDecl(p: Parser, file: string, structs: Map<string, StructDec
   let offset = 0;
   while (!p.match('}')) {
     const typeTok = p.expectKind('ident', 'struct field type');
-    const len = structFieldWidth(typeTok.value, file, typeTok.line);
+    const { len, unsigned } = structFieldInfo(typeTok.value, file, typeTok.line);
     const fieldName = p.expectKind('ident', 'struct field name').value;
     if (seen.has(fieldName))
       throw new KindsError(`${file}:${typeTok.line}: duplicate field "${fieldName}" in struct ${name}`);
     seen.add(fieldName);
     p.expect(';');
-    fields.push({ name: fieldName, type: typeTok.value, offset, len });
+    fields.push({ name: fieldName, type: typeTok.value, offset, len, ...(unsigned ? { unsigned: true } : {}) });
     offset += len;
     if (offset > 128) throw new KindsError(`${file}:${typeTok.line}: struct ${name} exceeds 128-byte commitment limit`);
   }

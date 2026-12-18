@@ -1047,6 +1047,7 @@ class FunctionLowerer {
         to: expr.type,
         isUnsafe: expr.isUnsafe,
         operand,
+        ...(expr.proofObligation ? { proofObligation: expr.proofObligation } : {}),
         location: end(expr),
       });
     }

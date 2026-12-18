@@ -103,6 +103,19 @@ describe('pure-TS SMT-LIB2 AST builder & DAG serializer (src/engine/smt.ts)', ()
       solver.pop();
       expect(await solver.check()).toBe('sat');
 
+      // Native option forwarding (`timeout` + custom SMT-LIB option without polluting pooled workers)
+      const optSolver = newSolver(z3, 'QF_LIA');
+      optSolver.set('timeout', 5_000);
+      optSolver.set('smt.random_seed', 7);
+      optSolver.add(x.eq(42));
+      expect(await optSolver.check()).toBe('sat');
+      expect(optSolver.model().get('x')).toBe('42');
+      // Subsequent pooled check works cleanly after discarded custom-option worker
+      const nextSolver = newSolver(z3, 'QF_LIA');
+      nextSolver.add(x.eq(9));
+      expect(await nextSolver.check()).toBe('sat');
+      expect(nextSolver.model().get('x')).toBe('9');
+
       // SmtOptimize minimize / maximize + push / pop objective scoping
       const opt = new z3.Optimize();
       opt.add(x.ge(5), x.le(20), y.eq(x.mul(2)));

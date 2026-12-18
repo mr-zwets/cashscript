@@ -133,9 +133,41 @@ async function getWasmContextFallback(): Promise<WasmZ3Context> {
   return holder[WASM_CONTEXT_KEY];
 }
 
-async function checkOptimizeNative(script: string, timeoutMs: number): Promise<SmtCheckResult> {
+function formatNativeOptionValue(value: string | number | boolean): string {
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return String(value);
+  if (/^[A-Za-z0-9_.-]+$/.test(value)) return value;
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+function normalizeNativeOptions(options: ReadonlyMap<string, string | number | boolean>): {
+  timeoutMs: number;
+  setOptionLines: string[];
+  mutatesGlobalState: boolean;
+} {
+  let timeoutMs = DEFAULT_SOLVER_CHECK_TIMEOUT_MS;
+  const setOptionLines: string[] = [];
+  let mutatesGlobalState = false;
+  for (const [rawKey, value] of options) {
+    const cleanKey = rawKey.startsWith(':') ? rawKey.slice(1) : rawKey;
+    if (cleanKey === 'timeout' && typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      timeoutMs = value;
+      continue;
+    }
+    // Map z3-solver's short solver-local parameter names (e.g. `arith.solver`) to SMT-LIB2 module-qualified names.
+    const smtKey = cleanKey.startsWith('arith.') ? `smt.${cleanKey}` : cleanKey;
+    if (!(smtKey === 'smt.arith.solver' && value === 2)) {
+      mutatesGlobalState = true;
+    }
+    setOptionLines.push(`(set-option :${smtKey} ${formatNativeOptionValue(value)})`);
+  }
+  return { timeoutMs, setOptionLines, mutatesGlobalState };
+}
+
+async function checkOptimizeNative(script: string, timeoutMs: number, setOptionLines: string[]): Promise<SmtCheckResult> {
   const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
-  const file = writeQuery(`${script}\n(check-sat)\n(get-model)\n`, 'smt-optimize');
+  const prefix = setOptionLines.length > 0 ? `${setOptionLines.join('\n')}\n` : '';
+  const file = writeQuery(`${prefix}${script}\n(check-sat)\n(get-model)\n`, 'smt-optimize');
   try {
     const outcome = await runProcess(z3Binary({}), [`-T:${seconds}`, '-smt2', file], timeoutMs + 15_000);
     const result = interpretOutcome(outcome);
@@ -150,13 +182,18 @@ async function checkOptimizeNative(script: string, timeoutMs: number): Promise<S
 const defaultCheckBackend: SmtCheckBackend = {
   async check({ logic, script, options, optimize }): Promise<SmtCheckResult> {
     if (await supportsInteractiveZ3()) {
+      const { timeoutMs, setOptionLines, mutatesGlobalState } = normalizeNativeOptions(options);
       if (optimize) {
-        return checkOptimizeNative(script, DEFAULT_SOLVER_CHECK_TIMEOUT_MS);
+        return checkOptimizeNative(script, timeoutMs, setOptionLines);
       }
       const pool = getNativeSolverPool(logic);
       const decision = await pool.withSession(async (session) => {
+        if (setOptionLines.length > 0) session.send(`${setOptionLines.join('\n')}\n`);
         if (script.length > 0) session.send(`${script}\n`);
-        return session.checkSat(DEFAULT_SOLVER_CHECK_TIMEOUT_MS, true);
+        const res = await session.checkSat(timeoutMs, true);
+        // `(set-option ...)` is global across `(pop 1)`, so discard the worker if non-default options were mutated.
+        if (mutatesGlobalState) session.discard();
+        return res;
       });
       if (decision.verdict === 'sat') return { verdict: 'sat', model: decision.model };
       if (decision.verdict === 'unsat') return { verdict: 'unsat' };

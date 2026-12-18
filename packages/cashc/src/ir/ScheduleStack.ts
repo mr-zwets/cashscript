@@ -22,6 +22,7 @@ import {
   parseSourceTags,
   PositionHint,
   PrimitiveType,
+  ProofObligation,
   RequireStatement,
   Script,
   scriptToAsm,
@@ -108,6 +109,7 @@ export interface ScheduleResult {
   requires: RequireStatement[];
   sourceTags: SourceTagEntry[];
   inlineRanges: InlineRange[];
+  proofObligations: ProofObligation[];
   frames: DebugFrame[];
   definedFunctions: CompiledGlobalFunction[];
 }
@@ -123,6 +125,7 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
   const outRequires: RequireStatement[] = [];
   const outSourceTags: SourceTagEntry[] = [];
   const outInlineRanges: IRInlineRange[] = [];
+  const outProofObligations: ProofObligation[] = [];
   const ipOffset = contract.contractParams.length;
 
   const pushOut = (op: OpOrData, loc: SingleLocationData): void => {
@@ -146,6 +149,7 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
       });
     }
     outInlineRanges.push(...sched.inlineRanges);
+    outProofObligations.push(...sched.proofObligations);
   };
 
   // 1. Compile global functions in topological dependency order & decide OP_DEFINE vs inline
@@ -240,11 +244,21 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
     }
   }
 
-  mergeInlinedDebugInfo(outInlineRanges, outRequires, outLogs, outSourceTags, ipOffset);
+  mergeInlinedDebugInfo(outInlineRanges, outRequires, outLogs, outSourceTags, outProofObligations, ipOffset);
 
   // Minimally encode pushes via Script -> ASM -> Script, then apply standard peephole rules
   const rawScript = asmToScript(scriptToAsm(out));
-  const optimised = optimiseBytecode(rawScript, outLocs, outLogs, outRequires, outSourceTags, outInlineRanges, ipOffset);
+  const optimised = optimiseBytecode(
+    rawScript,
+    outLocs,
+    outLogs,
+    outRequires,
+    outSourceTags,
+    outInlineRanges,
+    ipOffset,
+    undefined,
+    outProofObligations,
+  );
 
   const frames: DebugFrame[] = [];
   for (const g of toDefine) {
@@ -264,6 +278,7 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
     requires: optimised.requires,
     sourceTags: optimised.sourceTags,
     inlineRanges: optimised.inlineRanges,
+    proofObligations: optimised.proofObligations,
     frames,
     definedFunctions,
   };
@@ -390,11 +405,12 @@ function compileGlobalFunctions(contract: IRContract, options: ScheduleOptions):
         requires: [],
         sourceTags: [],
         inlineRanges: [],
+        proofObligations: [],
       };
     } else {
       const sched = new FunctionScheduler(fn, [...fn.entryStack], result, 0);
       sched.schedule();
-      mergeInlinedDebugInfo(sched.inlineRanges, sched.requires, sched.logs, sched.sourceTags, 0);
+      mergeInlinedDebugInfo(sched.inlineRanges, sched.requires, sched.logs, sched.sourceTags, sched.proofObligations, 0);
       const rawBody = asmToScript(scriptToAsm(sched.script));
       optResult = optimiseBytecode(
         rawBody,
@@ -404,6 +420,8 @@ function compileGlobalFunctions(contract: IRContract, options: ScheduleOptions):
         sched.sourceTags,
         sched.inlineRanges,
         0,
+        undefined,
+        sched.proofObligations,
       );
     }
     const optBody = optResult.script;
@@ -458,6 +476,7 @@ class FunctionScheduler {
   readonly requires: RequireStatement[] = [];
   readonly sourceTags: SourceTagEntry[] = [];
   readonly inlineRanges: IRInlineRange[] = [];
+  readonly proofObligations: ProofObligation[] = [];
 
   private mainStack: ValueId[];
   private altStack: ValueId[] = [];
@@ -2527,6 +2546,13 @@ class FunctionScheduler {
         if (ops.length > 0) {
           this.emitOpSequence(ops, 1, 1);
         }
+        if (node.proofObligation) {
+          this.proofObligations.push({
+            ip: this.nextIp,
+            stackIndex: 0,
+            ...node.proofObligation,
+          });
+        }
         return;
       }
 
@@ -3386,6 +3412,7 @@ function buildIRDebugFrame(fn: IRFunction, optimised: OptimiseBytecodeResult, fu
     logs: optimised.logs,
     requires: optimised.requires,
     inlineRanges: generateInlineRanges(optimised.inlineRanges) || undefined,
+    ...(optimised.proofObligations.length > 0 ? { proofObligations: optimised.proofObligations } : {}),
   };
 }
 
@@ -3394,6 +3421,7 @@ function mergeInlinedDebugInfo(
   requires: RequireStatement[],
   logs: LogEntry[],
   sourceTags: SourceTagEntry[],
+  proofObligations: ProofObligation[],
   ipOffset: number,
 ): void {
   for (const { startIp, frame, line } of inlineRanges) {
@@ -3420,11 +3448,20 @@ function mergeInlinedDebugInfo(
         endIndex: entry.endIndex + startIndex,
       })),
     );
+    if (frame.proofObligations && frame.proofObligations.length > 0) {
+      proofObligations.push(
+        ...frame.proofObligations.map((entry) => ({
+          ...entry,
+          ip: entry.ip + startIp,
+        })),
+      );
+    }
   }
 
   requires.sort((a, b) => a.ip - b.ip);
   logs.sort((a, b) => a.ip - b.ip);
   sourceTags.sort((a, b) => a.startIndex - b.startIndex);
+  proofObligations.sort((a, b) => a.ip - b.ip);
 }
 
 function collectAllReferencedIds(fn: IRFunction): Set<ValueId> {

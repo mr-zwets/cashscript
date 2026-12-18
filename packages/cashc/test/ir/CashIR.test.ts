@@ -232,7 +232,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(metrics(gIr.artifact.bytecode).bytes).toBeLessThanOrEqual(metrics(gStock.bytecode).bytes);
   });
 
-  it('automatically outlines shared verification sequences across arms via OP_DEFINE', () => {
+  it('gates cross-arm OP_DEFINE outlining behind opt-in allowOutlineCostOverhead (off by default)', () => {
     const source = `
       pragma cashscript ^0.14.0;
       contract SharedVerifyArms(bytes32 cat) {
@@ -255,10 +255,15 @@ describe('CashIR v2 optimising backend', () => {
       }
     `;
     const stock = compileString(source);
-    const ir = compileStringWithIR(source);
+    // Default CashIR: zero OP_DEFINE / OP_INVOKE opCost overhead!
+    const irDefault = compileStringWithIR(source);
+    expect(irDefault.scheduled.definedFunctions).toHaveLength(0);
+    expect(irDefault.artifact.bytecode).not.toContain('OP_DEFINE');
 
-    expect(ir.scheduled.definedFunctions.some((f) => f.name.startsWith('__cashir_outline_'))).toBe(true);
-    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+    // Opt-in allowOutlineCostOverhead: outlines shared verification sequences cleanly
+    const irOutlined = compileStringWithIR(source, { allowOutlineCostOverhead: true });
+    expect(irOutlined.scheduled.definedFunctions.some((f) => f.name.startsWith('__cashir_outline_'))).toBe(true);
+    expect(metrics(irOutlined.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
   });
 
   it('compiles all valid-contract-files fixtures without errors', () => {
@@ -1343,7 +1348,7 @@ describe('CashIR v2 optimising backend', () => {
         }
       }
     `;
-    const first = compileStringWithIR(collisionSrc);
+    const first = compileStringWithIR(collisionSrc, { allowOutlineCostOverhead: true });
     expect(first.ir.globalFunctions).toHaveLength(1);
     expect(first.ir.globalFunctions[0].name).toBe('__cashir_outline_0');
 
@@ -1353,7 +1358,7 @@ describe('CashIR v2 optimising backend', () => {
       ...first.ir,
       globalFunctions: [{ ...first.ir.globalFunctions[0], name: '__cashir_outline_1' }],
     };
-    const second = optimizeIRContract(renamed);
+    const second = optimizeIRContract(renamed, { allowOutlineCostOverhead: true });
     expect(second.globalFunctions).toHaveLength(2);
     const names = second.globalFunctions.map((g) => g.name);
     expect(names).toContain('__cashir_outline_1');
@@ -1511,5 +1516,79 @@ describe('CashIR v2 optimising backend', () => {
     const paramNzIr = compileStringWithIR(paramNegZeroSrc).artifact;
     expect(evalContract(paramNzStock.bytecode, [negZero, posZero4])).toBe(true);
     expect(evalContract(paramNzIr.bytecode, [negZero, posZero4])).toBe(true);
+  });
+
+  it('eliminates uintN passthrough identity round-trips (0 OP_NUM2BIN / 0 OP_BIN2NUM) and folds >64-bit BigInt constants', () => {
+    // 1. Copying a uint32 field from `src` into `dst` via struct literal / .with() eliminates the entire
+    //    `0x00 OP_CAT OP_BIN2NUM OP_5 OP_NUM2BIN OP_4 OP_SPLIT 0x00 OP_EQUALVERIFY` round-trip!
+    const passthroughSrc = `
+      pragma cashscript ^0.14.0;
+      struct PriceRecord {
+        uint32 timestamp;
+        bytes4 price;
+      }
+      contract UintPassthrough() {
+        function copyTs(PriceRecord src, bytes4 newPrice, bytes8 expected) {
+          PriceRecord updated = PriceRecord({ timestamp: src.timestamp, price: newPrice });
+          require(updated == expected);
+        }
+      }
+    `;
+    const ptIr = compileStringWithIR(passthroughSrc).artifact;
+    const ptOps = asmToScript(ptIr.bytecode);
+    expect(ptOps.filter((op) => op === Op.OP_NUM2BIN)).toHaveLength(0);
+    expect(ptOps.filter((op) => op === Op.OP_BIN2NUM)).toHaveLength(0);
+
+    const newPrice = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    for (const tsBytes of [
+      new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00000000
+      new Uint8Array([0xff, 0xff, 0xff, 0x7f]), // 0x7fffffff
+      new Uint8Array([0x00, 0x00, 0x00, 0x80]), // 0x80000000 (Y2038)
+      new Uint8Array([0xff, 0xff, 0xff, 0xff]), // 0xffffffff (uint32 max)
+    ]) {
+      const srcBytes = new Uint8Array([...tsBytes, 0x11, 0x22, 0x33, 0x44]);
+      const expected = new Uint8Array([...tsBytes, ...newPrice]);
+      expect(evalContract(ptIr.bytecode, [srcBytes, newPrice, expected])).toBe(true);
+    }
+
+    // 2. BCH-2026 BigInt constant folding above signed 64-bit max (e.g. uint64 max = 2^64 - 1 = 18446744073709551615)
+    const bigIntFoldSrc = `
+      pragma cashscript ^0.14.0;
+      contract BigIntFold() {
+        function spend(int x) {
+          int u64Max = 18446744073709551614 + 1;
+          require(x == u64Max);
+        }
+      }
+    `;
+    const bigIr = compileStringWithIR(bigIntFoldSrc).artifact;
+    const bigOps = asmToScript(bigIr.bytecode);
+    // `18446744073709551614 + 1` MUST fold at compile time (0 OP_ADD, 0 OP_1ADD)
+    expect(bigOps.filter((op) => op === Op.OP_ADD || op === Op.OP_1ADD)).toHaveLength(0);
+    expect(evalContract(bigIr.bytecode, [encodeInt((1n << 64n) - 1n)])).toBe(true);
+    expect(evalContract(bigIr.bytecode, [encodeInt((1n << 64n) - 2n)])).toBe(false);
+  });
+
+  it('does not fold uintN passthrough hi == 0x00 when part0 is unused and source split may trap', () => {
+    const src = `
+      contract UnusedLoSplitTrap() {
+        function spend(bytes raw) {
+          (bytes4 unused lo, byte hi) = toPaddedBytes(int(raw.split(4)[0] + 0x00), 5).split(4);
+          require(hi == 0x00);
+        }
+      }
+    `;
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src).artifact;
+
+    // 0-byte `raw` MUST trap on `raw.split(4)[0]` in both Stock and CashIR v2
+    expect(evalContract(stock.bytecode, [new Uint8Array()])).toBe(false);
+    expect(evalContract(ir.bytecode, [new Uint8Array()])).toBe(false);
+    // 3-byte `raw` MUST also trap
+    expect(evalContract(stock.bytecode, [Uint8Array.of(0x01, 0x02, 0x03)])).toBe(false);
+    expect(evalContract(ir.bytecode, [Uint8Array.of(0x01, 0x02, 0x03)])).toBe(false);
+    // 4-byte `raw` succeeds in both Stock and CashIR v2
+    expect(evalContract(stock.bytecode, [Uint8Array.of(0xff, 0xff, 0xff, 0xff)])).toBe(true);
+    expect(evalContract(ir.bytecode, [Uint8Array.of(0xff, 0xff, 0xff, 0xff)])).toBe(true);
   });
 });

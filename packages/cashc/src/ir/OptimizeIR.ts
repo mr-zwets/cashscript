@@ -1,5 +1,5 @@
 import { binToHex, flattenBinArray, padMinimallyEncodedVmNumber } from '@bitauth/libauth';
-import { BytesType, decodeInt, encodeInt, PrimitiveType, TupleType } from '@cashscript/utils';
+import { BytesType, decodeIntFromFixedBytes, encodeInt, PrimitiveType, TupleType } from '@cashscript/utils';
 import { GlobalFunction } from '../ast/Globals.js';
 import { BinaryOperator, NullaryOperator, UnaryOperator } from '../ast/Operator.js';
 import { compileCast } from '../generation/utils.js';
@@ -20,20 +20,27 @@ import {
   isCheapReemit,
   isCommutativeBinaryOp,
   isDeeplyTotal,
+  isTotalNode,
   producesValidVmNumber,
   replaceNodeOperands,
   ValueId,
 } from './CashIR.js';
 
-const MIN_VM_INT = -(2n ** 63n - 1n);
-const MAX_VM_INT = 2n ** 63n - 1n;
 const MAX_STACK_ITEM_SIZE = 10000;
 
 function inVmIntRange(v: bigint): boolean {
-  return v >= MIN_VM_INT && v <= MAX_VM_INT;
+  return encodeInt(v).byteLength <= MAX_STACK_ITEM_SIZE;
 }
 
-export function optimizeIRContract(contract: IRContract): IRContract {
+export interface OptimizeIROptions {
+  /**
+   * Allow automatic cross-arm `OP_DEFINE` outlining that trades extra runtime opCost
+   * (`OP_DEFINE` + `OP_INVOKE`) for smaller contract byte size. Defaults to `false`.
+   */
+  allowOutlineCostOverhead?: boolean;
+}
+
+export function optimizeIRContract(contract: IRContract, options: OptimizeIROptions = {}): IRContract {
   const globalFunctions = contract.globalFunctions.map(optimizeIRFunction);
   const functions = contract.functions.map(optimizeIRFunction);
   const result: IRContract = {
@@ -42,8 +49,8 @@ export function optimizeIRContract(contract: IRContract): IRContract {
     functions,
   };
 
-  // Automatic cross-arm OP_DEFINE outlining for multi-function contracts
-  if (result.functions.length >= 2) {
+  // Automatic cross-arm OP_DEFINE outlining (opt-in because OP_DEFINE + OP_INVOKE adds runtime opCost)
+  if (options.allowOutlineCostOverhead && result.functions.length >= 2) {
     outlineSharedArmStatements(result);
   }
 
@@ -209,6 +216,21 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
     });
   };
 
+  const checkedParamBounds = collectCheckedParamBounds(fn);
+  const splitPart0BySplit = new Map<ValueId, ValueId[]>();
+  let hasSplitPart1 = false;
+  for (const [vid, n] of fn.values) {
+    if (n.kind === 'SplitPart') {
+      if (n.part === 0) {
+        const list = splitPart0BySplit.get(n.split);
+        if (list) list.push(vid);
+        else splitPart0BySplit.set(n.split, [vid]);
+      } else {
+        hasSplitPart1 = true;
+      }
+    }
+  }
+  const blockUsage = hasSplitPart1 && splitPart0BySplit.size > 0 ? computeBlockValueUsage(fn) : undefined;
   const ids = [...fn.values.keys()].sort((a, b) => a - b);
   for (const id of ids) {
     const raw = fn.values.get(id);
@@ -218,12 +240,12 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
 
     if (node.kind === 'Cast') {
       const castOps = compileCast(node.from, node.to, node.isUnsafe);
-      if (castOps.length === 0) {
+      if (castOps.length === 0 && !node.proofObligation) {
         remap.set(id, node.operand);
         continue;
       }
       const c = getConst(fn, node.operand);
-      if (c) {
+      if (c && !node.proofObligation) {
         if (node.from === PrimitiveType.INT && node.to === PrimitiveType.BOOL && c.kind === 'int') {
           replaceWithConst(id, node, { kind: 'bool', value: c.value !== 0n });
           continue;
@@ -246,9 +268,9 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
           }
         }
         if (node.from instanceof BytesType && node.to === PrimitiveType.INT && c.kind === 'bytes') {
-          if (c.value.byteLength <= 8) {
+          if (c.value.byteLength <= MAX_STACK_ITEM_SIZE) {
             try {
-              const decoded = decodeInt(c.value);
+              const decoded = decodeIntFromFixedBytes(c.value);
               if (inVmIntRange(decoded)) {
                 replaceWithConst(id, node, { kind: 'int', value: decoded });
                 continue;
@@ -496,6 +518,34 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
             continue;
           }
         }
+        // Eliminate uintN passthrough identity round-trip:
+        // `SplitPart(Split(toPaddedBytes(int(x + 0x00), N + 1), N), 0)` -> `x`
+        // `SplitPart(Split(toPaddedBytes(int(x + 0x00), N + 1), N), 1)` -> `0x00`
+        // whenever `x` is statically proven to have exact byte length N (1..8)!
+        // For `part === 1`, only collapse to `0x00` when `x` is guaranteed total (no trap / no proofObligation)
+        // OR the sibling `part === 0` is unconditionally evaluated wherever `part === 1` is used.
+        if (indexC?.kind === 'int' && indexC.value >= 1n && indexC.value <= 8n) {
+          const passthroughSrc = findUintPassthroughSource(
+            fn,
+            resolve,
+            splitNode.input,
+            Number(indexC.value),
+            checkedParamBounds,
+          );
+          if (passthroughSrc !== undefined) {
+            if (node.part === 0) {
+              remap.set(id, passthroughSrc);
+              continue;
+            }
+            const safeToFoldPart1 =
+              isGuaranteedTotalForPassthrough(fn, resolve, passthroughSrc, checkedParamBounds) ||
+              (blockUsage !== undefined && isSiblingPart0LiveAtAllUses(blockUsage, splitPart0BySplit, id, node.split));
+            if (safeToFoldPart1) {
+              replaceWithConst(id, node, { kind: 'bytes', value: Uint8Array.of(0x00) });
+              continue;
+            }
+          }
+        }
       }
     }
   }
@@ -530,6 +580,301 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
   if (remap.size > 0) {
     rewriteFunctionValues(fn, remap);
   }
+}
+
+function collectCheckedParamBounds(fn: IRFunction): Map<ValueId, number> {
+  const bounds = new Map<ValueId, number>();
+  for (const stmt of fn.body.statements) {
+    if (stmt.kind === 'ParamSizeCheck') {
+      bounds.set(stmt.param, stmt.bound);
+    }
+  }
+  return bounds;
+}
+
+function knownExactByteLength(
+  fn: IRFunction,
+  resolve: (id: ValueId) => ValueId,
+  id: ValueId,
+  checkedParamBounds: Map<ValueId, number>,
+  visited = new Set<ValueId>(),
+): number | undefined {
+  const rid = resolve(id);
+  if (visited.has(rid)) return undefined;
+  visited.add(rid);
+  const node = fn.values.get(rid);
+  if (!node) return undefined;
+
+  switch (node.kind) {
+    case 'Const':
+      return node.value.kind === 'bytes' ? node.value.value.byteLength : undefined;
+    case 'Param':
+      return checkedParamBounds.get(rid);
+    case 'SplitPart': {
+      const splitNode = fn.values.get(resolve(node.split));
+      if (splitNode?.kind !== 'Split') return undefined;
+      const idxC = getConst(fn, resolve(splitNode.index));
+      if (idxC?.kind !== 'int' || idxC.value < 0n || idxC.value > BigInt(MAX_STACK_ITEM_SIZE)) return undefined;
+      const k = Number(idxC.value);
+      if (node.part === 0) return k;
+      const baseLen = knownExactByteLength(fn, resolve, splitNode.input, checkedParamBounds, visited);
+      return baseLen !== undefined && k <= baseLen ? baseLen - k : undefined;
+    }
+    case 'Binary':
+      if (!node.numeric && node.op === BinaryOperator.PLUS) {
+        const l = knownExactByteLength(fn, resolve, node.left, checkedParamBounds, visited);
+        const r = knownExactByteLength(fn, resolve, node.right, checkedParamBounds, visited);
+        return l !== undefined && r !== undefined ? l + r : undefined;
+      }
+      return undefined;
+    case 'Unary':
+      if (node.op === UnaryOperator.REVERSE || node.op === UnaryOperator.INVERT) {
+        return knownExactByteLength(fn, resolve, node.operand, checkedParamBounds, visited);
+      }
+      return undefined;
+    case 'Cast':
+      if (!node.isUnsafe && node.from === PrimitiveType.INT && node.to instanceof BytesType && node.to.bound !== undefined) {
+        return node.to.bound;
+      }
+      if (node.isUnsafe || compileCast(node.from, node.to, node.isUnsafe).length === 0) {
+        return knownExactByteLength(fn, resolve, node.operand, checkedParamBounds, visited);
+      }
+      return undefined;
+    case 'BuiltinCall':
+      if (node.fn === GlobalFunction.TO_PADDED_BYTES && node.args.length === 2) {
+        const lenC = getConst(fn, resolve(node.args[1]));
+        if (lenC?.kind === 'int' && lenC.value >= 0n && lenC.value <= BigInt(MAX_STACK_ITEM_SIZE)) {
+          return Number(lenC.value);
+        }
+      }
+      if (node.fn === GlobalFunction.SHA256 || node.fn === GlobalFunction.HASH256) return 32;
+      if (node.fn === GlobalFunction.RIPEMD160 || node.fn === GlobalFunction.SHA1 || node.fn === GlobalFunction.HASH160) {
+        return 20;
+      }
+      return undefined;
+    case 'Introspect':
+      return node.op === UnaryOperator.INPUT_OUTPOINT_HASH ? 32 : undefined;
+    default:
+      return undefined;
+  }
+}
+
+function isGuaranteedTotalForPassthrough(
+  fn: IRFunction,
+  resolve: (id: ValueId) => ValueId,
+  id: ValueId,
+  checkedParamBounds: Map<ValueId, number>,
+  visited = new Set<ValueId>(),
+): boolean {
+  const rid = resolve(id);
+  if (visited.has(rid)) return true;
+  visited.add(rid);
+  const node = fn.values.get(rid);
+  if (!node) return false;
+  if (node.kind === 'Cast' && node.proofObligation) return false;
+  if (node.kind === 'SplitPart') {
+    const splitNode = fn.values.get(resolve(node.split));
+    if (splitNode?.kind !== 'Split') return false;
+    const idxC = getConst(fn, resolve(splitNode.index));
+    if (idxC?.kind !== 'int' || idxC.value < 0n || idxC.value > BigInt(MAX_STACK_ITEM_SIZE)) return false;
+    const baseLen = knownExactByteLength(fn, resolve, splitNode.input, checkedParamBounds);
+    if (baseLen === undefined || Number(idxC.value) > baseLen) return false;
+    return isGuaranteedTotalForPassthrough(fn, resolve, splitNode.input, checkedParamBounds, visited);
+  }
+  if (!isTotalNode(node)) return false;
+  for (const opId of getNodeOperands(node)) {
+    if (!isGuaranteedTotalForPassthrough(fn, resolve, opId, checkedParamBounds, visited)) return false;
+  }
+  return true;
+}
+
+interface BlockValueUsage {
+  uncondInBlock: Map<IRBlock, Set<ValueId>>;
+  usedInBlocks: Map<ValueId, Set<IRBlock>>;
+}
+
+function computeBlockValueUsage(fn: IRFunction): BlockValueUsage {
+  const directPhiUses = computeDirectPhiUses(fn);
+  const uncondInBlock = new Map<IRBlock, Set<ValueId>>();
+  const usedInBlocks = new Map<ValueId, Set<IRBlock>>();
+
+  const recordUse = (id: ValueId, block: IRBlock, targetUncond?: Set<ValueId>, visited = new Set<ValueId>()): void => {
+    if (visited.has(id)) return;
+    visited.add(id);
+    if (targetUncond) targetUncond.add(id);
+    let blocks = usedInBlocks.get(id);
+    if (!blocks) {
+      blocks = new Set<IRBlock>();
+      usedInBlocks.set(id, blocks);
+    }
+    blocks.add(block);
+    const node = fn.values.get(id);
+    if (!node) return;
+    for (const opId of getNodeOperands(node)) {
+      recordUse(opId, block, targetUncond, visited);
+    }
+  };
+
+  const walkBlock = (block: IRBlock, inheritedUncond: Set<ValueId>, extraUncondRoots: ValueId[]): void => {
+    const blockUncond = new Set<ValueId>(inheritedUncond);
+    for (const rootId of extraUncondRoots) {
+      recordUse(rootId, block, blockUncond);
+    }
+
+    for (const stmt of block.statements) {
+      switch (stmt.kind) {
+        case 'Require':
+          recordUse(stmt.condition, block, blockUncond);
+          break;
+        case 'TimeCheck':
+          recordUse(stmt.value, block, blockUncond);
+          break;
+        case 'ParamSizeCheck':
+          recordUse(stmt.param, block, blockUncond);
+          break;
+        case 'KeepAlive':
+          recordUse(stmt.value, block, blockUncond);
+          break;
+        case 'Log':
+          for (const arg of stmt.args) {
+            if (arg.kind === 'value') recordUse(arg.value, block, blockUncond);
+          }
+          break;
+        case 'UserCallStmt':
+          for (const argId of stmt.args) recordUse(argId, block, blockUncond);
+          break;
+        case 'Return':
+          for (const valId of stmt.values) recordUse(valId, block, blockUncond);
+          break;
+        case 'Branch':
+          recordUse(stmt.condition, block, blockUncond);
+          if (!stmt.elseBlock) {
+            for (const phi of stmt.phis) {
+              if (directPhiUses.has(phi.id)) {
+                recordUse(phi.elseVal, block);
+              }
+            }
+          }
+          break;
+        case 'Loop':
+          for (const h of stmt.hoisted) recordUse(h, block, blockUncond);
+          for (const phi of stmt.phis) recordUse(phi.initVal, block, blockUncond);
+          if (stmt.loopKind !== 'doWhile') {
+            recordUse(stmt.condition, block, blockUncond);
+          }
+          break;
+      }
+    }
+
+    uncondInBlock.set(block, blockUncond);
+
+    for (const stmt of block.statements) {
+      if (stmt.kind === 'Branch') {
+        const thenRoots: ValueId[] = [];
+        const elseRoots: ValueId[] = [];
+        for (const phi of stmt.phis) {
+          if (directPhiUses.has(phi.id)) {
+            thenRoots.push(phi.thenVal);
+            elseRoots.push(phi.elseVal);
+          }
+        }
+        walkBlock(stmt.thenBlock, blockUncond, thenRoots);
+        if (stmt.elseBlock) {
+          walkBlock(stmt.elseBlock, blockUncond, elseRoots);
+        }
+      } else if (stmt.kind === 'Loop') {
+        const bodyRoots: ValueId[] = [];
+        for (const phi of stmt.phis) {
+          if (directPhiUses.has(phi.id) || directPhiUses.has(phi.exitId)) {
+            bodyRoots.push(phi.nextVal);
+          }
+        }
+        if (stmt.loopKind === 'doWhile') {
+          bodyRoots.push(stmt.condition);
+        }
+        walkBlock(stmt.body, blockUncond, bodyRoots);
+      }
+    }
+  };
+
+  walkBlock(fn.body, new Set<ValueId>(), []);
+  return { uncondInBlock, usedInBlocks };
+}
+
+function isSiblingPart0LiveAtAllUses(
+  usage: BlockValueUsage,
+  splitPart0BySplit: Map<ValueId, ValueId[]>,
+  part1Id: ValueId,
+  splitId: ValueId,
+): boolean {
+  const part0Ids = splitPart0BySplit.get(splitId);
+  if (!part0Ids || part0Ids.length === 0) return false;
+  const useBlocks = usage.usedInBlocks.get(part1Id);
+  if (!useBlocks || useBlocks.size === 0) return false;
+  for (const block of useBlocks) {
+    const uncond = usage.uncondInBlock.get(block);
+    if (!uncond || !part0Ids.some((p0) => uncond.has(p0))) return false;
+  }
+  return true;
+}
+
+function findUintPassthroughSource(
+  fn: IRFunction,
+  resolve: (id: ValueId) => ValueId,
+  splitInputId: ValueId,
+  width: number,
+  checkedParamBounds: Map<ValueId, number>,
+): ValueId | undefined {
+  const num2BinNode = fn.values.get(resolve(splitInputId));
+  if (!num2BinNode) return undefined;
+
+  let intArgId: ValueId | undefined;
+  if (
+    num2BinNode.kind === 'BuiltinCall' &&
+    num2BinNode.fn === GlobalFunction.TO_PADDED_BYTES &&
+    num2BinNode.args.length === 2
+  ) {
+    const lenC = getConst(fn, resolve(num2BinNode.args[1]));
+    if (lenC?.kind === 'int' && lenC.value === BigInt(width + 1)) {
+      intArgId = resolve(num2BinNode.args[0]);
+    }
+  } else if (
+    num2BinNode.kind === 'Cast' &&
+    !num2BinNode.isUnsafe &&
+    num2BinNode.from === PrimitiveType.INT &&
+    num2BinNode.to instanceof BytesType &&
+    num2BinNode.to.bound === width + 1
+  ) {
+    intArgId = resolve(num2BinNode.operand);
+  }
+  if (intArgId === undefined) return undefined;
+
+  const castNode = fn.values.get(intArgId);
+  if (
+    !castNode ||
+    castNode.kind !== 'Cast' ||
+    castNode.isUnsafe ||
+    !(castNode.from instanceof BytesType) ||
+    castNode.to !== PrimitiveType.INT
+  ) {
+    return undefined;
+  }
+
+  const catNode = fn.values.get(resolve(castNode.operand));
+  if (!catNode || catNode.kind !== 'Binary' || catNode.numeric || catNode.op !== BinaryOperator.PLUS) {
+    return undefined;
+  }
+
+  const rhsC = getConst(fn, resolve(catNode.right));
+  if (rhsC?.kind !== 'bytes' || rhsC.value.byteLength !== 1 || rhsC.value[0] !== 0x00) {
+    return undefined;
+  }
+
+  const srcId = resolve(catNode.left);
+  if (knownExactByteLength(fn, resolve, srcId, checkedParamBounds) !== width) {
+    return undefined;
+  }
+  return srcId;
 }
 
 function findSameWidthPaddedInner(
@@ -727,6 +1072,7 @@ function canonicalNodeKey(node: IRNode): string | undefined {
     case 'Unary':
       return `U:${node.op}:${node.operand}`;
     case 'Cast':
+      if (node.proofObligation) return undefined;
       return `K:${node.from.toString()}:${node.to.toString()}:${node.isUnsafe}:${node.operand}`;
     case 'Binary': {
       let a = node.left;
@@ -1429,12 +1775,19 @@ function collectObservedSliceIds(fn: IRFunction, sliceMap: Map<ValueId, SliceInf
 }
 
 function eliminateDeadCode(fn: IRFunction): void {
-  // 0. Strip KeepAlive statements whose value folded to a deeply total expression
-  //    BEFORE phi liveness so dead phis referenced only by folded-total KeepAlives are pruned.
+  // 0. Strip KeepAlive statements whose value folded to a deeply total expression AND
+  //    drop trivially-true Require(Const(true)) (e.g. folded uintN passthrough hi == 0x00 checks)
+  //    BEFORE phi liveness so dead phis referenced only by folded-total statements are pruned.
   const stripTotalKeepAlives = (block: IRBlock): void => {
     block.statements = block.statements.filter((stmt) => {
       if (stmt.kind === 'KeepAlive') {
         return !isDeeplyTotal(fn.values, stmt.value);
+      }
+      if (stmt.kind === 'Require') {
+        const cond = getConst(fn, stmt.condition);
+        if (cond?.kind === 'bool' && cond.value === true) {
+          return false;
+        }
       }
       if (stmt.kind === 'Branch') {
         stripTotalKeepAlives(stmt.thenBlock);
@@ -2203,6 +2556,10 @@ function outlineSharedArmStatements(contract: IRContract): void {
         case 'Unary':
           return `U:${node.op}(${encodeExpr(node.operand)})`;
         case 'Cast':
+          if (node.proofObligation) {
+            unsafe = true;
+            return '?';
+          }
           return `K:${node.from.toString()}:${node.to.toString()}:${node.isUnsafe}(${encodeExpr(node.operand)})`;
         case 'Binary':
           return `B:${node.op}:${node.numeric}(${encodeExpr(node.left)},${encodeExpr(node.right)})`;

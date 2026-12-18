@@ -39,6 +39,8 @@ export {
   type CashProofOptions,
   type CashProofProver,
   type CashProofResult,
+  type CompileCashIROptions,
+  type CompileStringWithIROptions,
   type ContractValidationResult,
   type CutBlockValidationResult,
   type ExtractedArm,

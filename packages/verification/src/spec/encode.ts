@@ -94,23 +94,37 @@ function encodeToken(z3: Z3, utxo: Utxo, pattern: TokenPattern, polarity: Polari
 
 function encodeCommitment(z3: Z3, utxo: Utxo, pattern: CommitmentPattern | undefined, polarity: Polarity): Bool {
   if (pattern === undefined) return z3.Bool.val(true);
-  if (pattern.length !== undefined) return utxo.commitmentLength.eq(pattern.length);
-  if (pattern.minLength !== undefined) return utxo.commitmentLength.ge(pattern.minLength);
+  const parts: Bool[] = [];
+  if (pattern.exact !== undefined) {
+    parts.push(exactCommitment(z3, utxo, hexToBytes(pattern.exact), polarity));
+  }
+  if (pattern.prefix !== undefined) {
+    const prefix = hexToBytes(pattern.prefix);
+    if (prefix.length > 0) {
+      // a one-byte prefix is exact ("non-empty with that first byte"); a longer one is known only by its first byte,
+      // and under-approximated by the commitment being exactly the prefix
+      if (prefix.length === 1 || polarity === 'over') {
+        parts.push(z3.And(utxo.commitmentLength.ge(prefix.length), utxo.commitmentHead.eq(prefix[0])));
+      } else {
+        parts.push(exactCommitment(z3, utxo, prefix, 'under'));
+      }
+    }
+  }
+  if (pattern.length !== undefined) {
+    parts.push(utxo.commitmentLength.eq(pattern.length));
+  }
+  if (pattern.minLength !== undefined) {
+    parts.push(utxo.commitmentLength.ge(pattern.minLength));
+  }
   if (pattern.lengths !== undefined) {
-    return any(
-      z3,
-      pattern.lengths.map((len) => utxo.commitmentLength.eq(len)),
+    parts.push(
+      any(
+        z3,
+        pattern.lengths.map((len) => utxo.commitmentLength.eq(len)),
+      ),
     );
   }
-  if (pattern.exact !== undefined) return exactCommitment(z3, utxo, hexToBytes(pattern.exact), polarity);
-  const prefix = hexToBytes(pattern.prefix ?? '');
-  if (prefix.length === 0) return z3.Bool.val(true);
-  // a one-byte prefix is exactly "non-empty with that first byte"; a longer one is known only by its first byte, and
-  // under-approximated by the commitment being exactly the prefix
-  if (prefix.length === 1 || polarity === 'over') {
-    return z3.And(utxo.commitmentLength.ge(prefix.length), utxo.commitmentHead.eq(prefix[0]));
-  }
-  return exactCommitment(z3, utxo, prefix, 'under');
+  return all(z3, parts);
 }
 
 // Equal bytes have equal reading, length and first byte (over). The converse holds except for the two encodings of
@@ -431,16 +445,25 @@ function evalCommitmentOnModel(
 ): boolean {
   if (pattern === undefined) return true;
   const len = modelInt(model, utxo.commitmentLength.toString());
-  if (pattern.length !== undefined) return len === BigInt(pattern.length);
-  if (pattern.minLength !== undefined) return len >= BigInt(pattern.minLength);
-  if (pattern.lengths !== undefined) return pattern.lengths.some((expected) => len === BigInt(expected));
-  if (pattern.exact !== undefined) return evalExactCommitmentOnModel(utxo, hexToBytes(pattern.exact), polarity, model);
-  const prefix = hexToBytes(pattern.prefix ?? '');
-  if (prefix.length === 0) return true;
-  if (prefix.length === 1 || polarity === 'over') {
-    return len >= BigInt(prefix.length) && modelInt(model, utxo.commitmentHead.toString()) === BigInt(prefix[0]);
+  if (pattern.exact !== undefined && !evalExactCommitmentOnModel(utxo, hexToBytes(pattern.exact), polarity, model)) {
+    return false;
   }
-  return evalExactCommitmentOnModel(utxo, prefix, 'under', model);
+  if (pattern.prefix !== undefined) {
+    const prefix = hexToBytes(pattern.prefix);
+    if (prefix.length > 0) {
+      if (prefix.length === 1 || polarity === 'over') {
+        if (len < BigInt(prefix.length) || modelInt(model, utxo.commitmentHead.toString()) !== BigInt(prefix[0])) {
+          return false;
+        }
+      } else if (!evalExactCommitmentOnModel(utxo, prefix, 'under', model)) {
+        return false;
+      }
+    }
+  }
+  if (pattern.length !== undefined && len !== BigInt(pattern.length)) return false;
+  if (pattern.minLength !== undefined && len < BigInt(pattern.minLength)) return false;
+  if (pattern.lengths !== undefined && !pattern.lengths.some((expected) => len === BigInt(expected))) return false;
+  return true;
 }
 
 function evalExactCommitmentOnModel(utxo: Utxo, bytes: Uint8Array, polarity: Polarity, model: Map<string, string>): boolean {

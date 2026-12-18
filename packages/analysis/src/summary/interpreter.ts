@@ -385,6 +385,7 @@ export class Interpreter {
       });
     }
     if (node instanceof CastNode) {
+      if (node.proofObligation) return this.evaluate(node.expression);
       const from = String(node.expression.type);
       return capSize({ t: 'cast', type: String(node.type), from, e: this.evaluate(node.expression), unsafe: node.isUnsafe });
     }

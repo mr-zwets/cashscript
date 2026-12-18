@@ -1012,16 +1012,16 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       const files = {
         'shared.cash': `
           struct ActiveInner {
-            int2 bps;
+            int16 bps;
           }
 
           struct ActiveBox {
             ActiveInner inner;
-            int6 amount;
+            int48 amount;
           }
 
           struct DeadPureStruct {
-            int4 code;
+            int32 code;
           }
 
           struct DeadImpureStruct {
@@ -1094,7 +1094,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(allStock.compiler.options?.exportPureFunctions).toBe('all');
       expect(allIr.compiler.options?.exportPureFunctions).toBe('all');
 
-      // Live execute activeHelper (nested struct + int2 + int6) and deadPureHelper (int4) on BCH-2026 VM
+      // Live execute activeHelper (nested struct + int16 + int48) and deadPureHelper (int32) on BCH-2026 VM
       const activeFn = getPureFn(allStock.pureFunctions, 'activeHelper');
       // bps = 5 (0500), amount = 100 (640000000000) -> 100 * 2 + 5 = 205
       const activeRes = executePureBytecode(activeFn.bytecode, [hexToBin('0500640000000000')]);
@@ -1108,32 +1108,32 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(vmNumberToBigInt(deadRes.stack[0])).toBe(-9n);
     });
 
-    it('executes unsafe_StructName, nested structs, and signed int1..int8 fields (including negatives & overflow) live on BCH-2026 VM', () => {
+    it('executes StructName.unsafe, nested structs, and signed int8..int64 fields (including negatives & overflow) live on BCH-2026 VM', () => {
       const source = `
         struct RateCfg {
-          int2 minRate;
-          int2 maxRate;
+          int16 minRate;
+          int16 maxRate;
           byte mode;
         }
 
         struct Position {
           RateCfg cfg;
-          int6 balance;
-          int1 delta;
+          int48 balance;
+          int8 delta;
         }
 
         struct DynPayload {
-          int1 tag;
+          int8 tag;
           bytes body;
         }
 
         struct Envelope {
-          int4 seq;
+          int32 seq;
           DynPayload payload;
         }
 
         function adjustPosition(bytes raw, int step) returns (Position, int) {
-          Position pos = unsafe_Position(raw);
+          Position pos = Position.unsafe(raw);
           int nextBalance = pos.balance + step + pos.delta;
           RateCfg nextCfg = pos.cfg.with({ minRate: pos.cfg.minRate - 1 });
           Position updated = pos.with({ cfg: nextCfg, balance: nextBalance });
@@ -1142,11 +1142,11 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
 
         function unpackEnvelopeUnsafe(bytes raw) returns (int, int, bytes) {
-          Envelope { seq, payload } = unsafe_Envelope(raw);
+          Envelope { seq, payload } = Envelope.unsafe(raw);
           return seq, payload.tag, payload.body;
         }
 
-        function packInt1(int v) returns (DynPayload) {
+        function packInt8(int v) returns (DynPayload) {
           return DynPayload({ tag: v, body: 0xab });
         }
 
@@ -1154,7 +1154,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
           function check(bytes raw, bytes envRaw, int step) {
             Position p, int total = adjustPosition(raw, step);
             int seq, int tag, bytes body = unpackEnvelopeUnsafe(envRaw);
-            DynPayload packed = packInt1(tag);
+            DynPayload packed = packInt8(tag);
             require(p.balance + total + seq + packed.tag + body.length >= 0);
           }
         }
@@ -1175,7 +1175,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(binToHex(posRes.stack[0])).toBe('0680640001f0020000008082');
       expect(vmNumberToBigInt(posRes.stack[1])).toBe(-658n);
 
-      // Dynamic-tail nested struct via unsafe_Envelope (0 OP_SIZE guards)
+      // Dynamic-tail nested struct via Envelope.unsafe (0 OP_SIZE guards)
       const envFn = getPureFn(artifact.pureFunctions, 'unpackEnvelopeUnsafe');
       // seq=-42 (2a000080), tag=-127 (ff), body=deadbeef
       const envRes = executePureBytecode(envFn.bytecode, [hexToBin('2a000080ffdeadbeef')]);
@@ -1184,8 +1184,8 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(vmNumberToBigInt(envRes.stack[1])).toBe(-127n);
       expect(binToHex(envRes.stack[2])).toBe('deadbeef');
 
-      // int1 boundary: 127 and -127 succeed, 128 and -128 fail OP_NUM2BIN cleanly on CashVM!
-      const packFn = getPureFn(artifact.pureFunctions, 'packInt1');
+      // int8 boundary: 127 and -127 succeed, 128 and -128 fail OP_NUM2BIN cleanly on CashVM!
+      const packFn = getPureFn(artifact.pureFunctions, 'packInt8');
       const okMax = executePureBytecode(packFn.bytecode, [intArg(127n)]);
       expect(okMax.ok, okMax.error).toBe(true);
       expect(binToHex(okMax.stack[0])).toBe('7fab');
@@ -1247,13 +1247,13 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
 
         struct Envelope {
           Header hdr;
-          uint4 timestamp;
+          uint32 timestamp;
           bytes payload;
         }
 
         struct Header {
           byte version;
-          uint2 flags;
+          uint16 flags;
         }
       `;
 
@@ -1265,11 +1265,11 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(viaStructLib.structs).toEqual(viaPureLib.structs);
       expect(viaStructLib.structs![0].fields).toEqual([
         { name: 'version', type: 'bytes1', size: 1, offset: 0 },
-        { name: 'flags', type: 'uint2', size: 2, offset: 1 },
+        { name: 'flags', type: 'uint16', size: 2, offset: 1 },
       ]);
       expect(viaStructLib.structs![1].fields).toEqual([
         { name: 'hdr', type: 'bytes3', struct: 'Header', size: 3, offset: 0 },
-        { name: 'timestamp', type: 'uint4', size: 4, offset: 3 },
+        { name: 'timestamp', type: 'uint32', size: 4, offset: 3 },
         { name: 'payload', type: 'bytes', offset: 7 },
       ]);
 

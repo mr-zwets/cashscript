@@ -12,7 +12,7 @@ import {
 import { optimisationReplacements } from './optimisations.js';
 import { range } from './data.js';
 import { FullLocationData, PositionHint, SingleLocationData, SourceTagEntry, SourceTagKind } from './types.js';
-import { InlineRange, LogEntry, RequireStatement } from './artifact.js';
+import { InlineRange, LogEntry, ProofObligation, RequireStatement } from './artifact.js';
 
 export const Op = OpcodesBch;
 export type Op = number;
@@ -160,6 +160,7 @@ export interface OptimiseBytecodeResult {
   requires: RequireStatement[];
   sourceTags: SourceTagEntry[];
   inlineRanges: InlineRange[];
+  proofObligations: ProofObligation[];
 }
 
 export function optimiseBytecode(
@@ -171,6 +172,7 @@ export function optimiseBytecode(
   inlineRanges: InlineRange[],
   constructorParamLength: number,
   runs: number = 1000,
+  proofObligations: ProofObligation[] = [],
 ): OptimiseBytecodeResult {
   for (let i = 0; i < runs; i += 1) {
     const result = replaceOps(
@@ -180,6 +182,7 @@ export function optimiseBytecode(
       requires,
       sourceTags,
       inlineRanges,
+      proofObligations,
       constructorParamLength,
       optimisationReplacements,
     );
@@ -187,7 +190,7 @@ export function optimiseBytecode(
     // Break on fixed point
     if (!result.changed) break;
 
-    ({ script, locationData, logs, requires, sourceTags, inlineRanges } = result);
+    ({ script, locationData, logs, requires, sourceTags, inlineRanges, proofObligations } = result);
   }
 
   return {
@@ -197,6 +200,7 @@ export function optimiseBytecode(
     requires,
     sourceTags: reconcileScopeCleanupTags(script, sourceTags),
     inlineRanges,
+    proofObligations,
   };
 }
 
@@ -251,6 +255,7 @@ function replaceOps(
   requires: RequireStatement[],
   sourceTags: SourceTagEntry[],
   inlineRanges: InlineRange[],
+  proofObligations: ProofObligation[],
   constructorParamLength: number,
   optimisations: [string, string][],
 ): ReplaceOpsResult {
@@ -261,6 +266,7 @@ function replaceOps(
   let newRequires = [...requires];
   let newSourceTags = [...sourceTags];
   let newInlineRanges = [...inlineRanges];
+  let newProofObligations = [...proofObligations];
 
   optimisations.forEach(([pattern, replacement]) => {
     const patternTokens = pattern.split(/\s+/);
@@ -376,6 +382,24 @@ function replaceOps(
         startIp: adjustPosition(inlineRange.startIp, scriptIp),
         endIp: adjustPosition(inlineRange.endIp, scriptIp),
       }));
+
+      // Proof obligations sit at the IP immediately after pushing the cast value (initially stackIndex = 0).
+      // Patterns starting at or after `obligation.ip` leave it untouched; patterns strictly before shift by `-lengthDiff`.
+      // If a pattern strictly straddles `obligation.ip` (`scriptIp < obligation.ip < scriptIp + patternLength`):
+      // step `stackIndex` backwards across the pure stack-manipulation prefix `patternTokens[0 .. obligation.ip - scriptIp)`
+      // to `scriptIp` (where the pre-pattern stack is identical before and after the rewrite). If any opcode in that
+      // prefix is not a pure stack permutation/copy/drop (e.g. arithmetic or altstack), fail closed with `stackIndex = -1`
+      // so downstream verifiers treat the obligation as UNKNOWN instead of checking the wrong stack item, while keeping
+      // compiled bytecode 100% unchanged.
+      newProofObligations = newProofObligations.map((obligation) => {
+        if (obligation.ip <= scriptIp) return obligation;
+        if (obligation.ip >= scriptIp + patternLength) {
+          return { ...obligation, ip: obligation.ip - lengthDiff };
+        }
+        const prefix = patternTokens.slice(0, obligation.ip - scriptIp);
+        const mappedStackIndex = invertStackIndexAcrossPrefix(prefix, obligation.stackIndex);
+        return { ...obligation, ip: scriptIp, stackIndex: mappedStackIndex };
+      });
     }
 
     asm = asm.replace(regex, replacement).replace(/\s+/g, ' ').trim();
@@ -389,7 +413,92 @@ function replaceOps(
     requires: newRequires,
     sourceTags: newSourceTags,
     inlineRanges: newInlineRanges,
+    proofObligations: newProofObligations,
   };
+}
+
+function parseSmallPushInt(token: string): number | undefined {
+  if (token === 'OP_0') return 0;
+  const m = /^OP_(\d+)$/.exec(token);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return n >= 1 && n <= 16 ? n : undefined;
+}
+
+/**
+ * Given a prefix of tokens executed between `scriptIp` and `obligation.ip` in the pre-optimisation
+ * script, maps a stack index at `obligation.ip` backwards to the equivalent stack index at `scriptIp`.
+ * Returns `-1` (fail closed) if `stackIndex < 0` or if any token in `prefix` is not a pure stack op.
+ */
+function invertStackIndexAcrossPrefix(prefix: readonly string[], stackIndex: number): number {
+  if (stackIndex < 0) return -1;
+
+  // Parse prefix left-to-right into discrete stack ops so 2-token `OP_N OP_PICK` / `OP_N OP_ROLL`
+  // pairs stay atomic, then invert from right to left.
+  type StackOp =
+    | { kind: 'swap' | 'rot' | 'dup' | 'over' | 'drop' | 'nip' | '2dup' | '2swap' }
+    | { kind: 'pick' | 'roll'; n: number };
+
+  const ops: StackOp[] = [];
+  for (let i = 0; i < prefix.length; i += 1) {
+    const tok = prefix[i];
+    if (tok === 'OP_SWAP') ops.push({ kind: 'swap' });
+    else if (tok === 'OP_ROT') ops.push({ kind: 'rot' });
+    else if (tok === 'OP_DUP') ops.push({ kind: 'dup' });
+    else if (tok === 'OP_OVER') ops.push({ kind: 'over' });
+    else if (tok === 'OP_DROP') ops.push({ kind: 'drop' });
+    else if (tok === 'OP_NIP') ops.push({ kind: 'nip' });
+    else if (tok === 'OP_2DUP') ops.push({ kind: '2dup' });
+    else if (tok === 'OP_2SWAP') ops.push({ kind: '2swap' });
+    else {
+      const n = parseSmallPushInt(tok);
+      const next = prefix[i + 1];
+      if (n !== undefined && (next === 'OP_PICK' || next === 'OP_ROLL')) {
+        ops.push({ kind: next === 'OP_PICK' ? 'pick' : 'roll', n });
+        i += 1;
+      } else {
+        return -1;
+      }
+    }
+  }
+
+  let idx = stackIndex;
+  for (let i = ops.length - 1; i >= 0; i -= 1) {
+    const op = ops[i];
+    switch (op.kind) {
+      case 'swap':
+        idx = idx === 0 ? 1 : idx === 1 ? 0 : idx;
+        break;
+      case 'rot':
+        idx = idx === 0 ? 2 : idx <= 2 ? idx - 1 : idx;
+        break;
+      case 'dup':
+        idx = idx === 0 ? 0 : idx - 1;
+        break;
+      case 'over':
+        idx = idx === 0 ? 1 : idx - 1;
+        break;
+      case 'drop':
+        idx += 1;
+        break;
+      case 'nip':
+        idx = idx === 0 ? 0 : idx + 1;
+        break;
+      case '2dup':
+        idx = idx <= 1 ? idx : idx - 2;
+        break;
+      case '2swap':
+        idx = idx <= 1 ? idx + 2 : idx <= 3 ? idx - 2 : idx;
+        break;
+      case 'pick':
+        idx = idx === 0 ? op.n : idx - 1;
+        break;
+      case 'roll':
+        idx = idx === 0 ? op.n : idx <= op.n ? idx - 1 : idx;
+        break;
+    }
+  }
+  return idx;
 }
 
 const getHighestEndLocation = (locations: SingleLocationData[]): SingleLocationData => {

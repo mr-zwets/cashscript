@@ -14,6 +14,13 @@ export type {
   LoadBearingReport,
   LoadBearingStatus,
 } from './verify/loadBearing.js';
+export { verifyProofObligations } from './verify/proofObligations.js';
+export type {
+  ProofObligationResult,
+  ProofObligationsReport,
+  ProofObligationStatus,
+  VerifyProofObligationsOptions,
+} from './verify/proofObligations.js';
 export type { CutReason, CutSite } from './engine/script/wholeSystem.js';
 export type { MatchMode } from './engine/consensus.js';
 export { renderText, exitCode, EXIT, RESULT_SCHEMA_VERSION } from './verify/result.js';
@@ -40,6 +47,7 @@ export { checkSystemCashFile, checkSystemCashLayouts } from './layout/checkLayou
 export type {
   ConformanceStatus,
   FeasibilityStatus,
+  LayoutCheckOptions,
   LayoutCheckResult,
   LayoutTxWitness,
   SystemLayoutReport,

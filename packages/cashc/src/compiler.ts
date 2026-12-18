@@ -255,6 +255,8 @@ function compileCode(
     generated.sourceTags,
     generated.inlineRanges,
     constructorParamLength,
+    undefined,
+    generated.proofObligations,
   );
 
   const debug = {
@@ -266,6 +268,7 @@ function compileCode(
     functions: generated.frames.length > 0 ? generated.frames : undefined,
     sources: Object.keys(sources).length > 0 ? sources : undefined,
     inlineRanges: generateInlineRanges(optimisationResult.inlineRanges) || undefined,
+    ...(optimisationResult.proofObligations.length > 0 ? { proofObligations: optimisationResult.proofObligations } : {}),
   };
 
   const fingerprint = computeBytecodeFingerprintWithConstructorArgs(optimisationResult.script, constructorParamLength);

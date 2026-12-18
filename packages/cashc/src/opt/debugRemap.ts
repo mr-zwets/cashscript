@@ -13,6 +13,7 @@ import {
   Op,
   parseSourceTags,
   PositionHint,
+  type ProofObligation,
   type RequireStatement,
   type Script,
   scriptToAsm,
@@ -54,6 +55,7 @@ interface MutableDebugFrameState {
   logs: LogEntry[];
   sourceTags: SourceTagEntry[];
   inlineRanges: RawInlineRange[];
+  proofObligations: ProofObligation[];
 }
 
 function decodeSourceMapSafe(sourceMap: string): FullLocationData {
@@ -265,6 +267,17 @@ function applyWindowSplice(
     }))
     .filter((range) => range.endIp >= range.startIp);
 
+  if (deleteCount > 0) {
+    for (const ob of state.proofObligations) {
+      if (ob.ip > scriptIp && ob.ip < endIp) return false;
+    }
+  }
+
+  state.proofObligations = state.proofObligations.map((ob) => ({
+    ...ob,
+    ip: deleteCount === 0 ? (ob.ip < scriptIp ? ob.ip : ob.ip + delta) : ob.ip <= scriptIp ? ob.ip : ob.ip + delta,
+  }));
+
   return true;
 }
 
@@ -300,6 +313,7 @@ export function remapArtifactDebug(
     })),
     sourceTags: parseSourceTags(origDebug.sourceTags ?? ''),
     inlineRanges: parseRawInlineRanges(origDebug.inlineRanges),
+    proofObligations: (origDebug.proofObligations ?? []).map((ob) => ({ ...ob })),
   };
 
   // Prepare mutable copies of existing DebugFrames (defined frames indexed by idHex)
@@ -329,6 +343,7 @@ export function remapArtifactDebug(
           logs: cloned.logs as LogEntry[],
           sourceTags: parseSourceTags(frame.sourceTags ?? ''),
           inlineRanges: parseRawInlineRanges(frame.inlineRanges),
+          proofObligations: (frame.proofObligations ?? []).map((ob) => ({ ...ob })),
         },
       };
     }
@@ -380,6 +395,9 @@ export function remapArtifactDebug(
             return undefined;
           }
         }
+        const remObs = removedRec ? (removedRec.state?.proofObligations ?? removedRec.frame.proofObligations ?? []) : [];
+        const keptObs = keptRec ? (keptRec.state?.proofObligations ?? keptRec.frame.proofObligations ?? []) : [];
+        if (remObs.length > 0 || keptObs.length > 0) return undefined;
       }
 
       if (
@@ -408,6 +426,9 @@ export function remapArtifactDebug(
       for (const occ of occs) {
         const occStartIp = occ.start + ipOffset;
         const occEndIp = occ.end + ipOffset;
+        for (const ob of mainState.proofObligations) {
+          if (ob.ip > occStartIp && ob.ip < occEndIp) return undefined;
+        }
         for (const log of mainState.logs) {
           if (log.ip >= occStartIp && log.ip < occEndIp) return undefined;
           for (const d of log.data) {
@@ -543,6 +564,7 @@ export function remapArtifactDebug(
         logs: rec.state.logs,
         requires: rec.state.requires,
         inlineRanges: nextInlineRanges,
+        ...(rec.state.proofObligations.length > 0 ? { proofObligations: rec.state.proofObligations } : {}),
       });
     } else {
       updatedFrames.push(rec.frame);
@@ -566,11 +588,15 @@ export function remapArtifactDebug(
     ...(nextSourceTags !== undefined ? { sourceTags: nextSourceTags } : { sourceTags: undefined }),
     ...(updatedFrames.length > 0 ? { functions: updatedFrames } : { functions: origDebug.functions }),
     ...(nextInlineRanges !== undefined ? { inlineRanges: nextInlineRanges } : { inlineRanges: undefined }),
+    ...(mainState.proofObligations.length > 0
+      ? { proofObligations: mainState.proofObligations }
+      : { proofObligations: undefined }),
   };
 
   if (remapped.sourceTags === undefined) delete remapped.sourceTags;
   if (remapped.inlineRanges === undefined) delete remapped.inlineRanges;
   if (remapped.functions === undefined) delete remapped.functions;
+  if (remapped.proofObligations === undefined) delete remapped.proofObligations;
 
   return remapped;
 }
