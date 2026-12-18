@@ -683,6 +683,24 @@ function canonicalNodeKey(node: IRNode): string | undefined {
 }
 
 function eliminateDeadCode(fn: IRFunction): void {
+  // 0. Strip KeepAlive statements whose value folded to a deeply total expression
+  //    BEFORE phi liveness so dead phis referenced only by folded-total KeepAlives are pruned.
+  const stripTotalKeepAlives = (block: IRBlock): void => {
+    block.statements = block.statements.filter((stmt) => {
+      if (stmt.kind === 'KeepAlive') {
+        return !isDeeplyTotal(fn.values, stmt.value);
+      }
+      if (stmt.kind === 'Branch') {
+        stripTotalKeepAlives(stmt.thenBlock);
+        if (stmt.elseBlock) stripTotalKeepAlives(stmt.elseBlock);
+      } else if (stmt.kind === 'Loop') {
+        stripTotalKeepAlives(stmt.body);
+      }
+      return true;
+    });
+  };
+  stripTotalKeepAlives(fn.body);
+
   // 1. Dead Phi elimination (fixpoint)
   const pruneBlockPhis = (block: IRBlock, directUses: Set<ValueId>): boolean => {
     let prunedAny = false;
@@ -742,9 +760,30 @@ function eliminateDeadCode(fn: IRFunction): void {
     }
   };
 
-  const collectBlockUncondUsed = (block: IRBlock, target: Set<ValueId>): void => {
+  const collectStmtUncondUsed = (stmt: IRStatement, target: Set<ValueId>): void => {
+    if (stmt.kind === 'Require') collectExprInto(stmt.condition, target);
+    else if (stmt.kind === 'TimeCheck') collectExprInto(stmt.value, target);
+    else if (stmt.kind === 'ParamSizeCheck') collectExprInto(stmt.param, target);
+    else if (stmt.kind === 'Log') {
+      for (const arg of stmt.args) {
+        if (arg.kind === 'value') collectExprInto(arg.value, target);
+      }
+    } else if (stmt.kind === 'UserCallStmt') {
+      for (const a of stmt.args) collectExprInto(a, target);
+    } else if (stmt.kind === 'Return') {
+      for (const v of stmt.values) collectExprInto(v, target);
+    } else if (stmt.kind === 'Branch') {
+      collectExprInto(stmt.condition, target);
+    } else if (stmt.kind === 'Loop') {
+      for (const h of stmt.hoisted) collectExprInto(h, target);
+      for (const phi of stmt.phis) collectExprInto(phi.initVal, target);
+    }
+  };
+
+  const collectBlockAnyUsed = (block: IRBlock, target: Set<ValueId>): void => {
     for (const stmt of block.statements) {
-      if (stmt.kind === 'Require') collectExprInto(stmt.condition, target);
+      if (stmt.kind === 'KeepAlive') collectExprInto(stmt.value, target);
+      else if (stmt.kind === 'Require') collectExprInto(stmt.condition, target);
       else if (stmt.kind === 'TimeCheck') collectExprInto(stmt.value, target);
       else if (stmt.kind === 'ParamSizeCheck') collectExprInto(stmt.param, target);
       else if (stmt.kind === 'Log') {
@@ -757,21 +796,20 @@ function eliminateDeadCode(fn: IRFunction): void {
         for (const v of stmt.values) collectExprInto(v, target);
       } else if (stmt.kind === 'Branch') {
         collectExprInto(stmt.condition, target);
-        if (stmt.elseBlock) {
-          const thenUsed = new Set<ValueId>();
-          collectBlockUncondUsed(stmt.thenBlock, thenUsed);
-          for (const phi of stmt.phis) collectExprInto(phi.thenVal, thenUsed);
-          const elseUsed = new Set<ValueId>();
-          collectBlockUncondUsed(stmt.elseBlock, elseUsed);
-          for (const phi of stmt.phis) collectExprInto(phi.elseVal, elseUsed);
-          for (const id of thenUsed) {
-            if (elseUsed.has(id)) target.add(id);
-          }
+        collectBlockAnyUsed(stmt.thenBlock, target);
+        if (stmt.elseBlock) collectBlockAnyUsed(stmt.elseBlock, target);
+        for (const phi of stmt.phis) {
+          collectExprInto(phi.thenVal, target);
+          collectExprInto(phi.elseVal, target);
         }
       } else if (stmt.kind === 'Loop') {
         for (const h of stmt.hoisted) collectExprInto(h, target);
-        for (const phi of stmt.phis) collectExprInto(phi.initVal, target);
+        for (const phi of stmt.phis) {
+          collectExprInto(phi.initVal, target);
+          collectExprInto(phi.nextVal, target);
+        }
         collectExprInto(stmt.condition, target);
+        collectBlockAnyUsed(stmt.body, target);
       }
     }
   };
@@ -785,44 +823,86 @@ function eliminateDeadCode(fn: IRFunction): void {
   };
 
   const stripRedundantKeepAlives = (block: IRBlock, dominatingUsed: Set<ValueId>, blockExitRoots: ValueId[] = []): void => {
-    const blockUsed = new Set<ValueId>(dominatingUsed);
-    collectBlockUncondUsed(block, blockUsed);
-    for (const root of blockExitRoots) collectExprInto(root, blockUsed);
+    const stmts = block.statements;
+    const stmtPreUncond: Set<ValueId>[] = stmts.map((stmt) => {
+      const s = new Set<ValueId>();
+      collectStmtUncondUsed(stmt, s);
+      return s;
+    });
+    const stmtInnerRefs: (Set<ValueId> | undefined)[] = stmts.map((stmt) => {
+      if (stmt.kind === 'Branch') {
+        const s = new Set<ValueId>();
+        collectBlockAnyUsed(stmt.thenBlock, s);
+        if (stmt.elseBlock) collectBlockAnyUsed(stmt.elseBlock, s);
+        for (const phi of stmt.phis) {
+          collectExprInto(phi.thenVal, s);
+          collectExprInto(phi.elseVal, s);
+        }
+        return s;
+      }
+      if (stmt.kind === 'Loop') {
+        const s = new Set<ValueId>();
+        collectExprInto(stmt.condition, s);
+        collectBlockAnyUsed(stmt.body, s);
+        for (const phi of stmt.phis) collectExprInto(phi.nextVal, s);
+        return s;
+      }
+      return undefined;
+    });
 
-    const seenKeepAlive = new Set<ValueId>();
+    const exitRootSet = new Set<ValueId>();
+    for (const root of blockExitRoots) collectExprInto(root, exitRootSet);
+
+    const isRedundantForward = (valId: ValueId, startIdx: number): boolean => {
+      for (let m = startIdx; m < stmts.length; m += 1) {
+        if (isCoveredByUsed(valId, stmtPreUncond[m])) return true;
+        const inner = stmtInnerRefs[m];
+        if (inner && isCoveredByUsed(valId, inner)) return false;
+      }
+      return isCoveredByUsed(valId, exitRootSet);
+    };
+
+    const evaluatedBefore = new Set<ValueId>(dominatingUsed);
     const filtered: IRStatement[] = [];
-    for (const stmt of block.statements) {
+    const childDoms: { stmt: IRStatement; dom: Set<ValueId> }[] = [];
+
+    for (let i = 0; i < stmts.length; i += 1) {
+      const stmt = stmts[i];
       if (stmt.kind === 'KeepAlive') {
-        if (isCoveredByUsed(stmt.value, blockUsed) || isCoveredByUsed(stmt.value, seenKeepAlive)) {
+        if (isCoveredByUsed(stmt.value, evaluatedBefore) || isRedundantForward(stmt.value, i + 1)) {
           continue;
         }
-        collectExprInto(stmt.value, seenKeepAlive);
+        collectExprInto(stmt.value, evaluatedBefore);
+        filtered.push(stmt);
+        continue;
+      }
+
+      for (const id of stmtPreUncond[i]) evaluatedBefore.add(id);
+      if (stmt.kind === 'Branch' || stmt.kind === 'Loop') {
+        childDoms.push({ stmt, dom: new Set<ValueId>(evaluatedBefore) });
       }
       filtered.push(stmt);
     }
     block.statements = filtered;
 
-    const childDom = new Set<ValueId>(blockUsed);
-    for (const id of seenKeepAlive) childDom.add(id);
-
-    for (const stmt of block.statements) {
+    for (const { stmt, dom } of childDoms) {
       if (stmt.kind === 'Branch') {
         stripRedundantKeepAlives(
           stmt.thenBlock,
-          childDom,
+          dom,
           stmt.phis.map((p) => p.thenVal),
         );
         if (stmt.elseBlock) {
           stripRedundantKeepAlives(
             stmt.elseBlock,
-            childDom,
+            dom,
             stmt.phis.map((p) => p.elseVal),
           );
         }
       } else if (stmt.kind === 'Loop') {
         stripRedundantKeepAlives(
           stmt.body,
-          childDom,
+          dom,
           stmt.phis.map((p) => p.nextVal),
         );
       }
@@ -1248,6 +1328,12 @@ function computeMaterializedHints(fn: IRFunction): void {
 
     const totalUses = useCounts.get(id) ?? 0;
     if (totalUses < 2) continue;
+
+    // Never re-emit impure / asm single-return UserCalls when referenced more than once
+    if (node.kind === 'UserCall' && !node.isPure) {
+      fn.materializedHints.add(id);
+      continue;
+    }
 
     if (isCheapReemit(id, fn.values)) continue;
 

@@ -1,22 +1,32 @@
-import { binToHex } from '@bitauth/libauth';
-import { asmToScript, encodeInt, Op, Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
+import {
+  authenticationInstructionsAreMalformed,
+  binToHex,
+  decodeAuthenticationInstructions,
+  hexToBin,
+} from '@bitauth/libauth';
+import { asmToScript, Op, Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
 import {
   AssignNode,
   Ast,
   BlockNode,
   BranchNode,
   ContractNode,
+  DoWhileNode,
   ForNode,
   FunctionDefinitionNode,
   IdentifierNode,
   Node,
   StatementNode,
+  StructDestructuringNode,
   TupleAssignmentNode,
   VariableDefinitionNode,
   WhileNode,
 } from '../ast/AST.js';
 import AstTraversal from '../ast/AstTraversal.js';
 import { compileString, CompileStringOptions } from '../compiler.js';
+import { createMemoryResolver, resolveDependencies } from '../dependency-resolution.js';
+import { version } from '../index.js';
+import { bytesToPushOp, pushOpToBytes } from '../opt/outliner.js';
 import { parseCode } from '../parser.js';
 import { compileStringWithIR } from './compileCashIR.js';
 
@@ -81,6 +91,12 @@ export interface ArmValidationResult {
   irBytes: number;
   verdict: CashProofResult['verdict'];
   assumptions: string[];
+  /**
+   * Present in `cut-blocks` mode: true when every synthetic cut-block proved `exact`
+   * individually (even though the arm-level verdict is reported as `conditional` with
+   * explicit compositional caveats so callers never confuse it with a whole-arm proof).
+   */
+  allCutBlocksExact?: boolean;
   cost?: CashProofCostSummary;
   blocks?: CutBlockValidationResult[];
   reason?: string;
@@ -105,17 +121,10 @@ export function extractDefinedFunctions(script: Script): {
   const functions: Record<string, string> = {};
   let i = 0;
   while (i + 2 < script.length && script[i + 2] === Op.OP_DEFINE) {
-    const bodyOp = script[i];
-    const idOp = script[i + 1];
-    const bodyBytes = bodyOp instanceof Uint8Array ? bodyOp : scriptToBytecode([bodyOp]);
-    const idBytes =
-      idOp instanceof Uint8Array
-        ? idOp
-        : typeof idOp === 'number' && idOp === Op.OP_0
-          ? new Uint8Array()
-          : typeof idOp === 'number' && idOp >= Op.OP_1 && idOp <= Op.OP_16
-            ? encodeInt(BigInt(idOp - Op.OP_1 + 1))
-            : scriptToBytecode([idOp]);
+    const bodyBytes = pushOpToBytes(script[i]);
+    const idBytes = pushOpToBytes(script[i + 1]);
+    if (bodyBytes === undefined || idBytes === undefined) break;
+    if (authenticationInstructionsAreMalformed(decodeAuthenticationInstructions(bodyBytes))) break;
     functions[binToHex(idBytes)] = binToHex(bodyBytes);
     i += 3;
   }
@@ -273,43 +282,53 @@ export function extractContractArms(
   return { contractName: stockArt.contractName, stockBytes, irBytes, arms };
 }
 
-/**
- * Splits a large contract arm into smaller contiguous statement cut-blocks (default 6 statements/block)
- * by extracting source slices with explicit live-in parameters and live-out verification checks.
- * Compiling each cut-block with both Stock `cashc` and `CashIR v2` breaks the monolithic 400B Z3 wall!
- */
-export function sliceArmIntoCutBlockSources(
+export interface CutBlockSource {
+  stmtRange: [number, number];
+  source: string;
+  exactDepth: number;
+}
+
+interface CutBlockContext {
+  stmts: StatementNode[];
+  lines: string[];
+  preamble: string;
+  pragmaLine: string;
+  varTypes: Map<string, string>;
+  stmtDefs: Array<Set<string>>;
+  stmtUses: Array<Set<string>>;
+}
+
+function createCutBlockContext(
   source: string,
   armName: string,
-  maxStmtsPerBlock = 6,
-): Array<{ stmtRange: [number, number]; source: string; exactDepth: number }> {
+  files?: Record<string, string>,
+): CutBlockContext | undefined {
   const ast = parseCode(source) as Ast;
+  if (files && ast.imports.length > 0) {
+    resolveDependencies(ast, createMemoryResolver(files));
+  }
   const contract: ContractNode | undefined = ast.contract;
-  if (!contract) return [];
+  if (!contract) return undefined;
   const fn: FunctionDefinitionNode | undefined = contract.functions.find((f) => f.name === armName);
-  if (!fn || !fn.body.statements || fn.body.statements.length <= maxStmtsPerBlock) return [];
+  if (!fn || !fn.body.statements || fn.body.statements.length === 0) return undefined;
 
   const stmts = fn.body.statements;
   const lines = source.split('\n');
 
-  // Preserve top-level imports, global constants, and global functions declared before `contract`
+  // Preserve top-level imports, structs, global constants, and global functions declared before `contract`
   const contractStartLine = contract.location.start.line - 1;
   const preamble = lines
     .slice(0, contractStartLine)
     .join('\n')
     .replace(/^\uFEFF?[ \t]*pragma\s+cashscript\s+[^;]+;/gm, '');
+  const pragmaLine = `pragma cashscript >=${version.replace(/-.*/g, '')};`;
 
-  const sliceSource = (node: Node): string => {
-    const sl = node.location.start.line - 1;
-    const sc = node.location.start.column;
-    const el = node.location.end.line - 1;
-    const ec = node.location.end.column;
-    if (sl === el) return lines[sl].slice(sc, ec);
-    const parts = [lines[sl].slice(sc)];
-    for (let l = sl + 1; l < el; l += 1) parts.push(lines[l]);
-    parts.push(lines[el].slice(0, ec));
-    return parts.join('\n');
-  };
+  const structDefs = new Map<string, Map<string, string>>();
+  for (const s of ast.structs ?? []) {
+    const fields = new Map<string, string>();
+    for (const f of s.fields) fields.set(f.name, f.type.toString());
+    structDefs.set(s.name, fields);
+  }
 
   // Track declared variable types across the function
   const varTypes = new Map<string, string>();
@@ -322,130 +341,370 @@ export function sliceArmIntoCutBlockSources(
   for (const s of stmts) {
     const defs = new Set<string>();
     const uses = new Set<string>();
-    collectStmtVars(s, defs, uses, varTypes);
+    collectStmtVars(s, defs, uses, varTypes, structDefs);
     stmtDefs.push(defs);
     stmtUses.push(uses);
   }
 
-  // Partition into chunks of `maxStmtsPerBlock`
-  const chunks: Array<{ stmtRange: [number, number]; source: string; exactDepth: number }> = [];
-  for (let start = 0; start < stmts.length; start += maxStmtsPerBlock) {
-    const end = Math.min(stmts.length, start + maxStmtsPerBlock);
+  return { stmts, lines, preamble, pragmaLine, varTypes, stmtDefs, stmtUses };
+}
 
-    // Live-in = variables used in [start, end) that were NOT defined earlier inside [start, end)
-    const definedInside = new Set<string>();
-    const liveIn: string[] = [];
-    const liveInSet = new Set<string>();
-    for (let i = start; i < end; i += 1) {
-      for (const u of stmtUses[i]) {
-        if (!definedInside.has(u) && !liveInSet.has(u) && varTypes.has(u)) {
-          liveInSet.add(u);
-          liveIn.push(u);
-        }
+function sliceNodeSource(lines: string[], node: Node): string {
+  const sl = node.location.start.line - 1;
+  const sc = node.location.start.column;
+  const el = node.location.end.line - 1;
+  const ec = node.location.end.column;
+  if (sl === el) return lines[sl].slice(sc, ec);
+  const parts = [lines[sl].slice(sc)];
+  for (let l = sl + 1; l < el; l += 1) parts.push(lines[l]);
+  parts.push(lines[el].slice(0, ec));
+  return parts.join('\n');
+}
+
+function buildCutBlockSource(ctx: CutBlockContext, start: number, end: number): CutBlockSource {
+  // Live-in = variables used in [start, end) that were NOT defined earlier inside [start, end)
+  const definedInside = new Set<string>();
+  const liveIn: string[] = [];
+  const liveInSet = new Set<string>();
+  for (let i = start; i < end; i += 1) {
+    for (const u of ctx.stmtUses[i]) {
+      if (!definedInside.has(u) && !liveInSet.has(u) && ctx.varTypes.has(u)) {
+        liveInSet.add(u);
+        liveIn.push(u);
       }
-      for (const d of stmtDefs[i]) definedInside.add(d);
     }
+    for (const d of ctx.stmtDefs[i]) definedInside.add(d);
+  }
 
-    // Live-out = variables defined/reassigned in [start, end) and used in [end, stmts.length)
-    const usedAfter = new Set<string>();
-    for (let i = end; i < stmts.length; i += 1) {
-      for (const u of stmtUses[i]) usedAfter.add(u);
-    }
-    const liveOut = [...definedInside].filter((v) => usedAfter.has(v) && varTypes.has(v));
+  // Live-out = variables defined/reassigned in [start, end) and used in [end, stmts.length)
+  const usedAfter = new Set<string>();
+  for (let i = end; i < ctx.stmts.length; i += 1) {
+    for (const u of ctx.stmtUses[i]) usedAfter.add(u);
+  }
+  const liveOut = [...definedInside].filter((v) => usedAfter.has(v) && ctx.varTypes.has(v));
 
-    // Build standalone cut-block CashScript contract
-    const paramDecls = liveIn.map((v) => `${varTypes.get(v)} ${v}`);
-    const targetDecls = liveOut.map((v) => `${varTypes.get(v)} cutOut_${v}`);
-    const allParams = [...paramDecls, ...targetDecls];
+  const paramDecls = liveIn.map((v) => `${ctx.varTypes.get(v)} ${v}`);
+  const targetDecls = liveOut.map((v) => `${ctx.varTypes.get(v)} cutOut_${v}`);
+  const allParams = [...paramDecls, ...targetDecls];
 
-    const bodyTexts = stmts.slice(start, end).map((s) => {
-      const txt = sliceSource(s).trim();
-      const needsSemi = !(
-        s instanceof BranchNode ||
-        s instanceof WhileNode ||
-        s instanceof ForNode ||
-        s instanceof BlockNode
-      );
-      return needsSemi && !txt.endsWith(';') ? `${txt};` : txt;
-    });
+  const bodyTexts = ctx.stmts.slice(start, end).map((s) => {
+    const txt = sliceNodeSource(ctx.lines, s).trim();
+    const needsSemi = !(s instanceof BranchNode || s instanceof WhileNode || s instanceof ForNode || s instanceof BlockNode);
+    return needsSemi && !txt.endsWith(';') ? `${txt};` : txt;
+  });
 
-    for (const v of liveOut) {
-      bodyTexts.push(`require(${v} == cutOut_${v});`);
-    }
-    // Ensure final statement is a require (if last stmt was an if/assign with no liveOut)
-    const lastText = bodyTexts[bodyTexts.length - 1] ?? '';
-    if (liveOut.length === 0 && !lastText.startsWith('require(')) {
-      bodyTexts.push('require(tx.inputs.length > 0);');
-    }
+  for (const v of liveOut) {
+    bodyTexts.push(`require(${v} == cutOut_${v});`);
+  }
+  // Ensure final statement is a require (if last stmt was an if/assign with no liveOut)
+  const lastText = bodyTexts[bodyTexts.length - 1] ?? '';
+  if (liveOut.length === 0 && !lastText.startsWith('require(')) {
+    bodyTexts.push('require(tx.inputs.length > 0);');
+  }
 
-    const chunkSrc = [
-      'pragma cashscript >=0.14.0;',
-      preamble,
-      `contract CutBlock_${start}_${end}() {`,
-      `  function block(${allParams.join(', ')}) {`,
-      ...bodyTexts.map((t) => `    ${t}`),
-      '  }',
-      '}',
-    ].join('\n');
+  const chunkSrc = [
+    ctx.pragmaLine,
+    ctx.preamble,
+    `contract CutBlock_${start}_${end}() {`,
+    `  function block(${allParams.join(', ')}) {`,
+    ...bodyTexts.map((t) => `    ${t}`),
+    '  }',
+    '}',
+  ].join('\n');
 
-    chunks.push({
-      stmtRange: [start, end - 1],
-      source: chunkSrc,
-      exactDepth: allParams.length,
-    });
+  return {
+    stmtRange: [start, end - 1],
+    source: chunkSrc,
+    exactDepth: allParams.length,
+  };
+}
+
+/**
+ * Splits a large contract arm into smaller contiguous statement cut-blocks (default 6 statements/block)
+ * by extracting source slices with explicit live-in parameters and live-out verification checks.
+ * Compiling each cut-block with both Stock `cashc` and `CashIR v2` breaks the monolithic 400B Z3 wall!
+ */
+export function sliceArmIntoCutBlockSources(
+  source: string,
+  armName: string,
+  maxStmtsPerBlock = 6,
+  files?: Record<string, string>,
+): CutBlockSource[] {
+  const ctx = createCutBlockContext(source, armName, files);
+  if (!ctx || ctx.stmts.length <= maxStmtsPerBlock) return [];
+
+  const chunks: CutBlockSource[] = [];
+  for (let start = 0; start < ctx.stmts.length; start += maxStmtsPerBlock) {
+    const end = Math.min(ctx.stmts.length, start + maxStmtsPerBlock);
+    chunks.push(buildCutBlockSource(ctx, start, end));
   }
 
   return chunks;
 }
 
 class VarCollector extends AstTraversal {
+  private readonly scopeStack: Array<Set<string>> = [];
+
   constructor(
     private readonly defs: Set<string>,
     private readonly uses: Set<string>,
     private readonly varTypes: Map<string, string>,
+    private readonly structDefs: Map<string, Map<string, string>>,
   ) {
     super();
   }
 
+  private isLocallyDeclared(name: string): boolean {
+    for (let i = this.scopeStack.length - 1; i >= 0; i -= 1) {
+      if (this.scopeStack[i].has(name)) return true;
+    }
+    return false;
+  }
+
+  private declareVar(name: string, typeStr?: string): void {
+    if (this.scopeStack.length > 0) {
+      this.scopeStack[this.scopeStack.length - 1].add(name);
+      return;
+    }
+    this.defs.add(name);
+    if (typeStr) {
+      this.varTypes.set(name, typeStr);
+    }
+  }
+
+  private withChildScope(fn: () => void): void {
+    this.scopeStack.push(new Set<string>());
+    try {
+      fn();
+    } finally {
+      this.scopeStack.pop();
+    }
+  }
+
+  visitBlock(node: BlockNode): Node {
+    this.withChildScope(() => {
+      super.visitBlock(node);
+    });
+    return node;
+  }
+
+  visitBranch(node: BranchNode): Node {
+    this.visit(node.condition);
+    this.withChildScope(() => {
+      this.visit(node.ifBlock);
+    });
+    if (node.elseBlock) {
+      this.withChildScope(() => {
+        this.visit(node.elseBlock!);
+      });
+    }
+    return node;
+  }
+
+  visitWhile(node: WhileNode): Node {
+    this.visit(node.condition);
+    this.withChildScope(() => {
+      this.visit(node.block);
+    });
+    return node;
+  }
+
+  visitDoWhile(node: DoWhileNode): Node {
+    this.withChildScope(() => {
+      this.visit(node.block);
+    });
+    this.visit(node.condition);
+    return node;
+  }
+
+  visitFor(node: ForNode): Node {
+    this.withChildScope(() => {
+      this.visit(node.init);
+      this.visit(node.condition);
+      this.visit(node.update);
+      this.visit(node.block);
+    });
+    return node;
+  }
+
   visitVariableDefinition(node: VariableDefinitionNode): Node {
     this.visit(node.expression);
-    this.defs.add(node.name);
-    this.varTypes.set(node.name, node.type.toString());
+    this.declareVar(node.name, node.type.toString());
     return node;
   }
 
   visitTupleAssignment(node: TupleAssignmentNode): Node {
     this.visit(node.tuple);
     for (const t of node.targets) {
-      if (t.type) this.varTypes.set(t.identifier.name, t.type.toString());
-      if (t.isReassignment && !this.defs.has(t.identifier.name)) {
-        this.uses.add(t.identifier.name);
+      if (t.isReassignment) {
+        if (!this.isLocallyDeclared(t.identifier.name)) {
+          if (!this.defs.has(t.identifier.name)) {
+            this.uses.add(t.identifier.name);
+          }
+          this.defs.add(t.identifier.name);
+        }
+      } else {
+        this.declareVar(t.identifier.name, t.type?.toString());
       }
-      this.defs.add(t.identifier.name);
+    }
+    return node;
+  }
+
+  visitStructDestructuring(node: StructDestructuringNode): Node {
+    this.visit(node.expression);
+    const structFields = this.structDefs.get(node.structIdentifier.name);
+    for (const t of node.targets) {
+      const fieldType = t.type?.toString() ?? structFields?.get(t.fieldName);
+      this.declareVar(t.identifier.name, fieldType);
     }
     return node;
   }
 
   visitAssign(node: AssignNode): Node {
     this.visit(node.expression);
-    if (!this.defs.has(node.identifier.name)) {
-      this.uses.add(node.identifier.name);
+    if (!this.isLocallyDeclared(node.identifier.name)) {
+      if (!this.defs.has(node.identifier.name)) {
+        this.uses.add(node.identifier.name);
+      }
+      this.defs.add(node.identifier.name);
     }
-    this.defs.add(node.identifier.name);
     return node;
   }
 
   visitIdentifier(node: IdentifierNode): Node {
-    if (!this.defs.has(node.name)) {
+    if (!this.isLocallyDeclared(node.name) && !this.defs.has(node.name)) {
       this.uses.add(node.name);
     }
     return node;
   }
 }
 
-function collectStmtVars(stmt: StatementNode, defs: Set<string>, uses: Set<string>, varTypes: Map<string, string>): void {
-  const collector = new VarCollector(defs, uses, varTypes);
+function collectStmtVars(
+  stmt: StatementNode,
+  defs: Set<string>,
+  uses: Set<string>,
+  varTypes: Map<string, string>,
+  structDefs: Map<string, Map<string, string>>,
+): void {
+  const collector = new VarCollector(defs, uses, varTypes, structDefs);
   collector.visit(stmt);
+}
+
+async function proveCutBlockRange(
+  ctx: CutBlockContext,
+  start: number,
+  end: number,
+  proveFn: CashProofProver,
+  options: {
+    files?: Record<string, string>;
+    withCost: boolean;
+    timeoutMs: number;
+    adaptiveBisect: boolean;
+  },
+): Promise<{ blocks: CutBlockValidationResult[]; bisected: boolean }> {
+  const ch = buildCutBlockSource(ctx, start, end);
+  const bt0 = performance.now();
+  const sArt = compileString(ch.source, {
+    files: options.files,
+    enforceFunctionParameterTypes: false,
+    enforceLocktimeGuard: false,
+  });
+  const iArt = compileStringWithIR(ch.source, {
+    files: options.files,
+    enforceFunctionParameterTypes: false,
+    enforceLocktimeGuard: false,
+  }).artifact;
+  const bRes = await proveFn(sArt.bytecode, iArt.bytecode, {
+    endOfScript: true,
+    exactDepth: ch.exactDepth,
+    withCost: options.withCost,
+    maxPaths: 64,
+    timeoutMs: options.timeoutMs,
+  });
+  const bMs = Math.round(performance.now() - bt0);
+
+  if (bRes.verdict === 'unknown' && options.adaptiveBisect && end - start > 1) {
+    const mid = start + Math.floor((end - start) / 2);
+    const left = await proveCutBlockRange(ctx, start, mid, proveFn, options);
+    const right = await proveCutBlockRange(ctx, mid, end, proveFn, options);
+    return { blocks: [...left.blocks, ...right.blocks], bisected: true };
+  }
+
+  return {
+    blocks: [
+      {
+        blockIndex: 0,
+        stmtRange: ch.stmtRange,
+        exactDepth: ch.exactDepth,
+        stockBytes: scriptToBytecode(asmToScript(sArt.bytecode)).length,
+        irBytes: scriptToBytecode(asmToScript(iArt.bytecode)).length,
+        result: bRes,
+        ms: bMs,
+      },
+    ],
+    bisected: false,
+  };
+}
+
+function summarizeCutBlocks(
+  blocks: CutBlockValidationResult[],
+  wasBisected: boolean,
+): {
+  verdict: CashProofResult['verdict'];
+  assumptions: string[];
+  allCutBlocksExact: boolean;
+  cost?: CashProofCostSummary;
+} {
+  let totalMaxDelta = 0;
+  let totalMinDelta = 0;
+  let costValid = blocks.length > 0;
+  let anyHigher: 'yes' | 'no' | 'unconfirmed' = 'no';
+  let anyLower: 'yes' | 'no' | 'unconfirmed' = 'no';
+  const assumptionSet = new Set<string>([
+    'compositional-cut-blocks: synthetic per-block proof (parameter/locktime guards disabled; does not prove whole-arm equivalence)',
+  ]);
+  if (wasBisected) {
+    assumptionSet.add(
+      'adaptive-bisect: multi-statement block(s) split into smaller slices (does not prove cross-statement reordering across loop/branch boundaries)',
+    );
+  }
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    blocks[i].blockIndex = i;
+    const bRes = blocks[i].result;
+    for (const a of bRes.assumptions) assumptionSet.add(a);
+    if (bRes.cost) {
+      const bMax = bRes.cost.constantDelta ?? bRes.cost.maxDelta;
+      const bMin = bRes.cost.constantDelta ?? bRes.cost.minDelta;
+      if (bMax !== undefined && bMin !== undefined) {
+        totalMaxDelta += bMax;
+        totalMinDelta += bMin;
+      } else {
+        costValid = false;
+      }
+      if (bRes.cost.higher === 'yes') anyHigher = 'yes';
+      else if (bRes.cost.higher === 'unconfirmed' && anyHigher !== 'yes') anyHigher = 'unconfirmed';
+      if (bRes.cost.lower === 'yes') anyLower = 'yes';
+      else if (bRes.cost.lower === 'unconfirmed' && anyLower !== 'yes') anyLower = 'unconfirmed';
+    } else {
+      costValid = false;
+    }
+  }
+
+  const allCutBlocksExact = blocks.length > 0 && blocks.every((b) => b.result.verdict === 'exact');
+  // Synthetic per-block proofs are always compositional (`conditional`), never unqualified whole-arm `exact`
+  const verdict: CashProofResult['verdict'] = blocks.some((b) => b.result.verdict === 'not-equivalent')
+    ? 'not-equivalent'
+    : blocks.every((b) => b.result.verdict === 'exact' || b.result.verdict === 'conditional')
+      ? 'conditional'
+      : 'unknown';
+
+  return {
+    verdict,
+    assumptions: [...assumptionSet],
+    allCutBlocksExact,
+    cost: costValid ? { minDelta: totalMinDelta, maxDelta: totalMaxDelta, higher: anyHigher, lower: anyLower } : undefined,
+  };
 }
 
 /**
@@ -462,45 +721,49 @@ export async function validateCashIRContract(
     withCost?: boolean;
     maxStmtsPerBlock?: number;
     cutBlockByteThreshold?: number;
+    adaptiveBisect?: boolean;
   } = {},
 ): Promise<ContractValidationResult> {
   const timeoutMs = options.timeoutMs ?? 8_000;
   const withCost = options.withCost ?? true;
+  const maxStmtsPerBlock = options.maxStmtsPerBlock ?? 5;
   const cutThreshold = options.cutBlockByteThreshold ?? 210;
+  const adaptiveBisect = options.adaptiveBisect ?? true;
   const extracted = extractContractArms(source, options.compileOptions);
   const armResults: ArmValidationResult[] = [];
 
   for (const arm of extracted.arms) {
     const t0 = performance.now();
-    const chunks = sliceArmIntoCutBlockSources(source, arm.armName, options.maxStmtsPerBlock ?? 5);
+    const cutCtx = createCutBlockContext(source, arm.armName, options.compileOptions?.files);
+    const canCut = cutCtx !== undefined && cutCtx.stmts.length >= 2;
     const sameFuncTables = JSON.stringify(arm.stockFunctions) === JSON.stringify(arm.irFunctions);
 
     // For arms below the monolithic Z3 wall (<= cutThreshold bytes) or unspliceable arms, prove whole-arm directly!
-    if (arm.stockBytes <= cutThreshold || chunks.length < 2) {
-      let wholeRes: CashProofResult;
-      if (sameFuncTables) {
-        wholeRes = await proveFn(arm.stockAsm, arm.irAsm, {
-          endOfScript: true,
-          exactDepth: arm.exactDepth,
-          withCost,
-          maxPaths: 64,
-          functions: Object.keys(arm.stockFunctions).length > 0 ? arm.stockFunctions : undefined,
-          timeoutMs,
-        });
-      } else {
-        const stockWithDefs = prependDefineOps(arm.stockFunctions, arm.stockAsm);
-        const irWithDefs = prependDefineOps(arm.irFunctions, arm.irAsm);
-        wholeRes = await proveFn(stockWithDefs, irWithDefs, {
-          endOfScript: true,
-          exactDepth: arm.exactDepth,
-          withCost,
-          maxPaths: 64,
-          timeoutMs,
-        });
-      }
+    if (arm.stockBytes <= cutThreshold || !canCut) {
+      const wholeRes = sameFuncTables
+        ? await proveFn(arm.stockAsm, arm.irAsm, {
+            endOfScript: true,
+            exactDepth: arm.exactDepth,
+            withCost,
+            maxPaths: 64,
+            functions: Object.keys(arm.stockFunctions).length > 0 ? arm.stockFunctions : undefined,
+            timeoutMs,
+          })
+        : await proveFn(prependDefineOps(arm.stockFunctions, arm.stockAsm), prependDefineOps(arm.irFunctions, arm.irAsm), {
+            endOfScript: true,
+            exactDepth: arm.exactDepth,
+            withCost,
+            maxPaths: 64,
+            timeoutMs,
+          });
 
       const wholeMs = Math.round(performance.now() - t0);
-      if (wholeRes.verdict === 'exact' || wholeRes.verdict === 'not-equivalent' || chunks.length < 2) {
+      if (
+        wholeRes.verdict === 'exact' ||
+        wholeRes.verdict === 'conditional' ||
+        wholeRes.verdict === 'not-equivalent' ||
+        !canCut
+      ) {
         armResults.push({
           armName: arm.armName,
           mode: 'whole-arm',
@@ -517,66 +780,24 @@ export async function validateCashIRContract(
       }
     }
 
-    // Above the monolithic Z3 wall (or timed out) -> decompose into cut-point blocks!
-
+    // Above the monolithic Z3 wall (or timed out / unknown) -> decompose into cut-point blocks!
     const blockResults: CutBlockValidationResult[] = [];
-    let allExact = true;
-    let totalMaxDelta = 0;
-    let totalMinDelta = 0;
-    let costValid = true;
-    let anyHigher: 'yes' | 'no' | 'unconfirmed' = 'no';
-    let anyLower: 'yes' | 'no' | 'unconfirmed' = 'no';
-
-    for (let bi = 0; bi < chunks.length; bi += 1) {
-      const ch = chunks[bi];
-      const bt0 = performance.now();
-      const sArt = compileString(ch.source, {
+    let wasBisected = false;
+    const step =
+      cutCtx.stmts.length > maxStmtsPerBlock ? maxStmtsPerBlock : Math.max(1, Math.floor(cutCtx.stmts.length / 2));
+    for (let start = 0; start < cutCtx.stmts.length; start += step) {
+      const end = Math.min(cutCtx.stmts.length, start + step);
+      const sub = await proveCutBlockRange(cutCtx, start, end, proveFn, {
         files: options.compileOptions?.files,
-        enforceFunctionParameterTypes: false,
-        enforceLocktimeGuard: false,
-      });
-      const iArt = compileStringWithIR(ch.source, {
-        files: options.compileOptions?.files,
-        enforceFunctionParameterTypes: false,
-        enforceLocktimeGuard: false,
-      }).artifact;
-      const bRes = await proveFn(sArt.bytecode, iArt.bytecode, {
-        endOfScript: true,
-        exactDepth: ch.exactDepth,
         withCost,
-        maxPaths: 64,
         timeoutMs,
+        adaptiveBisect,
       });
-      const bMs = Math.round(performance.now() - bt0);
-      if (bRes.verdict !== 'exact') allExact = false;
-      if (bRes.cost) {
-        const bMax = bRes.cost.constantDelta ?? bRes.cost.maxDelta;
-        const bMin = bRes.cost.constantDelta ?? bRes.cost.minDelta;
-        if (bMax !== undefined && bMin !== undefined) {
-          totalMaxDelta += bMax;
-          totalMinDelta += bMin;
-        } else {
-          costValid = false;
-        }
-        if (bRes.cost.higher === 'yes') anyHigher = 'yes';
-        else if (bRes.cost.higher === 'unconfirmed' && anyHigher !== 'yes') anyHigher = 'unconfirmed';
-        if (bRes.cost.lower === 'yes') anyLower = 'yes';
-        else if (bRes.cost.lower === 'unconfirmed' && anyLower !== 'yes') anyLower = 'unconfirmed';
-      } else {
-        costValid = false;
-      }
-
-      blockResults.push({
-        blockIndex: bi,
-        stmtRange: ch.stmtRange,
-        exactDepth: ch.exactDepth,
-        stockBytes: scriptToBytecode(asmToScript(sArt.bytecode)).length,
-        irBytes: scriptToBytecode(asmToScript(iArt.bytecode)).length,
-        result: bRes,
-        ms: bMs,
-      });
+      blockResults.push(...sub.blocks);
+      if (sub.bisected) wasBisected = true;
     }
 
+    const summary = summarizeCutBlocks(blockResults, wasBisected);
     const totalMs = Math.round(performance.now() - t0);
     armResults.push({
       armName: arm.armName,
@@ -584,13 +805,10 @@ export async function validateCashIRContract(
       exactDepth: arm.exactDepth,
       stockBytes: arm.stockBytes,
       irBytes: arm.irBytes,
-      verdict: allExact
-        ? 'exact'
-        : blockResults.some((b) => b.result.verdict === 'not-equivalent')
-          ? 'not-equivalent'
-          : 'unknown',
-      assumptions: [],
-      cost: costValid ? { minDelta: totalMinDelta, maxDelta: totalMaxDelta, higher: anyHigher, lower: anyLower } : undefined,
+      verdict: summary.verdict,
+      assumptions: summary.assumptions,
+      allCutBlocksExact: summary.allCutBlocksExact,
+      cost: summary.cost,
       blocks: blockResults,
       ms: totalMs,
     });
@@ -604,13 +822,14 @@ export async function validateCashIRContract(
   };
 }
 
-function prependDefineOps(functions: Record<string, string>, bodyAsm: string): string {
+export function prependDefineOps(functions: Record<string, string>, bodyAsm: string): string {
   const entries = Object.entries(functions);
   if (entries.length === 0) return bodyAsm;
   const parts: string[] = [];
   for (const [idHex, bodyHex] of entries) {
-    const idAsm = idHex === '' ? 'OP_0' : idHex;
-    parts.push(`${bodyHex} ${idAsm} OP_DEFINE`);
+    const bodyToken = bodyHex === '' ? 'OP_0' : scriptToAsm([bytesToPushOp(hexToBin(bodyHex))]);
+    const idToken = idHex === '' ? 'OP_0' : scriptToAsm([bytesToPushOp(hexToBin(idHex))]);
+    parts.push(`${bodyToken} ${idToken} OP_DEFINE`);
   }
   parts.push(bodyAsm);
   return parts.join(' ');

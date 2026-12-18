@@ -515,11 +515,13 @@ class FunctionLowerer {
       const valId = this.lowerExpr(stmt.expression, out);
       const node = this.values.get(valId);
       if (node && !node.name) node.name = stmt.name;
-      if (stmt.symbol?.isUnused()) {
-        this.pushKeepAliveIfNeeded(out, valId, end(stmt));
-      } else {
+      if (!stmt.symbol?.isUnused()) {
         this.env.set(stmt.name, valId);
       }
+      // Pin non-total evaluations at their definition site so they are never skipped
+      // when only used conditionally (or never used); OptimizeIR strips redundant KeepAlives
+      // whenever the value is unconditionally evaluated in the same block.
+      this.pushKeepAliveIfNeeded(out, valId, end(stmt));
       return;
     }
 
@@ -578,6 +580,7 @@ class FunctionLowerer {
       }
 
       let anyUsed = false;
+      let firstUsedPartId: ValueId | undefined;
       for (let i = 0; i < stmt.targets.length; i += 1) {
         const target = stmt.targets[i];
         if (!target.identifier.symbol?.isUnused()) {
@@ -588,26 +591,29 @@ class FunctionLowerer {
             }
           }
           this.env.set(target.identifier.name, partIds[i]);
+          if (firstUsedPartId === undefined) firstUsedPartId = partIds[i];
           anyUsed = true;
         }
       }
+      const keepPartId = firstUsedPartId ?? partIds[0];
       if (!anyUsed || (tupleNode.kind === 'UserCall' && !tupleNode.isPure)) {
-        out.push({ kind: 'KeepAlive', value: partIds[0], location: end(stmt) });
+        out.push({ kind: 'KeepAlive', value: keepPartId, location: end(stmt) });
+      } else {
+        this.pushKeepAliveIfNeeded(out, keepPartId, end(stmt));
       }
       return;
     }
 
     if (stmt instanceof AssignNode) {
       const valId = this.lowerExpr(stmt.expression, out);
-      if (stmt.identifier.symbol?.isUnused()) {
-        this.pushKeepAliveIfNeeded(out, valId, end(stmt));
-      } else {
+      if (!stmt.identifier.symbol?.isUnused()) {
         const prevId = this.env.get(stmt.identifier.name);
         if (prevId !== undefined && !exprDependsOn(this.values, valId, prevId)) {
           this.pushKeepAliveIfNeeded(out, prevId, end(stmt));
         }
         this.env.set(stmt.identifier.name, valId);
       }
+      this.pushKeepAliveIfNeeded(out, valId, end(stmt));
       return;
     }
 

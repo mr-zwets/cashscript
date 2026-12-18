@@ -12,7 +12,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileString } from '../../src/compiler.js';
-import { compileStringWithIR, extractContractArms, isStackOp, sliceArmIntoCutBlockSources } from '../../src/ir/index.js';
+import {
+  compileStringWithIR,
+  extractContractArms,
+  extractDefinedFunctions,
+  isStackOp,
+  prependDefineOps,
+  sliceArmIntoCutBlockSources,
+  validateCashIRContract,
+} from '../../src/ir/index.js';
 
 const vm = createVirtualMachineBch2026(true);
 
@@ -282,6 +290,191 @@ describe('CashIR v2 optimising backend', () => {
     }
   });
 
+  it('handles struct destructuring in cut-block slicing and adaptively bisects unknown blocks without masking counterexamples', async () => {
+    const structSrc = `
+      pragma cashscript ^0.14.0;
+      struct Pair {
+        bytes4 left;
+        bytes4 right;
+      }
+      contract StructSlice(bytes8 packed) {
+        function spend(bytes4 expectedLeft, bytes4 expectedRight) {
+          Pair { left, right } = Pair(packed);
+          require(left == expectedLeft);
+          require(right == expectedRight);
+        }
+      }
+    `;
+    const structBlocks = sliceArmIntoCutBlockSources(structSrc, 'spend', 1);
+    expect(structBlocks).toHaveLength(3);
+    // Struct type name `Pair` must not leak as a live-in parameter, while `left` and `right` carry bytes4 live-outs/ins
+    expect(structBlocks[0].source).toContain('bytes4 cutOut_left');
+    expect(structBlocks[0].source).toContain('bytes4 cutOut_right');
+    expect(structBlocks[0].source).not.toContain('Pair Pair');
+    for (const b of structBlocks) {
+      expect(() => compileString(b.source)).not.toThrow();
+      expect(() => compileStringWithIR(b.source)).not.toThrow();
+    }
+
+    // Adaptive bisection: unknown on multi-statement cut-blocks bisects down to single statements
+    const bisectSrc = `
+      pragma cashscript ^0.14.0;
+      contract BisectDemo(int a, int b) {
+        function spend(int x, int y) {
+          require(x + a > 0);
+          require(y + b > 0);
+          require(x + y > 0);
+          require(a + b > 0);
+        }
+      }
+    `;
+    const exactRes = await validateCashIRContract(
+      bisectSrc,
+      async (_orig, _repl, opts) => {
+        if ((opts.exactDepth ?? 0) > 2) {
+          return { verdict: 'unknown', assumptions: [], reason: 'simulated solver timeout' };
+        }
+        return { verdict: 'exact', assumptions: [], cost: { constantDelta: 0, higher: 'no', lower: 'no' } };
+      },
+      { maxStmtsPerBlock: 2, cutBlockByteThreshold: 0, adaptiveBisect: true },
+    );
+    expect(exactRes.arms[0].mode).toBe('cut-blocks');
+    expect(exactRes.arms[0].verdict).toBe('conditional');
+    expect(exactRes.arms[0].allCutBlocksExact).toBe(true);
+    expect(exactRes.arms[0].assumptions.some((a) => a.includes('compositional-cut-blocks'))).toBe(true);
+    expect(exactRes.arms[0].assumptions.some((a) => a.includes('adaptive-bisect'))).toBe(true);
+    expect(exactRes.arms[0].blocks).toHaveLength(4);
+
+    // Soundness: a `not-equivalent` verdict must never be bisected away
+    let calls = 0;
+    const neqRes = await validateCashIRContract(
+      bisectSrc,
+      async () => {
+        calls += 1;
+        return { verdict: 'not-equivalent', assumptions: [], reason: 'confirmed mismatch' };
+      },
+      { maxStmtsPerBlock: 2, cutBlockByteThreshold: 0, adaptiveBisect: true },
+    );
+    expect(neqRes.arms[0].verdict).toBe('not-equivalent');
+    expect(calls).toBe(2);
+  });
+
+  it('preserves whole-arm conditional verdicts, scopes VarCollector lexically, resolves imported structs, and strictly parses defines (B6)', async () => {
+    // 1. Whole-arm `conditional` must NEVER be erased by falling through to cut-blocks!
+    const condSrc = `
+      pragma cashscript ^0.14.0;
+      contract CondArm(int a) {
+        function spend(int x, int y) {
+          require(x + a > 0);
+          require(y + a > 0);
+        }
+      }
+    `;
+    let wholeCalls = 0;
+    const condRes = await validateCashIRContract(
+      condSrc,
+      async () => {
+        wholeCalls += 1;
+        return { verdict: 'conditional', assumptions: ['number-encoding'] };
+      },
+      { cutBlockByteThreshold: 1000 },
+    );
+    expect(wholeCalls).toBe(1);
+    expect(condRes.arms[0].mode).toBe('whole-arm');
+    expect(condRes.arms[0].verdict).toBe('conditional');
+    expect(condRes.arms[0].assumptions).toEqual(['number-encoding']);
+
+    // 2. Lexical scoping in VarCollector:
+    // 2a. Inner `if` declaration must NOT suppress outer `else` use or overwrite outer `varTypes`
+    const shadowAstSrc = `
+      pragma cashscript ^0.14.0;
+      contract ScopedShadow(int x) {
+        function spend(bool c) {
+          if (c) {
+            bytes x = 0x01;
+            require(x == 0x01);
+          } else {
+            require(x > 0);
+          }
+          require(x > 0);
+        }
+      }
+    `;
+    const shadowBlocks = sliceArmIntoCutBlockSources(shadowAstSrc, 'spend', 1);
+    expect(shadowBlocks).toHaveLength(2);
+    expect(shadowBlocks[0].source).toContain('function block(bool c, int x)');
+
+    // 2b. Inner-block local variable must NOT leak into outer liveOut even when a later statement redeclares the same name
+    const scopedValidSrc = `
+      pragma cashscript ^0.14.0;
+      contract ScopedCut(int outerVal) {
+        function spend(bool c) {
+          if (c) {
+            int tmp = 5;
+            require(tmp > 0);
+          } else {
+            require(outerVal > 0);
+          }
+          int tmp = outerVal + 1;
+          require(tmp > 0);
+        }
+      }
+    `;
+    const scopedBlocks = sliceArmIntoCutBlockSources(scopedValidSrc, 'spend', 1);
+    expect(scopedBlocks).toHaveLength(3);
+    expect(scopedBlocks[0].source).toContain('function block(bool c, int outerVal)');
+    expect(scopedBlocks[0].source).not.toContain('cutOut_tmp');
+    for (const b of scopedBlocks) {
+      expect(() => compileString(b.source)).not.toThrow();
+      expect(() => compileStringWithIR(b.source)).not.toThrow();
+    }
+
+    // 3. Imported struct destructuring resolves field types via `files`
+    const importedFiles = {
+      './pair.cash': `
+        pragma cashscript ^0.14.0;
+        struct ImportedPair {
+          bytes4 first;
+          bytes4 second;
+        }
+      `,
+    };
+    const importedSrc = `
+      pragma cashscript ^0.14.0;
+      import "./pair.cash";
+      contract ImportedStructSlice(bytes8 packed) {
+        function spend(bytes4 expectedFirst, bytes4 expectedSecond) {
+          ImportedPair { first, second } = ImportedPair(packed);
+          require(first == expectedFirst);
+          require(second == expectedSecond);
+        }
+      }
+    `;
+    const importedBlocks = sliceArmIntoCutBlockSources(importedSrc, 'spend', 1, importedFiles);
+    expect(importedBlocks).toHaveLength(3);
+    expect(importedBlocks[0].source).toContain('bytes4 cutOut_first');
+    expect(importedBlocks[0].source).toContain('bytes4 cutOut_second');
+    for (const b of importedBlocks) {
+      expect(() => compileString(b.source, { files: importedFiles })).not.toThrow();
+      expect(() => compileStringWithIR(b.source, { files: importedFiles })).not.toThrow();
+    }
+
+    // 4. extractDefinedFunctions & prependDefineOps handle OP_1NEGATE (0x81), non-push guards, and empty bodyHex
+    const negDef = extractDefinedFunctions(asmToScript('7693 OP_1NEGATE OP_DEFINE OP_1NEGATE OP_INVOKE'));
+    expect(negDef.functions).toEqual({ '81': '7693' });
+    expect(prependDefineOps(negDef.functions, 'OP_1NEGATE OP_INVOKE')).toBe(
+      '7693 OP_1NEGATE OP_DEFINE OP_1NEGATE OP_INVOKE',
+    );
+
+    const emptyDef = extractDefinedFunctions(asmToScript('OP_0 OP_0 OP_DEFINE OP_0 OP_INVOKE'));
+    expect(emptyDef.functions).toEqual({ '': '' });
+    expect(prependDefineOps(emptyDef.functions, 'OP_0 OP_INVOKE')).toBe('OP_0 OP_0 OP_DEFINE OP_0 OP_INVOKE');
+
+    const nonPushDef = extractDefinedFunctions(asmToScript('OP_DUP OP_0 OP_DEFINE OP_0 OP_INVOKE'));
+    expect(nonPushDef.functions).toEqual({});
+    expect(nonPushDef.body).toHaveLength(5);
+  });
+
   it('emits 1:1 sourceMap, require messages, console.log entries, and debug frames without byte regressions', () => {
     // 1. Verify exact 1:1 sourceMap length on all four canonical example contracts
     for (const file of ['mecenas.cash', 'transfer_with_timeout.cash', 'announcement.cash', 'hodl_vault.cash']) {
@@ -549,5 +742,229 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(ir.artifact.bytecode, [encodeInt(3n), encodeInt(8n)])).toBe(false);
     // n = 1: while(0) + for(0) + do..while(1) = 1
     expect(evalContract(ir.artifact.bytecode, [encodeInt(1n), encodeInt(1n)])).toBe(true);
+  });
+
+  it('pins non-total bindings used only conditionally (PriceContractGuarded sharePrice regression)', () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+      contract PriceGuardRepro() {
+        function sharePrice(bool isBorrow) {
+          if (isBorrow) {
+            bytes loanKeyTokenId = tx.outputs[3].tokenCategory;
+            if (tx.outputs.length > 7) {
+              bytes cat7 = tx.outputs[7].tokenCategory;
+              if (cat7 != 0x) require(cat7 == loanKeyTokenId);
+            }
+            if (tx.outputs.length > 8) {
+              bytes cat8 = tx.outputs[8].tokenCategory;
+              if (cat8 != 0x) require(cat8 == loanKeyTokenId);
+            }
+            if (tx.outputs.length > 9) {
+              bytes cat9 = tx.outputs[9].tokenCategory;
+              if (cat9 != 0x) require(cat9 == loanKeyTokenId);
+            }
+          }
+          require(tx.outputs.length >= 1);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    const ir = compileStringWithIR(source);
+
+    // Must not duplicate `OP_3 OP_OUTPUTTOKENCATEGORY` across the 3 nested branches
+    const out3Matches = [...ir.artifact.bytecode.matchAll(/OP_3 OP_OUTPUTTOKENCATEGORY/g)];
+    expect(out3Matches).toHaveLength(1);
+    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThanOrEqual(metrics(stock.bytecode).bytes);
+
+    // 1-output tx with isBorrow=true: both Stock and CashIR v2 MUST reject (invalid output index 3)!
+    expect(evalContract(stock.bytecode, [encodeBool(true)])).toBe(false);
+    expect(evalContract(ir.artifact.bytecode, [encodeBool(true)])).toBe(false);
+
+    // 1-output tx with isBorrow=false: outer branch skipped, both accept
+    expect(evalContract(stock.bytecode, [encodeBool(false)])).toBe(true);
+    expect(evalContract(ir.artifact.bytecode, [encodeBool(false)])).toBe(true);
+  });
+
+  it('pins non-total tuple splits, reassignments, loop-body-only bindings, and folded-total phi KeepAlives', () => {
+    // 1. Tuple split whose parts are only used inside a conditional branch
+    const tupleSplitSrc = `
+      pragma cashscript ^0.14.0;
+      contract ConditionalSplit() {
+        function spend(bytes data, bool cond) {
+          bytes a, bytes b = data.split(10);
+          if (cond) {
+            require(b.length >= 0);
+            require(a.length == 10);
+          }
+          require(data.length >= 1);
+        }
+      }
+    `;
+    const splitStock = compileString(tupleSplitSrc);
+    const splitIr = compileStringWithIR(tupleSplitSrc);
+    // data.length < 10 with cond=false MUST reject on both Stock and CashIR v2
+    expect(evalContract(splitStock.bytecode, [new Uint8Array(4), encodeBool(false)])).toBe(false);
+    expect(evalContract(splitIr.artifact.bytecode, [new Uint8Array(4), encodeBool(false)])).toBe(false);
+    expect(evalContract(splitIr.artifact.bytecode, [new Uint8Array(10), encodeBool(false)])).toBe(true);
+    expect(evalContract(splitIr.artifact.bytecode, [new Uint8Array(10), encodeBool(true)])).toBe(true);
+
+    // 2. Non-total reassignment used only inside a conditional branch
+    const reassignSrc = `
+      pragma cashscript ^0.14.0;
+      contract ConditionalReassign() {
+        function spend(int a, int b, bool cond) {
+          int x = 1;
+          x = a / b;
+          if (cond) {
+            require(x > 0);
+          }
+          require(a >= 0);
+        }
+      }
+    `;
+    const reassignStock = compileString(reassignSrc);
+    const reassignIr = compileStringWithIR(reassignSrc);
+    expect(evalContract(reassignStock.bytecode, [encodeInt(5n), encodeInt(0n), encodeBool(false)])).toBe(false);
+    expect(evalContract(reassignIr.artifact.bytecode, [encodeInt(5n), encodeInt(0n), encodeBool(false)])).toBe(false);
+    expect(evalContract(reassignIr.artifact.bytecode, [encodeInt(5n), encodeInt(2n), encodeBool(false)])).toBe(true);
+
+    // 3. Non-total binding before a 0-iteration while loop, used only inside loop body
+    const loopSrc = `
+      pragma cashscript ^0.14.0;
+      contract LoopBodyOnlyTrap() {
+        function spend(int a, int b, int n) {
+          int q = a / b;
+          int i = 0;
+          while (i < n) {
+            require(q > 0);
+            i = i + 1;
+          }
+          require(n >= 0);
+        }
+      }
+    `;
+    const loopStock = compileString(loopSrc);
+    const loopIr = compileStringWithIR(loopSrc);
+    expect(evalContract(loopStock.bytecode, [encodeInt(5n), encodeInt(0n), encodeInt(0n)])).toBe(false);
+    expect(evalContract(loopIr.artifact.bytecode, [encodeInt(5n), encodeInt(0n), encodeInt(0n)])).toBe(false);
+    expect(evalContract(loopIr.artifact.bytecode, [encodeInt(5n), encodeInt(2n), encodeInt(0n)])).toBe(true);
+
+    // 4. Branch phi whose only post-branch use folds to a total expression (x.split(0)[1] => x)
+    const foldedPhiSrc = `
+      pragma cashscript ^0.14.0;
+      contract FoldedTotalPhiUse() {
+        function spend(bool cond) {
+          bytes x = 0x00;
+          if (cond) {
+            x = tx.outputs[3].tokenCategory;
+          }
+          bytes unused y = x.split(0)[1];
+          require(tx.outputs.length >= 1);
+        }
+      }
+    `;
+    const foldedPhiStock = compileString(foldedPhiSrc);
+    const foldedPhiIr = compileStringWithIR(foldedPhiSrc);
+    expect(evalContract(foldedPhiStock.bytecode, [encodeBool(true)])).toBe(false);
+    expect(evalContract(foldedPhiIr.artifact.bytecode, [encodeBool(true)])).toBe(false);
+    expect(evalContract(foldedPhiIr.artifact.bytecode, [encodeBool(false)])).toBe(true);
+  });
+
+  it('never sinks pre-loop or pre-branch KeepAlives into loops or duplicates them across one-sided if', () => {
+    const countToken = (asm: string, tok: string): number => asm.split(/\s+/).filter((t) => t === tok).length;
+
+    // 1. Pre-loop asm call used in while condition must materialize once BEFORE OP_BEGIN
+    const loopCondSrc = `
+      pragma cashscript ^0.14.0;
+      asm function computeLimit(int x) -> int {
+        OP_2 OP_MUL
+      }
+      contract SunkIntoLoopCond() {
+        function spend(int x, int n) {
+          int limit = computeLimit(x);
+          int i = 0;
+          while (i < limit) {
+            i = i + 1;
+          }
+          require(i == n);
+        }
+      }
+    `;
+    const loopCondIr = compileStringWithIR(loopCondSrc);
+    expect(countToken(loopCondIr.artifact.bytecode, 'OP_MUL')).toBe(1);
+    expect(loopCondIr.artifact.bytecode.indexOf('OP_MUL')).toBeLessThan(loopCondIr.artifact.bytecode.indexOf('OP_BEGIN'));
+    expect(evalContract(loopCondIr.artifact.bytecode, [encodeInt(3n), encodeInt(6n)])).toBe(true);
+    expect(evalContract(loopCondIr.artifact.bytecode, [encodeInt(3n), encodeInt(5n)])).toBe(false);
+
+    // 2. Pre-loop asm call used inside loop body AND after loop must materialize once BEFORE OP_BEGIN
+    const loopBodySrc = `
+      pragma cashscript ^0.14.0;
+      asm function customMix(bytes x) -> bytes32 {
+        OP_SHA256 OP_REVERSEBYTES OP_SHA256
+      }
+      contract SunkIntoLoopBody() {
+        function spend(bytes x, int n) {
+          bytes32 h = customMix(x);
+          int i = 0;
+          while (i < n) {
+            require(h != 0x0000000000000000000000000000000000000000000000000000000000000000);
+            i = i + 1;
+          }
+          require(h.length == 32);
+        }
+      }
+    `;
+    const loopBodyIr = compileStringWithIR(loopBodySrc);
+    expect(countToken(loopBodyIr.artifact.bytecode, 'OP_REVERSEBYTES')).toBe(1);
+    expect(loopBodyIr.artifact.bytecode.indexOf('OP_REVERSEBYTES')).toBeLessThan(
+      loopBodyIr.artifact.bytecode.indexOf('OP_BEGIN'),
+    );
+    expect(evalContract(loopBodyIr.artifact.bytecode, [new Uint8Array([1, 2, 3]), encodeInt(3n)])).toBe(true);
+
+    // 3. Pre-branch asm call used inside one-sided if AND after if must execute ONCE before OP_IF
+    const oneSidedIfSrc = `
+      pragma cashscript ^0.14.0;
+      asm function customMix(bytes data) -> bytes32 {
+        OP_SHA256 OP_REVERSEBYTES OP_SHA256
+      }
+      contract DoubleExecBeforeOneSidedIf() {
+        function spend(bytes x, bool cond) {
+          bytes32 h = customMix(x);
+          if (cond) {
+            require(h.length == 32);
+          }
+          require(h != 0x0000000000000000000000000000000000000000000000000000000000000000);
+        }
+      }
+    `;
+    const oneSidedIfIr = compileStringWithIR(oneSidedIfSrc);
+    expect(countToken(oneSidedIfIr.artifact.bytecode, 'OP_REVERSEBYTES')).toBe(1);
+    expect(oneSidedIfIr.artifact.bytecode.indexOf('OP_REVERSEBYTES')).toBeLessThan(
+      oneSidedIfIr.artifact.bytecode.indexOf('OP_IF'),
+    );
+    expect(evalContract(oneSidedIfIr.artifact.bytecode, [new Uint8Array([9]), encodeBool(true)])).toBe(true);
+    expect(evalContract(oneSidedIfIr.artifact.bytecode, [new Uint8Array([9]), encodeBool(false)])).toBe(true);
+
+    // 4. Multi-return helper whose parts are split across one-sided if and post-if must execute ONCE before OP_IF
+    const multiRetSrc = `
+      pragma cashscript ^0.14.0;
+      function makePair(int x, int y) returns (int, int) {
+        return x * y, x + y;
+      }
+      contract MultiReturnBeforeIf() {
+        function spend(int x, int y, bool cond) {
+          (int a, int b) = makePair(x, y);
+          if (cond) {
+            require(a > 0);
+          }
+          require(b > 0);
+        }
+      }
+    `;
+    const multiRetIr = compileStringWithIR(multiRetSrc);
+    expect(countToken(multiRetIr.artifact.bytecode, 'OP_MUL')).toBe(1);
+    expect(multiRetIr.artifact.bytecode.indexOf('OP_MUL')).toBeLessThan(multiRetIr.artifact.bytecode.indexOf('OP_IF'));
+    expect(evalContract(multiRetIr.artifact.bytecode, [encodeInt(2n), encodeInt(3n), encodeBool(true)])).toBe(true);
+    expect(evalContract(multiRetIr.artifact.bytecode, [encodeInt(2n), encodeInt(3n), encodeBool(false)])).toBe(true);
   });
 });
