@@ -40,7 +40,7 @@ import {
   WhileNode,
 } from '../ast/AST.js';
 import AstTraversal from '../ast/AstTraversal.js';
-import { GLOBAL_SYMBOL_TABLE, GlobalFunction } from '../ast/Globals.js';
+import { Class, GLOBAL_SYMBOL_TABLE, GlobalFunction } from '../ast/Globals.js';
 import { Location } from '../ast/Location.js';
 import { BinaryOperator, UnaryOperator } from '../ast/Operator.js';
 import { ReferenceKind, Symbol, SymbolType } from '../ast/SymbolTable.js';
@@ -367,6 +367,19 @@ export class LowerStructsTraversal extends AstTraversal {
       this.pendingStatements.push(createTempVarDef(discardSymbol, loweredTarget, node.location));
     }
 
+    if (
+      !this.canHoistStatements &&
+      unchangedCount > 1 &&
+      !(loweredTarget instanceof IdentifierNode) &&
+      !isPureExpression(loweredTarget)
+    ) {
+      throw new InvalidStructOperationError(
+        node,
+        "Cannot evaluate potentially side-effecting receiver of '.with()' multiple times inside a loop header; " +
+          'bind the receiver to a variable first',
+      );
+    }
+
     let reusableTarget: ExpressionNode = loweredTarget;
     if (unchangedCount > 1 && !(loweredTarget instanceof IdentifierNode) && this.canHoistStatements) {
       const tempSymbol = this.hoistTemp(loweredTarget, structType.underlyingType, node.location);
@@ -622,7 +635,36 @@ function createLengthRequire(target: ExpressionNode, structType: StructType, loc
 }
 
 function isPureExpression(node: ExpressionNode): boolean {
-  return node instanceof IdentifierNode || node instanceof LiteralNode || node instanceof NullaryOpNode;
+  if (node instanceof IdentifierNode || node instanceof LiteralNode || node instanceof NullaryOpNode) {
+    return true;
+  }
+  if (node instanceof CastNode) {
+    if (node.isUnsafe) return isPureExpression(node.expression);
+    if (node.type instanceof BytesType && node.type.bound === undefined && node.expression.type instanceof BytesType) {
+      return isPureExpression(node.expression);
+    }
+    return false;
+  }
+  if (node instanceof InstantiationNode) {
+    const className = node.identifier.name;
+    if (
+      className === Class.LOCKING_BYTECODE_P2PKH ||
+      className === Class.LOCKING_BYTECODE_P2SH20 ||
+      className === Class.LOCKING_BYTECODE_P2SH32
+    ) {
+      return node.parameters.every((param) => isPureExpression(param));
+    }
+    if (
+      className === Class.LOCKING_BYTECODE_NULLDATA &&
+      node.parameters.length === 1 &&
+      node.parameters[0] instanceof ArrayNode
+    ) {
+      return node.parameters[0].elements.every(
+        (el) => isPureExpression(el) && el.type instanceof BytesType && el.type.bound !== undefined && el.type.bound < 256,
+      );
+    }
+  }
+  return false;
 }
 
 // Ensures single-element struct lowering always carries a BytesType (even when the sole field

@@ -17,6 +17,7 @@ import {
   extractContractArms,
   extractDefinedFunctions,
   isStackOp,
+  optimizeIRContract,
   prependDefineOps,
   sliceArmIntoCutBlockSources,
   validateCashIRContract,
@@ -1204,5 +1205,159 @@ describe('CashIR v2 optimising backend', () => {
       const ir = compileStringWithIR(src).artifact;
       expect(metrics(ir.bytecode).bytes, `${file} should be <= stock`).toBeLessThanOrEqual(metrics(stock.bytecode).bytes);
     }
+  });
+
+  it('never hoists trapping do..while condition expressions or cross-branch non-total expressions', () => {
+    // 1. do..while condition trapping expression (a / b) must NOT be hoisted before the loop body's require(b != 0)
+    const doWhileTrapSrc = `
+      pragma cashscript ^0.14.0;
+      contract DoWhileCondTrap() {
+        function spend(int a, int b) {
+          int i = 0;
+          do {
+            require(b != 0, "divisor zero");
+            i = i + 1;
+          } while (i < a / b);
+          require(i >= 1);
+        }
+      }
+    `;
+    const doWhileIr = compileStringWithIR(doWhileTrapSrc).artifact;
+    const doWhileOps = asmToScript(doWhileIr.bytecode);
+    const beginIdx = doWhileOps.indexOf(Op.OP_BEGIN);
+    const divIdx = doWhileOps.indexOf(Op.OP_DIV);
+    expect(beginIdx).toBeGreaterThanOrEqual(0);
+    expect(divIdx).toBeGreaterThan(beginIdx);
+    expect(evalContract(doWhileIr.bytecode, [encodeInt(6n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(doWhileIr.bytecode, [encodeInt(6n), encodeInt(0n)])).toBe(false);
+
+    // 2. Cross-branch shared trapping expression (a / b) must NOT be hoisted before OP_IF
+    const crossBranchTrapSrc = `
+      pragma cashscript ^0.14.0;
+      contract CrossBranchTrap() {
+        function spend(bool c, int a, int b) {
+          int x = 0;
+          if (c) {
+            require(b != 0, "then-zero");
+            x = (a + 10) / b;
+          } else {
+            require(b != 0, "else-zero");
+            x = (a + 10) / b;
+          }
+          require(x > 0);
+        }
+      }
+    `;
+    const branchIr = compileStringWithIR(crossBranchTrapSrc).artifact;
+    const branchOps = asmToScript(branchIr.bytecode);
+    const ifIdx = branchOps.indexOf(Op.OP_IF);
+    const firstDivIdx = branchOps.indexOf(Op.OP_DIV);
+    expect(ifIdx).toBeGreaterThanOrEqual(0);
+    expect(firstDivIdx).toBeGreaterThan(ifIdx);
+    // Verify require statements inside then/else execute BEFORE OP_DIV
+    const thenReq = branchIr.debug?.requires.find((r) => r.message === 'then-zero');
+    const elseReq = branchIr.debug?.requires.find((r) => r.message === 'else-zero');
+    expect(thenReq).toBeDefined();
+    expect(elseReq).toBeDefined();
+    expect(thenReq!.ip).toBeLessThan(firstDivIdx);
+    expect(evalContract(branchIr.bytecode, [encodeBool(true), encodeInt(10n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(branchIr.bytecode, [encodeBool(false), encodeInt(10n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(branchIr.bytecode, [encodeBool(true), encodeInt(10n), encodeInt(0n)])).toBe(false);
+  });
+
+  it('materializes shared hot-loop expensive arithmetic once per iteration and hoists unconditional loop-invariant toPaddedBytes', () => {
+    // 1. Hot-loop `int share = a * b / c` used in two statements per iteration emits ONLY ONE OP_MUL and ONE OP_DIV
+    const hotLoopSrc = `
+      pragma cashscript ^0.14.0;
+      contract HotLoopShare(int factor, int denom) {
+        function spend(int n, int base) {
+          int i = 0;
+          int acc = 0;
+          while (i < n) {
+            int share = (base + i) * factor / denom;
+            require(share > 0);
+            acc = acc + share;
+            i = i + 1;
+          }
+          require(acc > 0);
+        }
+      }
+    `;
+    const hotLoopIr = compileStringWithIR(hotLoopSrc).artifact;
+    const hotLoopOps = asmToScript(hotLoopIr.bytecode);
+    expect(hotLoopOps.filter((op) => op === Op.OP_MUL)).toHaveLength(1);
+    expect(hotLoopOps.filter((op) => op === Op.OP_DIV)).toHaveLength(1);
+    expect(evalContract(hotLoopIr.bytecode, [encodeInt(3n), encodeInt(10n)], [encodeInt(5n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(hotLoopIr.bytecode, [encodeInt(3n), encodeInt(0n)], [encodeInt(1n), encodeInt(10n)])).toBe(false);
+
+    // 2. Unconditionally entered for-loop hoists loop-invariant toPaddedBytes(tagInt, 8) before OP_BEGIN
+    const hoistNum2BinSrc = `
+      pragma cashscript ^0.14.0;
+      contract HoistNum2Bin(int tagInt) {
+        function spend(bytes8 expected) {
+          bytes8 out = 0x0000000000000000;
+          for (int i = 0; i < 3; i = i + 1) {
+            bytes8 padded = toPaddedBytes(tagInt, 8);
+            require(padded.length == 8);
+            out = padded;
+          }
+          require(out == expected);
+        }
+      }
+    `;
+    const hoistIr = compileStringWithIR(hoistNum2BinSrc).artifact;
+    const hoistOps = asmToScript(hoistIr.bytecode);
+    const num2binIdx = hoistOps.indexOf(Op.OP_NUM2BIN);
+    const loopBeginIdx = hoistOps.indexOf(Op.OP_BEGIN);
+    expect(num2binIdx).toBeGreaterThanOrEqual(0);
+    expect(loopBeginIdx).toBeGreaterThan(num2binIdx);
+    const expected8 = new Uint8Array([42, 0, 0, 0, 0, 0, 0, 0]);
+    expect(evalContract(hoistIr.bytecode, [expected8], [encodeInt(42n)])).toBe(true);
+  });
+
+  it('avoids global function name collisions when cross-arm outlining generates __cashir_outline_* helpers', () => {
+    const collisionSrc = `
+      pragma cashscript ^0.14.0;
+      contract OutlineNameCollision() {
+        function armA(int x) {
+          require(tx.inputs[0].tokenCategory == tx.outputs[0].tokenCategory);
+          require(tx.inputs[0].lockingBytecode == tx.outputs[0].lockingBytecode);
+          require(tx.inputs[0].value >= 1000);
+          require(tx.outputs[0].value >= 1000);
+          require(x > 0);
+          require(tx.inputs[1].tokenCategory == tx.outputs[1].tokenCategory);
+          require(tx.inputs[1].lockingBytecode == tx.outputs[1].lockingBytecode);
+          require(tx.inputs[1].value >= 2000);
+          require(tx.outputs[1].value >= 2000);
+        }
+        function armB(int y) {
+          require(tx.inputs[0].tokenCategory == tx.outputs[0].tokenCategory);
+          require(tx.inputs[0].lockingBytecode == tx.outputs[0].lockingBytecode);
+          require(tx.inputs[0].value >= 1000);
+          require(tx.outputs[0].value >= 1000);
+          require(y > 10);
+          require(tx.inputs[1].tokenCategory == tx.outputs[1].tokenCategory);
+          require(tx.inputs[1].lockingBytecode == tx.outputs[1].lockingBytecode);
+          require(tx.inputs[1].value >= 2000);
+          require(tx.outputs[1].value >= 2000);
+        }
+      }
+    `;
+    const first = compileStringWithIR(collisionSrc);
+    expect(first.ir.globalFunctions).toHaveLength(1);
+    expect(first.ir.globalFunctions[0].name).toBe('__cashir_outline_0');
+
+    // Rename the existing global function so it occupies `__cashir_outline_1` (`globalFunctions.length === 1`),
+    // then run `optimizeIRContract` again to outline the second shared sequence without colliding.
+    const renamed = {
+      ...first.ir,
+      globalFunctions: [{ ...first.ir.globalFunctions[0], name: '__cashir_outline_1' }],
+    };
+    const second = optimizeIRContract(renamed);
+    expect(second.globalFunctions).toHaveLength(2);
+    const names = second.globalFunctions.map((g) => g.name);
+    expect(names).toContain('__cashir_outline_1');
+    expect(names).toContain('__cashir_outline_2');
+    expect(new Set(names).size).toBe(2);
   });
 });

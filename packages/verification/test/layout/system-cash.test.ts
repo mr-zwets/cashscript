@@ -305,4 +305,89 @@ describe('.system.cash layout parser and Feasibility/Conformance', () => {
     },
     60_000,
   );
+
+  it.skipIf(!Z3_BIN)(
+    'rejects misspelled anchor functions, flags dead anchors as VACUOUS (never CONFORMS), and supports token(cat fungible) slots',
+    async () => {
+      // (a) Misspelled anchor function throws KindsError
+      const typoManifest = `
+        system TypoAnchor {
+          token sys { closed: true; fungibleSupply: false; }
+          contract Vault from "./Vault.cash" {
+            holds: sys mutable;
+            wire { sysCat: category(sys); }
+          }
+          transaction Bad {
+            anchor: Vault.keepp;
+            inputs: [0: Vault];
+            outputs: [0: Vault];
+          }
+        }
+      `;
+      const typoParsed = parseSystemCash(typoManifest, path.join(tmpDir, 'typo.system.cash'));
+      await expect(checkSystemCashLayouts(typoParsed, { inputs: 2, outputs: 2, z3: Z3_BIN })).rejects.toThrow(KindsError);
+
+      // (b) Dead/unsatisfiable anchor reports VACUOUS, NEVER CONFORMS
+      writeCash(
+        'DeadAnchor.cash',
+        `pragma cashscript ^0.14.0;
+        contract DeadAnchor() {
+          function neverRuns() {
+            require(tx.inputs.length == 10);
+          }
+        }`,
+      );
+      const deadManifest = `
+        system DeadAnchorSys {
+          contract DeadAnchor from "./DeadAnchor.cash" {}
+          transaction Impossible {
+            anchor: DeadAnchor.neverRuns;
+            inputs: [0: DeadAnchor.neverRuns];
+            outputs: [0: any];
+          }
+        }
+      `;
+      const deadParsed = parseSystemCash(deadManifest, path.join(tmpDir, 'dead.system.cash'));
+      const deadReport = await checkSystemCashLayouts(deadParsed, { inputs: 2, outputs: 2, z3: Z3_BIN });
+      expect(deadReport.layouts[0].feasibility.status).toBe('INFEASIBLE');
+      expect(deadReport.layouts[0].conformance.status).toBe('VACUOUS');
+
+      // (c) token(cat fungible) slot succeeds cleanly without crashing and checks fungible-only conformance
+      writeCash(
+        'FungiblePayer.cash',
+        `pragma cashscript ^0.14.0;
+        contract FungiblePayer(bytes32 coinCat) {
+          function pay() {
+            require(this.activeInputIndex == 0);
+            require(tx.inputs.length == 1);
+            require(tx.outputs.length == 1);
+            require(tx.inputs[0].tokenCategory == coinCat);
+            require(tx.inputs[0].tokenAmount > 0);
+            require(tx.outputs[0].tokenCategory == coinCat);
+            require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount);
+          }
+        }`,
+      );
+      const fungibleManifest = `
+        system FungibleSys {
+          token coin { fungibleSupply: true; }
+          contract FungiblePayer from "./FungiblePayer.cash" {
+            wire { coinCat: category(coin); }
+          }
+          transaction Pay {
+            anchor: FungiblePayer.pay;
+            inputs: [0: FungiblePayer.pay];
+            outputs: [0: token(coin fungible)];
+          }
+        }
+      `;
+      const fungibleParsed = parseSystemCash(fungibleManifest, path.join(tmpDir, 'fungible.system.cash'));
+      const fungibleReport = await checkSystemCashLayouts(fungibleParsed, { inputs: 2, outputs: 2, z3: Z3_BIN });
+      expect(fungibleReport.layouts[0].feasibility.status).toBe('FEASIBLE');
+      // Output 0 has tokenCategory == coinCat (could be immutable NFT + 0 FT unless fungible-only; Pay allows FT-only
+      // witness so feasibility is FEASIBLE, and conformance runs cleanly without throwing!)
+      expect(['CONFORMS', 'DRIFT']).toContain(fungibleReport.layouts[0].conformance.status);
+    },
+    30_000,
+  );
 });

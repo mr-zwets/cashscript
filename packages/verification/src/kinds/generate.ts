@@ -373,7 +373,7 @@ function pairedInvariant(kinds: SystemKinds, contractName: string, companion: Co
     .map(toPattern);
   const holder = tokens.length === 0 ? on(contractName) : and(on(contractName), or(...tokens.map(token)));
   const extras: string[] = [];
-  if (companion.holdsTokenId === true) extras.push('holding a 32-byte token id commitment');
+  if (companion.holdsTokenId === true) extras.push('carrying a 32-byte bare tokenCategory');
   if (companion.commitmentLengths !== undefined) {
     extras.push(`with commitment length in (${companion.commitmentLengths.join(', ')})`);
   }

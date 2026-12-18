@@ -99,6 +99,10 @@ export interface InterpretStats {
   maxOutputIndex: number;
   /** Every output index any introspection read. */
   outputReads?: Set<number>;
+  /** Output indices read via non-walking fixed-index introspection (outside output-walking loops / `outputCount`). */
+  fixedOutputReads?: Set<number>;
+  /** Output indices read via output-walking loops, `OP_TXOUTPUTCOUNT`-derived indices, or symbolic-index splitting. */
+  walkedOutputReads?: Set<number>;
   /** True when economic mode emitted a nonlinear integer multiplication or symbolic division (requires QF_NIA). */
   nonlinear?: boolean;
   /** Commitment slice keys (`${side}${index}.commit_${offset}_${len}`) directly extracted or compared by contract bytecode. */
@@ -136,6 +140,19 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     }
   };
 
+  const inLoop = new Uint8Array(script.length);
+  let staticLoopDepth = 0;
+  for (let k = 0; k < script.length; k += 1) {
+    if (script[k] === Op.OP_BEGIN) staticLoopDepth += 1;
+    inLoop[k] = staticLoopDepth > 0 ? 1 : 0;
+    if (script[k] === Op.OP_UNTIL && staticLoopDepth > 0) staticLoopDepth -= 1;
+  }
+  const outCountDerived = new WeakSet<SVal>();
+  const isDirectConstPush = (ipNow: number): boolean => {
+    const prev = ipNow > 0 ? script[ipNow - 1] : undefined;
+    return prev instanceof Uint8Array || prev === Op.OP_0 || (typeof prev === 'number' && smallIntPush(prev) !== undefined);
+  };
+
   function toIndex(v: SVal): number {
     if (v.k === 'bytes') {
       const n = bytesToBigNum(v.v);
@@ -146,15 +163,17 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     if (v.k === 'num' && v.e === null) throw new Error('symbolic index unsupported');
     throw new Error(`cannot resolve index from ${v.k}`);
   }
-  function recordOutputStat(i: number): void {
+  function recordOutputStat(i: number, walked: boolean): void {
     if (opts.stats) {
       if (i > opts.stats.maxOutputIndex) opts.stats.maxOutputIndex = i;
       (opts.stats.outputReads ??= new Set()).add(i);
+      if (walked) (opts.stats.walkedOutputReads ??= new Set()).add(i);
+      else (opts.stats.fixedOutputReads ??= new Set()).add(i);
     }
   }
-  function outIndex(v: SVal): number {
+  function outIndex(v: SVal, walked: boolean): number {
     const i = toIndex(v);
-    recordOutputStat(i);
+    recordOutputStat(i, walked);
     return i;
   }
 
@@ -190,7 +209,9 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     const ca = concretise(a);
     const cb = concretise(b);
     if (ca.k === 'bytes' && cb.k === 'bytes') {
-      return constBytes(bigNumToBytes(bytesToBigNum(ca.v) + BigInt(sign) * bytesToBigNum(cb.v)));
+      const res = constBytes(bigNumToBytes(bytesToBigNum(ca.v) + BigInt(sign) * bytesToBigNum(cb.v)));
+      if (outCountDerived.has(ca) || outCountDerived.has(cb)) outCountDerived.add(res);
+      return res;
     }
     if (!economic && ca.k !== 'bytes' && cb.k !== 'bytes') return num(null);
     const ea = cap.numValue(ca);
@@ -315,8 +336,9 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       feasible = false;
       return 0;
     };
-    const outSlot = (v: SVal): number => {
-      const idx = outIndex(v);
+    const outSlot = (v: SVal, ipNow: number): number => {
+      const walked = outCountDerived.has(v) || (inLoop[ipNow] === 1 && !isDirectConstPush(ipNow));
+      const idx = outIndex(v, walked);
       if (idx >= 0 && idx < tx.outputs.length) {
         if (economic) cons.push(tx.outputs[idx].present);
         return idx;
@@ -336,7 +358,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     ): boolean => {
       const v = pop();
       if (v.k === 'bytes') {
-        const k = side === 'in' ? inSlot(v) : outSlot(v);
+        const k = side === 'in' ? inSlot(v) : outSlot(v, ipNow);
         if (feasible) {
           if (isTokenRead) reads.add(k);
           push(makeResult(k));
@@ -356,7 +378,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       const known =
         (correlatable ? resolvedVals.get(v) : undefined) ?? (exprKey !== null ? resolvedExprs.get(exprKey) : undefined);
       if (known !== undefined) {
-        if (side === 'out') recordOutputStat(known);
+        if (side === 'out') recordOutputStat(known, true);
         if (known < 0 || known >= limit) {
           if (known >= slots.length) beyond(side, known);
           feasible = false;
@@ -370,7 +392,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       // Inside a mergeFlatBranch probe, bail out without capturing so branch() falls back to a normal fork.
       if (probe !== undefined) return true;
       for (let k = 0; k < limit; k += 1) {
-        if (side === 'out') recordOutputStat(k);
+        if (side === 'out') recordOutputStat(k, true);
         const nextStack = stack.slice();
         nextStack.push(makeResult(k));
         const nextCons = cons.slice();
@@ -471,7 +493,13 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           push(opts.inputCount === undefined ? { k: 'count', of: 'in' } : constBytes(numToBytes(opts.inputCount)));
           break;
         case Op.OP_TXOUTPUTCOUNT:
-          push(opts.outputCount === undefined ? { k: 'count', of: 'out' } : constBytes(numToBytes(opts.outputCount)));
+          if (opts.outputCount === undefined) {
+            push({ k: 'count', of: 'out' });
+          } else {
+            const countVal = constBytes(numToBytes(opts.outputCount));
+            outCountDerived.add(countVal);
+            push(countVal);
+          }
           break;
         case Op.OP_OUTPOINTTXHASH:
           if (introspect(i, 'in', false, (k) => ({ k: 'outpoint', i: k }))) return;

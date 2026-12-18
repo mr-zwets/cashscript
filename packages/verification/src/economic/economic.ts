@@ -32,7 +32,14 @@ import {
   type RecordedNum2BinSite,
   type SVal,
 } from '../engine/script/interpreter.js';
-import { Op, asmToScript, bytesToBigNum, inlineFunctions, type Script as ScriptOps } from '../engine/script/script.js';
+import {
+  Op,
+  asmToScript,
+  bytesToBigNum,
+  inlineFunctions,
+  smallIntPush,
+  type Script as ScriptOps,
+} from '../engine/script/script.js';
 import { bigNumToBytes, constBytes } from '../engine/script/value.js';
 import type { Artifact, SystemContract } from '../engine/script/wholeSystem.js';
 import {
@@ -530,6 +537,20 @@ async function checkWidthBoundsForFunction(
     return { len, val };
   });
 
+  const reqEnv: EncodeEnv = {
+    z3,
+    tx,
+    structs,
+    scriptIds,
+    constructorParams,
+    functionArgs,
+    sideConstraints: [],
+    nonlinear: false,
+    divPrefix: `${tx.prefix}width_req`,
+    divCounter: 0,
+  };
+  const requireFormulas = requires.map((r) => encodeEconBool(reqEnv, r));
+
   let code: ScriptOps;
   try {
     code = inlineFunctions(asmToScript(contract.artifact.bytecode));
@@ -541,6 +562,16 @@ async function checkWidthBoundsForFunction(
       sites: [],
       warnings: [],
       reason: `failed to inline contract bytecode: ${(error as Error).message}`,
+      ms: Date.now() - started,
+    };
+  }
+  if (!functionMayContainNum2Bin(code, abiIndex, contract.artifact.abi.length, contract.artifact.constructorInputs.length)) {
+    return {
+      contract: contract.name,
+      fn: target.fn,
+      status: 'PROVED',
+      sites: [],
+      warnings: [],
       ms: Date.now() - started,
     };
   }
@@ -620,19 +651,6 @@ async function checkWidthBoundsForFunction(
   }
   const sortedIps = [...sitesByIp.keys()].sort((a, b) => a - b);
 
-  const reqEnv: EncodeEnv = {
-    z3,
-    tx,
-    structs,
-    scriptIds,
-    constructorParams,
-    functionArgs,
-    sideConstraints: [],
-    nonlinear: false,
-    divPrefix: `${tx.prefix}width_req`,
-    divCounter: 0,
-  };
-  const requireFormulas = requires.map((r) => encodeEconBool(reqEnv, r));
   const logic: EconomicLogic = bytecodeNonlinear || reqEnv.nonlinear ? 'QF_NIA' : 'QF_LIA';
 
   const scopedSliceAxioms = commitmentSliceAxioms(z3, tx, {
@@ -871,6 +889,79 @@ async function checkWidthBoundsForFunction(
     ...(fnReason === undefined ? {} : { reason: fnReason }),
     ms: Date.now() - started,
   };
+}
+
+function readSmallInt(op: ScriptOps[number] | undefined): number | null {
+  if (op === undefined) return null;
+  if (op instanceof Uint8Array) {
+    const n = bytesToBigNum(op);
+    return n >= 0n && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : null;
+  }
+  if (op === Op.OP_0) return 0;
+  return smallIntPush(op) ?? null;
+}
+
+function findMatchingBranch(
+  code: ScriptOps,
+  ifIp: number,
+  endLimit: number,
+): { elseIp: number | null; endIp: number } | null {
+  let depth = 0;
+  let elseIp: number | null = null;
+  for (let i = ifIp + 1; i < endLimit; i += 1) {
+    const op = code[i];
+    if (op === Op.OP_IF || op === Op.OP_NOTIF) {
+      depth += 1;
+    } else if (op === Op.OP_ELSE && depth === 0) {
+      if (elseIp !== null) return null;
+      elseIp = i;
+    } else if (op === Op.OP_ENDIF) {
+      if (depth === 0) return { elseIp, endIp: i };
+      depth -= 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Sound conservative check whether the inlined bytecode reachable by ABI function `abiIndex` may execute `OP_NUM2BIN`.
+ * Returns `false` only when `Op.OP_NUM2BIN` is syntactically absent from the entire script or absent from both the
+ * matched top-level selector branch of `abiIndex` and any trailing epilogue.
+ */
+function functionMayContainNum2Bin(code: ScriptOps, abiIndex: number, abiCount: number, ctorCount: number): boolean {
+  if (!code.includes(Op.OP_NUM2BIN)) return false;
+  if (abiCount <= 1) return true;
+
+  let pos = 0;
+  let limit = code.length;
+
+  for (let k = 0; k < abiCount - 1; k += 1) {
+    let p = pos;
+    if (ctorCount === 0) {
+      if (code[p] !== Op.OP_DUP) return true;
+      p += 1;
+    } else if (ctorCount === 1 && code[p] === Op.OP_OVER) {
+      p += 1;
+    } else if (readSmallInt(code[p]) === ctorCount && code[p + 1] === Op.OP_PICK) {
+      p += 2;
+    } else {
+      return true;
+    }
+    if (readSmallInt(code[p]) !== k || code[p + 1] !== Op.OP_NUMEQUAL || code[p + 2] !== Op.OP_IF) return true;
+    const ifIp = p + 2;
+    const branch = findMatchingBranch(code, ifIp, limit);
+    if (!branch || branch.elseIp === null) return true;
+    // Any OP_NUM2BIN in the epilogue after this OP_ENDIF (within `limit`) is reachable by every arm nested inside.
+    if (code.slice(branch.endIp + 1, limit).includes(Op.OP_NUM2BIN)) return true;
+
+    if (k === abiIndex) {
+      return code.slice(ifIp + 1, branch.elseIp).includes(Op.OP_NUM2BIN);
+    }
+    pos = branch.elseIp + 1;
+    limit = branch.endIp;
+  }
+
+  return code.slice(pos, limit).includes(Op.OP_NUM2BIN);
 }
 
 function mergeArtifactAndDeclaredStructs(

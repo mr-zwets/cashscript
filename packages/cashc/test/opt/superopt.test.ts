@@ -29,6 +29,7 @@ import {
   compileMastAsync,
   compileString,
   compileStringWithIR,
+  createCashproofOracle,
   deduplicateDefinedFunctions,
   matchesOnAdversarialCorpus,
   runOutlinerPass,
@@ -1087,6 +1088,82 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
       });
       expect(resInlineEnc.outlinedSubroutines.length).toBeGreaterThanOrEqual(1);
       expect(optInlineEnc.debug).toBeUndefined();
+    });
+
+    it('never outlines chunks containing OP_CHECKSIG / OP_CHECKSIGVERIFY / OP_CHECKMULTISIG / OP_CHECKMULTISIGVERIFY', async () => {
+      const checkSigAsm =
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIG OP_VERIFY ' +
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIG OP_VERIFY ' +
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIG OP_VERIFY';
+      const checkSigRes = await superoptimizeAsm(checkSigAsm, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+        minOutlineBytes: 4,
+      });
+      // Outlined bodies must never contain OP_CHECKSIG / OP_CHECKSIGVERIFY
+      for (const sub of checkSigRes.outlinedSubroutines) {
+        expect(sub.bodyAsm).not.toContain('OP_CHECKSIG');
+      }
+
+      const checkSigVerifyAsm =
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIGVERIFY ' +
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIGVERIFY ' +
+        'OP_DUP OP_HASH160 OP_OVER OP_EQUALVERIFY OP_CHECKSIGVERIFY';
+      const checkSigVerifyRes = await superoptimizeAsm(checkSigVerifyAsm, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+        minOutlineBytes: 4,
+      });
+      for (const sub of checkSigVerifyRes.outlinedSubroutines) {
+        expect(sub.bodyAsm).not.toContain('OP_CHECKSIGVERIFY');
+      }
+
+      const checkMultiSigAsm =
+        'OP_0 OP_OVER OP_2 OP_ROT OP_2 OP_CHECKMULTISIGVERIFY ' +
+        'OP_0 OP_OVER OP_2 OP_ROT OP_2 OP_CHECKMULTISIGVERIFY ' +
+        'OP_0 OP_OVER OP_2 OP_ROT OP_2 OP_CHECKMULTISIGVERIFY';
+      const checkMultiSigRes = await superoptimizeAsm(checkMultiSigAsm, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+        minOutlineBytes: 4,
+      });
+      for (const sub of checkMultiSigRes.outlinedSubroutines) {
+        expect(sub.bodyAsm).not.toContain('OP_CHECKMULTISIG');
+      }
+    });
+
+    it('createCashproofOracle does not mutate global process.env.Z3_BIN', async () => {
+      const prevZ3 = process.env.Z3_BIN;
+      try {
+        delete process.env.Z3_BIN;
+        const oracle = createCashproofOracle({
+          cashproofPath: __dirname,
+          z3Bin: '/custom/isolated/z3',
+          timeoutMs: 250,
+        });
+        expect(oracle).toBeDefined();
+        const res = await oracle!('OP_1 OP_1 OP_ADD', 'OP_2', { timeoutMs: 250 });
+        expect(res.verdict).toBe('unknown');
+        expect(process.env.Z3_BIN).toBeUndefined();
+      } finally {
+        if (prevZ3 === undefined) {
+          delete process.env.Z3_BIN;
+        } else {
+          process.env.Z3_BIN = prevZ3;
+        }
+      }
     });
   });
 });

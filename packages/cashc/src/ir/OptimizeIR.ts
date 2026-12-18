@@ -1831,14 +1831,15 @@ function hoistLoopInvariants(fn: IRFunction, loop: IRLoopStmt, variant: Set<Valu
           scanExpr(p.initVal, isUncond);
           scanExpr(p.nextVal, false);
         }
-        scanExpr(stmt.condition, isUncond);
+        scanExpr(stmt.condition, isUncond && stmt.loopKind !== 'doWhile');
         scanBlock(stmt.body, false);
       }
     }
   };
 
-  // Loop condition ALWAYS runs unconditionally on iteration 0!
-  scanExpr(loop.condition, true);
+  // Loop condition runs unconditionally before the loop body ONLY for `while`/`for` loops.
+  // For `do..while`, the body runs first (and may `require(...)` before the condition is evaluated).
+  scanExpr(loop.condition, loop.loopKind !== 'doWhile');
   scanBlock(loop.body, bodyAlwaysRuns);
   for (const phi of loop.phis) {
     scanExpr(phi.nextVal, bodyAlwaysRuns);
@@ -1870,8 +1871,8 @@ function hoistLoopInvariants(fn: IRFunction, loop: IRLoopStmt, variant: Set<Valu
     }
 
     // For computed expressions:
-    // - Hoist if cost >= 3 and used >= 2 times (wins bytes AND opCost!)
-    // - Or if cost >= 3 and expensive/multi-op on a shallow loop (saves opCost every iteration!)
+    // - Hoist if cost >= 2 and used >= 2 times on a shallow loop (wins bytes AND opCost!)
+    // - Or if expensive/multi-op (including `toPaddedBytes(inv, N)` / indexed introspection / hashes) on a shallow loop
     const isExpensive =
       cost >= 3 ||
       (node.kind === 'Introspect' && node.index !== undefined) ||
@@ -1880,7 +1881,7 @@ function hoistLoopInvariants(fn: IRFunction, loop: IRLoopStmt, variant: Set<Valu
       node.kind === 'LockingBytecode';
     if (uses >= 2 && cost >= 2 && !isDeepLoop) {
       candidates.add(id);
-    } else if (isExpensive && cost >= 3 && !isDeepLoop) {
+    } else if (isExpensive && cost >= 2 && !isDeepLoop) {
       candidates.add(id);
     }
   }
@@ -1907,6 +1908,27 @@ function hoistLoopInvariants(fn: IRFunction, loop: IRLoopStmt, variant: Set<Valu
   loop.hoisted = finalHoisted;
 }
 
+function containsExpensiveOp(id: ValueId, values: Map<ValueId, IRNode>, visited = new Set<ValueId>()): boolean {
+  if (visited.has(id)) return false;
+  visited.add(id);
+  const node = values.get(id);
+  if (!node || node.kind === 'Param' || node.kind === 'Phi' || node.kind === 'Const') return false;
+  if (
+    (node.kind === 'Binary' &&
+      (node.op === BinaryOperator.MUL || node.op === BinaryOperator.DIV || node.op === BinaryOperator.MOD)) ||
+    node.kind === 'BuiltinCall' ||
+    node.kind === 'UserCall' ||
+    node.kind === 'LockingBytecode' ||
+    (node.kind === 'Introspect' && node.index !== undefined)
+  ) {
+    return true;
+  }
+  for (const opId of getNodeOperands(node)) {
+    if (containsExpensiveOp(opId, values, visited)) return true;
+  }
+  return false;
+}
+
 /**
  * Decides which multi-use SSA values are profitable to materialize on the stack
  * vs re-emitting at each use site.
@@ -1916,65 +1938,72 @@ function computeMaterializedHints(fn: IRFunction): void {
   const useCounts = computeUseCounts(fn);
 
   const stmtUseSpans = new Map<ValueId, { first: number; last: number; sameStmtMax: number; count: number }>();
+  const inLoopValues = new Set<ValueId>();
   let flatStmtIndex = 0;
 
-  const scanExprInStmt = (id: ValueId, stmtLocalCounts: Map<ValueId, number>, visited = new Set<ValueId>()): void => {
+  const scanExprInStmt = (
+    id: ValueId,
+    stmtLocalCounts: Map<ValueId, number>,
+    inLoop: boolean,
+    visited = new Set<ValueId>(),
+  ): void => {
     stmtLocalCounts.set(id, (stmtLocalCounts.get(id) ?? 0) + 1);
+    if (inLoop) inLoopValues.add(id);
     if (visited.has(id)) return;
     visited.add(id);
     const node = fn.values.get(id);
     if (!node) return;
     for (const opId of getNodeOperands(node)) {
-      scanExprInStmt(opId, stmtLocalCounts, visited);
+      scanExprInStmt(opId, stmtLocalCounts, inLoop, visited);
     }
   };
 
-  const scanStmt = (stmt: IRStatement): void => {
+  const scanStmt = (stmt: IRStatement, inLoop: boolean): void => {
     const idx = flatStmtIndex;
     flatStmtIndex += 1;
     const localCounts = new Map<ValueId, number>();
 
     switch (stmt.kind) {
       case 'Require':
-        scanExprInStmt(stmt.condition, localCounts);
+        scanExprInStmt(stmt.condition, localCounts, inLoop);
         break;
       case 'TimeCheck':
-        scanExprInStmt(stmt.value, localCounts);
+        scanExprInStmt(stmt.value, localCounts, inLoop);
         break;
       case 'ParamSizeCheck':
-        scanExprInStmt(stmt.param, localCounts);
+        scanExprInStmt(stmt.param, localCounts, inLoop);
         break;
       case 'KeepAlive':
-        scanExprInStmt(stmt.value, localCounts);
+        scanExprInStmt(stmt.value, localCounts, inLoop);
         break;
       case 'Log':
         for (const arg of stmt.args) {
-          if (arg.kind === 'value') scanExprInStmt(arg.value, localCounts);
+          if (arg.kind === 'value') scanExprInStmt(arg.value, localCounts, inLoop);
         }
         break;
       case 'UserCallStmt':
-        for (const a of stmt.args) scanExprInStmt(a, localCounts);
+        for (const a of stmt.args) scanExprInStmt(a, localCounts, inLoop);
         break;
       case 'Return':
-        for (const v of stmt.values) scanExprInStmt(v, localCounts);
+        for (const v of stmt.values) scanExprInStmt(v, localCounts, inLoop);
         break;
       case 'Branch':
-        scanExprInStmt(stmt.condition, localCounts);
+        scanExprInStmt(stmt.condition, localCounts, inLoop);
         for (const phi of stmt.phis) {
-          scanExprInStmt(phi.thenVal, localCounts);
-          scanExprInStmt(phi.elseVal, localCounts);
+          scanExprInStmt(phi.thenVal, localCounts, inLoop);
+          scanExprInStmt(phi.elseVal, localCounts, inLoop);
         }
         break;
       case 'Loop':
         for (const h of stmt.hoisted) {
           fn.materializedHints.add(h);
-          scanExprInStmt(h, localCounts);
+          scanExprInStmt(h, localCounts, inLoop);
         }
         for (const phi of stmt.phis) {
-          scanExprInStmt(phi.initVal, localCounts);
-          scanExprInStmt(phi.nextVal, localCounts);
+          scanExprInStmt(phi.initVal, localCounts, inLoop);
+          scanExprInStmt(phi.nextVal, localCounts, true);
         }
-        scanExprInStmt(stmt.condition, localCounts);
+        scanExprInStmt(stmt.condition, localCounts, true);
         break;
     }
 
@@ -1990,17 +2019,17 @@ function computeMaterializedHints(fn: IRFunction): void {
     }
 
     if (stmt.kind === 'Branch') {
-      for (const s of stmt.thenBlock.statements) scanStmt(s);
+      for (const s of stmt.thenBlock.statements) scanStmt(s, inLoop);
       if (stmt.elseBlock) {
-        for (const s of stmt.elseBlock.statements) scanStmt(s);
+        for (const s of stmt.elseBlock.statements) scanStmt(s, inLoop);
       }
     } else if (stmt.kind === 'Loop') {
-      for (const s of stmt.body.statements) scanStmt(s);
+      for (const s of stmt.body.statements) scanStmt(s, true);
     }
   };
 
   for (const stmt of fn.body.statements) {
-    scanStmt(stmt);
+    scanStmt(stmt, false);
   }
 
   const usedBySize = new Set<ValueId>();
@@ -2036,16 +2065,22 @@ function computeMaterializedHints(fn: IRFunction): void {
 
     const cost = estimateReemitCost(id, fn.values);
     const span = stmtUseSpans.get(id);
+    const expensive = containsExpensiveOp(id, fn.values);
+    const inLoop = inLoopValues.has(id);
 
     if (cost >= 3) {
-      if (node.kind === 'Const' && cost === 3 && totalUses === 2 && span && span.last - span.first > 4) {
+      if (node.kind === 'Const' && cost === 3 && totalUses === 2 && span && span.last - span.first > 4 && !inLoop) {
         continue;
       }
       fn.materializedHints.add(id);
     } else if (cost === 2) {
-      if (span && (span.sameStmtMax >= 2 || span.last - span.first <= 1)) {
+      if (expensive || inLoop || (span && (span.sameStmtMax >= 2 || span.last - span.first <= 1))) {
         fn.materializedHints.add(id);
       }
+    } else if (cost === 1 && expensive && inLoop) {
+      // Avoid rematerializing expensive single-op expressions (e.g. OP_MUL/OP_DIV/OP_MOD/sha256)
+      // multiple times inside a loop iteration.
+      fn.materializedHints.add(id);
     }
   }
 }
@@ -2217,10 +2252,15 @@ function outlineSharedArmStatements(contract: IRContract): void {
 
   if (!best) return;
 
-  // Build synthetic global void function from first occurrence
+  // Build synthetic global void function from first occurrence (collision-safe against user global functions)
   const templateOcc = best.occurrences[0];
   const templateFn = contract.functions[templateOcc.fnIdx];
-  const helperName = `__cashir_outline_${contract.globalFunctions.length}`;
+  const existingGlobalNames = new Set(contract.globalFunctions.map((g) => g.name));
+  let outlineIdx = contract.globalFunctions.length;
+  while (existingGlobalNames.has(`__cashir_outline_${outlineIdx}`)) {
+    outlineIdx += 1;
+  }
+  const helperName = `__cashir_outline_${outlineIdx}`;
   const helperValues = new Map<ValueId, IRNode>();
   let nextId = 0;
   const cloneMap = new Map<ValueId, ValueId>();

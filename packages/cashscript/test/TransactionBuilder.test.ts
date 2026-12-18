@@ -5,6 +5,8 @@ import {
   SignatureTemplate,
   ElectrumNetworkProvider,
   MockNetworkProvider,
+  isPlaceholderP2PKHUnlocker,
+  isPlaceholderUnlocker,
   placeholderP2PKHUnlocker,
   placeholderUnlocker,
   placeholderPublicKey,
@@ -440,6 +442,27 @@ describe('Transaction Builder', () => {
       expect(p2pkhPlaceholder.address).toBe(aliceAddress);
       expect(p2pkhPlaceholder.unlockingBytecodeSize).toBe(100);
       expect(p2pkhPlaceholder.lockingBytecode).toBe(binToHex(addressToLockScript(aliceAddress)));
+
+      // Type guard distinguishes PlaceholderP2PKHUnlocker from generic PlaceholderUnlocker and other unlockers
+      const genericUnlocker = placeholderUnlocker(aliceUtxos[0].lockingBytecode, 100);
+      expect(isPlaceholderUnlocker(p2pkhPlaceholder)).toBe(true);
+      expect(isPlaceholderUnlocker(genericUnlocker)).toBe(true);
+      expect(isPlaceholderP2PKHUnlocker(p2pkhPlaceholder)).toBe(true);
+      expect(isPlaceholderP2PKHUnlocker(genericUnlocker)).toBe(false);
+      expect(isPlaceholderP2PKHUnlocker(new SignatureTemplate(alicePriv).unlockP2PKH())).toBe(false);
+      expect(isPlaceholderP2PKHUnlocker(p2pkhInstance.unlock.spend(carolPub, new SignatureTemplate(carolPriv)))).toBe(false);
+      expect(isPlaceholderP2PKHUnlocker(null)).toBe(false);
+      expect(isPlaceholderP2PKHUnlocker(undefined)).toBe(false);
+      expect(isPlaceholderP2PKHUnlocker({})).toBe(false);
+      expect(
+        isPlaceholderP2PKHUnlocker({
+          placeholder: false,
+          address: aliceAddress,
+          lockingBytecode: aliceUtxos[0].lockingBytecode,
+          unlockingBytecodeSize: 100,
+          generateUnlockingBytecode: () => new Uint8Array(),
+        }),
+      ).toBe(false);
 
       // Generic placeholderUnlocker matches exact serialized size across all CompactSize varint boundaries
       for (const customSize of [0, 252, 253, 65535, 65536]) {

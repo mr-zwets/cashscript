@@ -1,6 +1,10 @@
 import type {
   ArtifactPureFunction,
   ArtifactStruct,
+  FindStructSchema,
+  InferredStructInput,
+  InferredStructOutput,
+  IsWidenedStructArray,
   StructCodec,
   StructInputRecord,
   StructOutputRecord,
@@ -53,59 +57,17 @@ type ReturnTypeMap = {
 // Example: {foo: "foo"} & {bar: "bar"} -> {foo: "foo", bar: "bar"}
 type Prettify<T> = { [K in keyof T]: T[K] } & {};
 
-type FixedWidthIntType = 'int1' | 'int2' | 'int3' | 'int4' | 'int5' | 'int6' | 'int7' | 'int8';
+export type StructInputFromSchema<S, TStructs = readonly [], TVisited extends string = never> = InferredStructInput<
+  S,
+  TStructs,
+  TVisited
+>;
 
-type StructFieldInputType<F, TStructs = readonly [], TVisited extends string = never> = F extends {
-  readonly type: FixedWidthIntType;
-}
-  ? bigint
-  : F extends { readonly struct: infer SName extends string }
-    ? string extends SName
-      ? BytesType
-      : SName extends TVisited
-        ? BytesType
-        : [FindStruct<TStructs, SName>] extends [never]
-          ? BytesType
-          : BytesType | StructInputFromSchema<FindStruct<TStructs, SName>, TStructs, TVisited | SName>
-    : BytesType;
-
-type StructFieldOutputType<F, TStructs = readonly [], TVisited extends string = never> = F extends {
-  readonly type: FixedWidthIntType;
-}
-  ? bigint
-  : F extends { readonly struct: infer SName extends string }
-    ? string extends SName
-      ? Uint8Array
-      : SName extends TVisited
-        ? Uint8Array
-        : [FindStruct<TStructs, SName>] extends [never]
-          ? Uint8Array
-          : StructOutputFromSchema<FindStruct<TStructs, SName>, TStructs, TVisited | SName>
-    : Uint8Array;
-
-export type StructInputFromSchema<S, TStructs = readonly [], TVisited extends string = never> = S extends {
-  readonly fields: readonly (infer F)[];
-}
-  ? Prettify<{
-      [K in F as K extends { readonly name: infer N extends string } ? N : never]: StructFieldInputType<
-        K,
-        TStructs,
-        TVisited
-      >;
-    }>
-  : StructInputRecord;
-
-export type StructOutputFromSchema<S, TStructs = readonly [], TVisited extends string = never> = S extends {
-  readonly fields: readonly (infer F)[];
-}
-  ? Prettify<{
-      [K in F as K extends { readonly name: infer N extends string } ? N : never]: StructFieldOutputType<
-        K,
-        TStructs,
-        TVisited
-      >;
-    }>
-  : StructOutputRecord;
+export type StructOutputFromSchema<S, TStructs = readonly [], TVisited extends string = never> = InferredStructOutput<
+  S,
+  TStructs,
+  TVisited
+>;
 
 export type ArtifactStructs<TArtifact> = unknown extends TArtifact
   ? readonly ArtifactStruct[] | undefined
@@ -118,18 +80,6 @@ export type ArtifactPureFunctions<TArtifact> = unknown extends TArtifact
   : 'pureFunctions' extends keyof TArtifact
     ? TArtifact['pureFunctions']
     : readonly [];
-
-type FindStruct<TStructs, SName extends string> = [TStructs] extends [readonly [infer Head, ...infer Tail]]
-  ? Head extends { readonly name: SName }
-    ? Head
-    : FindStruct<Tail, SName>
-  : never;
-
-type IsKnownStructTuple<TStructs> = [TStructs] extends [readonly []]
-  ? true
-  : [TStructs] extends [readonly [any, ...any[]]]
-    ? true
-    : false;
 
 type ProcessBaseParam<Param, TMap> = Param extends { readonly type: infer Type }
   ? Type extends keyof TMap
@@ -144,11 +94,11 @@ type ProcessParam<Param, TStructs = readonly [], TMap = TypeMap> = Param extends
 }
   ? string extends SName
     ? ProcessBaseParam<Param, TMap>
-    : [FindStruct<TStructs, SName>] extends [never]
-      ? IsKnownStructTuple<TStructs> extends true
-        ? ProcessBaseParam<Param, TMap>
-        : BytesType | StructInputRecord
-      : BytesType | StructInputFromSchema<FindStruct<TStructs, SName>, TStructs>
+    : [FindStructSchema<TStructs, SName>] extends [never]
+      ? IsWidenedStructArray<TStructs> extends true
+        ? BytesType | StructInputRecord
+        : ProcessBaseParam<Param, TMap>
+      : BytesType | InferredStructInput<FindStructSchema<TStructs, SName>, NonNullable<TStructs>>
   : ProcessBaseParam<Param, TMap>;
 
 // Main type to recursively convert an array of parameter definitions into a tuple.
@@ -186,22 +136,29 @@ export type AbiToFunctionMap<T, ReturnType, TStructs = readonly []> = Prettify<
   InternalAbiToFunctionMap<T, ReturnType, TStructs>
 >;
 
-type InternalStructsToCodecMap<TStructs, TAllStructs = TStructs> = unknown extends TStructs
+type StructTupleToCodecMap<TStructs, TAllStructs = TStructs> = [TStructs] extends [readonly []]
+  ? {}
+  : [TStructs] extends [readonly [infer Head, ...infer Tail]]
+    ? (Head extends { readonly name: infer SName extends string }
+        ? string extends SName
+          ? Record<string, StructCodec>
+          : {
+              [K in SName]: StructCodec<InferredStructInput<Head, TAllStructs>, InferredStructOutput<Head, TAllStructs>>;
+            }
+        : {}) &
+        StructTupleToCodecMap<Tail, TAllStructs>
+    : Record<string, StructCodec>;
+
+type InternalStructsToCodecMap<TStructs> = unknown extends TStructs
   ? Record<string, StructCodec>
   : [TStructs] extends [undefined]
     ? {}
-    : [TStructs] extends [readonly []]
+    : [NonNullable<TStructs>] extends [readonly []]
       ? {}
-      : [TStructs] extends [readonly [infer Head, ...infer Tail]]
-        ? (Head extends { readonly name: infer SName extends string }
-            ? {
-                [K in SName]: StructCodec<
-                  StructInputFromSchema<Head, TAllStructs>,
-                  StructOutputFromSchema<Head, TAllStructs>
-                >;
-              }
-            : {}) &
-            InternalStructsToCodecMap<Tail, TAllStructs>
+      : [NonNullable<TStructs>] extends [readonly [any, ...any[]]]
+        ? undefined extends TStructs
+          ? Partial<StructTupleToCodecMap<NonNullable<TStructs>>>
+          : StructTupleToCodecMap<NonNullable<TStructs>>
         : Record<string, StructCodec>;
 
 export type StructsToCodecMap<TStructs> = Prettify<InternalStructsToCodecMap<TStructs>>;
@@ -209,11 +166,11 @@ export type StructsToCodecMap<TStructs> = Prettify<InternalStructsToCodecMap<TSt
 type ProcessReturn<Ret, TStructs> = Ret extends { readonly struct: infer SName extends string }
   ? string extends SName
     ? ProcessBaseParam<Ret, ReturnTypeMap>
-    : [FindStruct<TStructs, SName>] extends [never]
-      ? IsKnownStructTuple<TStructs> extends true
-        ? ProcessBaseParam<Ret, ReturnTypeMap>
-        : StructOutputRecord
-      : StructOutputFromSchema<FindStruct<TStructs, SName>, TStructs>
+    : [FindStructSchema<TStructs, SName>] extends [never]
+      ? IsWidenedStructArray<TStructs> extends true
+        ? StructOutputRecord
+        : ProcessBaseParam<Ret, ReturnTypeMap>
+      : InferredStructOutput<FindStructSchema<TStructs, SName>, NonNullable<TStructs>>
   : ProcessBaseParam<Ret, ReturnTypeMap>;
 
 type MapReturns<Returns, TStructs> = Returns extends readonly [infer Head, ...infer Tail]

@@ -265,6 +265,157 @@ describe('walksOutputs free-slot guard and cutSites / expectedCutSites assertion
       UnexpectedCutSiteError,
     );
   });
+
+  it('suppresses false free-slot warnings for output-walking contracts under walksOutputs while still warning on non-walking reads of the last output', async () => {
+    const dir = makeTempDir('verify-walks-warning-');
+    const walkerSrc = `
+      pragma cashscript ^0.14.0;
+      contract OutputWalker() {
+        function sweep() {
+          require(tx.outputs.length >= 3);
+          int i = tx.outputs.length - 1;
+          do {
+            require(tx.outputs[i].value >= 0);
+            i = i - 1;
+          } while (i >= 2);
+          require(i == 1);
+        }
+      }
+    `;
+    const fixedReaderSrc = `
+      pragma cashscript ^0.14.0;
+      contract FixedLastReader() {
+        function check() {
+          require(tx.outputs[3].value >= 546);
+        }
+      }
+    `;
+    fs.writeFileSync(path.join(dir, 'OutputWalker.cash'), walkerSrc);
+    fs.writeFileSync(path.join(dir, 'FixedLastReader.cash'), fixedReaderSrc);
+
+    const walkerOnly = parseKinds(
+      { schemaVersion: 1, categories: {}, contracts: { OutputWalker: { source: './OutputWalker.cash' } } },
+      path.join(dir, 'kinds-walker.json'),
+    );
+    // With walksOutputs: { from: 2 } and outputs: 4 (> 2), walked reads at indices 2..3 must NOT emit a free-slot warning
+    const walkerRes = await verifyKinds(walkerOnly, {
+      inputs: 1,
+      outputs: 4,
+      walksOutputs: { from: 2 },
+      emitSmt: path.join(dir, 'smt-walker'),
+    });
+    expect(walkerRes.warnings).toEqual([]);
+
+    // Without walksOutputs, reading up to output 3 with outputs=4 still warns as before
+    const walkerNoOpt = await verifyKinds(walkerOnly, {
+      inputs: 1,
+      outputs: 4,
+      emitSmt: path.join(dir, 'smt-walker-noopt'),
+    });
+    expect(walkerNoOpt.warnings.some((w) => w.includes('reads output 3'))).toBe(true);
+
+    // Adding a non-walking contract that reads fixed output[3] MUST STILL emit the free-slot warning even with walksOutputs
+    const withFixed = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: {},
+        contracts: {
+          OutputWalker: { source: './OutputWalker.cash' },
+          FixedLastReader: { source: './FixedLastReader.cash' },
+        },
+      },
+      path.join(dir, 'kinds-with-fixed.json'),
+    );
+    const fixedRes = await verifyKinds(withFixed, {
+      inputs: 1,
+      outputs: 4,
+      walksOutputs: { from: 2 },
+      emitSmt: path.join(dir, 'smt-fixed'),
+    });
+    expect(fixedRes.warnings.some((w) => w.includes('reads output 3'))).toBe(true);
+
+    // Regression: arithmetic OP_BEGIN loop reading fixed tx.outputs[3] MUST still emit the free-slot warning
+    const arithLoopSrc = `
+      pragma cashscript ^0.14.0;
+      contract ArithLoopFixed() {
+        function compute() {
+          int acc = 0;
+          int k = 0;
+          do {
+            acc = acc + tx.outputs[3].value;
+            k = k + 1;
+          } while (k < 2);
+          require(acc >= 546);
+        }
+      }
+    `;
+    fs.writeFileSync(path.join(dir, 'ArithLoopFixed.cash'), arithLoopSrc);
+    const arithKinds = parseKinds(
+      { schemaVersion: 1, categories: {}, contracts: { ArithLoopFixed: { source: './ArithLoopFixed.cash' } } },
+      path.join(dir, 'kinds-arith.json'),
+    );
+    const arithRes = await verifyKinds(arithKinds, {
+      inputs: 1,
+      outputs: 4,
+      walksOutputs: { from: 2 },
+      emitSmt: path.join(dir, 'smt-arith'),
+    });
+    expect(arithRes.warnings.some((w) => w.includes('reads output 3'))).toBe(true);
+
+    // Regression: non-loop tx.outputs.length == 4 + fixed tx.outputs[3] MUST still emit the free-slot warning
+    const countFixedSrc = `
+      pragma cashscript ^0.14.0;
+      contract CountFixed() {
+        function check() {
+          require(tx.outputs.length == 4);
+          require(tx.outputs[3].value >= 546);
+        }
+      }
+    `;
+    fs.writeFileSync(path.join(dir, 'CountFixed.cash'), countFixedSrc);
+    const countFixedKinds = parseKinds(
+      { schemaVersion: 1, categories: {}, contracts: { CountFixed: { source: './CountFixed.cash' } } },
+      path.join(dir, 'kinds-count-fixed.json'),
+    );
+    const countFixedRes = await verifyKinds(countFixedKinds, {
+      inputs: 1,
+      outputs: 4,
+      walksOutputs: { from: 2 },
+      emitSmt: path.join(dir, 'smt-count-fixed'),
+    });
+    expect(countFixedRes.warnings.some((w) => w.includes('reads output 3'))).toBe(true);
+
+    // Regression: sibling non-walking function reading fixed tx.outputs[3] in a contract whose other function walks outputs
+    const mixedFnSrc = `
+      pragma cashscript ^0.14.0;
+      contract MixedWalker() {
+        function sweep() {
+          require(tx.outputs.length >= 3);
+          int i = tx.outputs.length - 1;
+          do {
+            require(tx.outputs[i].value >= 0);
+            i = i - 1;
+          } while (i >= 2);
+          require(i == 1);
+        }
+        function fixedLast() {
+          require(tx.outputs[3].value >= 546);
+        }
+      }
+    `;
+    fs.writeFileSync(path.join(dir, 'MixedWalker.cash'), mixedFnSrc);
+    const mixedFnKinds = parseKinds(
+      { schemaVersion: 1, categories: {}, contracts: { MixedWalker: { source: './MixedWalker.cash' } } },
+      path.join(dir, 'kinds-mixed-fn.json'),
+    );
+    const mixedFnRes = await verifyKinds(mixedFnKinds, {
+      inputs: 1,
+      outputs: 4,
+      walksOutputs: { from: 2 },
+      emitSmt: path.join(dir, 'smt-mixed-fn'),
+    });
+    expect(mixedFnRes.warnings.some((w) => w.includes('reads output 3'))).toBe(true);
+  });
 });
 
 describe.skipIf(Z3_BIN === undefined)(

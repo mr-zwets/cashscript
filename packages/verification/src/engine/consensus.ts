@@ -9,6 +9,12 @@ import { any, countIf, type Bool, type Num, type Z3 } from './z3.js';
 /** Consensus maximum NFT commitment length (BCH 2026 rules). */
 export const MAX_COMMITMENT_LENGTH = 128;
 
+/** Consensus maximum satoshi value per UTXO (21,000,000 BCH = 2.1e15 satoshis). */
+export const MAX_SATOSHI_VALUE = 2_100_000_000_000_000n;
+
+/** Consensus maximum CashTokens fungible token amount per UTXO (`INT64_MAX = 2^63 - 1`). */
+export const MAX_FUNGIBLE_AMOUNT = 9_223_372_036_854_775_807n;
+
 /**
  * How immutable-commitment matching is encoded in the consensus rules:
  * - `'full'`: full bipartite match matrix (`matches[out][inp]`) plus the copy-counting lemma.
@@ -203,7 +209,7 @@ function addStructure(z3: Z3, rules: Bool[], slots: Utxo[]): void {
     rules.push(utxo.script.ge(0), utxo.script.le(MAX_SCRIPT));
     rules.push(utxo.commitmentLength.ge(0), utxo.commitmentLength.le(MAX_COMMITMENT_LENGTH));
     rules.push(utxo.commitmentHead.ge(0), utxo.commitmentHead.le(0xff));
-    rules.push(utxo.value.ge(0));
+    rules.push(utxo.value.ge(0), utxo.value.le(z3.Int.val(MAX_SATOSHI_VALUE)));
     // An empty commitment reads as 0 and has no first byte; a one-byte commitment's reading is its byte,
     // sign-magnitude (0x81 reads as -1, 0x80 as 0)
     rules.push(z3.Implies(utxo.commitmentLength.eq(0), z3.And(utxo.commitment.eq(0), utxo.commitmentHead.eq(0))));
@@ -220,6 +226,7 @@ function addStructure(z3: Z3, rules: Bool[], slots: Utxo[]): void {
         utxo.present,
         z3.And(
           utxo.fts.ge(0),
+          utxo.fts.le(z3.Int.val(MAX_FUNGIBLE_AMOUNT)),
           z3.Eq(utxo.category.neq(NO_CATEGORY), hasToken),
           // introspection of a UTXO without an NFT pushes the empty commitment
           z3.Implies(z3.Not(hasNft), z3.And(utxo.commitment.eq(0), utxo.commitmentLength.eq(0))),

@@ -625,7 +625,7 @@ describe('MAST compilation mode (#348 / #479) on BCH_2026_05 VM', () => {
   it('executes both Mecenas arms (receive + reclaim with live Schnorr checkSig) and rejects forged/wrong proofs', () => {
     const mecenasSource = fs.readFileSync(path.join(__dirname, 'valid-contract-files/mecenas.cash'), 'utf8');
     const artifact = compileString(mecenasSource);
-    const mast = compileMast(artifact);
+    const mast = compileMast(artifact, { allowLeafSighash: true });
 
     expect(mast.leaves).toHaveLength(2);
     expect(mast.treeDepth).toBe(1);
@@ -725,7 +725,7 @@ describe('MAST compilation mode (#348 / #479) on BCH_2026_05 VM', () => {
     `;
 
     const artifact = compileString(priceContractSource);
-    const mast = compileMast(artifact);
+    const mast = compileMast(artifact, { allowLeafSighash: true });
     expect(mast.leaves).toHaveLength(3);
     expect(mast.treeDepth).toBe(2);
 
@@ -892,6 +892,52 @@ describe('MAST compilation mode (#348 / #479) on BCH_2026_05 VM', () => {
       }
     `;
     expect(() => compileMastString(directSrc)).toThrow(/OP_ACTIVEBYTECODE/);
+  });
+
+  it('rejects OP_CHECKSIG / OP_CHECKMULTISIG / OP_CODESEPARATOR in MAST leaves by default and allows opt-in via allowLeafSighash', () => {
+    const checkSigSrc = `
+      contract SighashMast(pubkey owner) {
+        function spendSig(sig s) {
+          require(checkSig(s, owner));
+        }
+        function spendHash(bytes preimage, bytes32 h) {
+          require(sha256(preimage) == h);
+        }
+      }
+    `;
+    expect(() => compileMastString(checkSigSrc)).toThrow(/allowLeafSighash/);
+    const sigMast = compileMastString(checkSigSrc, { allowLeafSighash: true });
+    expect(sigMast.leaves).toHaveLength(2);
+
+    const checkMultiSigSrc = `
+      contract MultiSigMast(pubkey pk1, pubkey pk2) {
+        function spendMulti(sig s1, sig s2) {
+          require(checkMultiSig([s1, s2], [pk1, pk2]));
+        }
+        function spendOther(int x) {
+          require(x == 7);
+        }
+      }
+    `;
+    expect(() => compileMastString(checkMultiSigSrc)).toThrow(/allowLeafSighash/);
+    const multiMast = compileMastString(checkMultiSigSrc, { allowLeafSighash: true });
+    expect(multiMast.leaves).toHaveLength(2);
+
+    const checkSigVerifySrc = `
+      contract SigVerifyMast(pubkey owner) {
+        function arm0(sig s, int x) {
+          require(checkSig(s, owner));
+          require(x > 0);
+        }
+        function arm1(int y) {
+          require(y == 2);
+        }
+      }
+    `;
+    expect(() => compileMastString(checkSigVerifySrc)).toThrow(/allowLeafSighash/);
+    expect(() => compileMastString(checkSigVerifySrc, { useIr: true })).toThrow(/allowLeafSighash/);
+    const sigVerifyMast = compileMastString(checkSigVerifySrc, { allowLeafSighash: true, useIr: true });
+    expect(sigVerifyMast.leaves).toHaveLength(2);
   });
 
   it('supports --mast on contracts with imported structs and helpers using artifact.debug.sources', () => {

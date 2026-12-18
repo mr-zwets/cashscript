@@ -28,7 +28,7 @@ export interface CommitmentShape {
 export interface CompanionSpec {
   contract: string;
   offset: 1 | -1;
-  // companion UTXO commitment carries a 32-byte token/category ID (nft ∧ commitmentLength >= 32)
+  // companion UTXO carries a bare 32-byte tokenCategory (fungible-only or immutable NFT: category != NO_CATEGORY && capability <= IMMUTABLE)
   holdsTokenId?: boolean;
   // allowed exact byte lengths for the companion UTXO commitment
   commitmentLengths?: number[];

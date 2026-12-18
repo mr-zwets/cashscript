@@ -1,13 +1,17 @@
 /* eslint-disable */
 import {
   Artifact,
+  ArtifactStruct,
   Contract,
   MockNetworkProvider,
   SignatureTemplate,
+  StructInputRecord,
+  StructOutputRecord,
   createPureEvaluator,
   createStructCodecs,
   evalPureFunction,
 } from 'cashscript';
+import type { StructInputFromSchema, StructOutputFromSchema } from '../../src/types/type-inference.js';
 import p2pkhArtifact from '../fixture/p2pkh.artifact';
 import p2pkhArtifactJsonNotConst from '../fixture/p2pkh.json' with { type: 'json' };
 import announcementArtifact from '../fixture/announcement.artifact';
@@ -530,4 +534,63 @@ const provider = new MockNetworkProvider();
   nestedContract.unlock.step({ cfg: { minRate: 6n }, balance: 100n });
   // @ts-expect-error wrong nested field type in contract.eval
   nestedContract.eval.bump({ cfg: { minRate: '0500', maxRate: 10n }, balance: 100n });
+
+  // Guard 1: Widened ArtifactStruct falls back to StructInputRecord / StructOutputRecord (accepts bigint & nested objects)
+  const widenedInput: StructInputFromSchema<ArtifactStruct> = {
+    amount: 42n,
+    nested: { inner: 1n },
+    raw: 'aabb',
+  };
+  const widenedOutput: StructOutputFromSchema<ArtifactStruct> = {
+    amount: 42n,
+    nested: { inner: 1n },
+    raw: new Uint8Array(2),
+  };
+  const widenedInputCheck: StructInputRecord = widenedInput;
+  const widenedOutputCheck: StructOutputRecord = widenedOutput;
+  console.log(widenedInputCheck, widenedOutputCheck);
+
+  // Guard 2: Widened TStructs (readonly ArtifactStruct[]) soundly widens nested struct fields instead of collapsing to Uint8Array
+  type MixedStructsTuple = readonly [(typeof nestedArtifact)['structs'][1], ArtifactStruct];
+  type MixedOuterInput = StructInputFromSchema<(typeof nestedArtifact)['structs'][1], MixedStructsTuple>;
+  type MixedOuterOutput = StructOutputFromSchema<(typeof nestedArtifact)['structs'][1], MixedStructsTuple>;
+  const mixedInputNested: MixedOuterInput = { cfg: { minRate: 1n, maxRate: 2n }, balance: 10n };
+  const mixedOutputFromNested: MixedOuterOutput = { cfg: { minRate: 1n, maxRate: 2n }, balance: 10n };
+  const mixedOutputFromBytes: MixedOuterOutput = { cfg: new Uint8Array(4), balance: 10n };
+  console.log(mixedInputNested, mixedOutputFromNested, mixedOutputFromBytes);
+  // @ts-expect-error widened TStructs output may be StructOutputRecord, not strictly Uint8Array
+  const badMixedBytes: Uint8Array = mixedOutputFromNested.cfg;
+  console.log(badMixedBytes);
+
+  // Guard 3: Optional `structs?: readonly [...]` tuple unwraps NonNullable<TStructs> across codecs, eval, and Contract
+  type OptionalStructsArtifact = Omit<typeof nestedArtifact, 'structs'> & {
+    readonly structs?: (typeof nestedArtifact)['structs'];
+  };
+  const optionalStructsArtifact = nestedArtifact as OptionalStructsArtifact;
+  const optionalCodecs = createStructCodecs(optionalStructsArtifact);
+  const optionalOuterCodec = optionalCodecs.Outer;
+  // @ts-expect-error optional structs tuple yields optional codec entries
+  optionalOuterCodec.encode({ cfg: { minRate: 5n, maxRate: 10n }, balance: 100n });
+  if (optionalOuterCodec) {
+    const decodedOpt = optionalOuterCodec.decode(
+      optionalOuterCodec.encode({ cfg: { minRate: 5n, maxRate: 10n }, balance: 100n }),
+    );
+    const optMinRate: bigint = decodedOpt.cfg.minRate;
+    console.log(optMinRate);
+  }
+  const optionalEval = createPureEvaluator(optionalStructsArtifact);
+  const optionalEvalResult: { cfg: { minRate: bigint; maxRate: bigint }; balance: bigint } = optionalEval.bump({
+    cfg: { minRate: 5n, maxRate: 10n },
+    balance: 100n,
+  });
+  console.log(optionalEvalResult.cfg.minRate);
+  // @ts-expect-error wrong nested field type still caught with optional structs tuple
+  optionalEval.bump({ cfg: { minRate: '0500', maxRate: 10n }, balance: 100n });
+
+  const optionalContract = new Contract(optionalStructsArtifact, [{ cfg: { minRate: 5n, maxRate: 10n }, balance: 100n }], {
+    provider,
+  });
+  optionalContract.unlock.step({ cfg: { minRate: 6n, maxRate: 10n }, balance: 100n });
+  // @ts-expect-error wrong nested field type still caught in Contract.unlock with optional structs tuple
+  optionalContract.unlock.step({ cfg: { minRate: '0600', maxRate: 10n }, balance: 100n });
 }

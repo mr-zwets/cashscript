@@ -1,9 +1,11 @@
 import {
   type LibauthOutput,
   isContractUnlocker,
+  isPlaceholderUnlocker,
   type PlaceholderP2PKHUnlocker,
   type PlaceholderUnlocker,
   type UnlockableUtxo,
+  type Unlocker,
 } from './interfaces.js';
 import { PLACEHOLDER_P2PKH_UNLOCKING_SIZE } from './constants.js';
 import { type AbiFunction, type Artifact } from '@cashscript/utils';
@@ -102,6 +104,24 @@ export const placeholderP2PKHUnlocker = (userAddress: string): PlaceholderP2PKHU
     unlockingBytecodeSize: PLACEHOLDER_P2PKH_UNLOCKING_SIZE,
   };
 };
+
+/**
+ * Type guard that checks whether a value is a `PlaceholderP2PKHUnlocker` (as created by
+ * `placeholderP2PKHUnlocker`), returning `false` for generic `PlaceholderUnlocker` instances and
+ * non-placeholder unlockers.
+ */
+export function isPlaceholderP2PKHUnlocker(unlocker: unknown): unlocker is PlaceholderP2PKHUnlocker {
+  if (typeof unlocker !== 'object' || unlocker === null) return false;
+  if (!isPlaceholderUnlocker(unlocker as Unlocker)) return false;
+  const candidate = unlocker as Partial<PlaceholderP2PKHUnlocker>;
+  return (
+    candidate.placeholder === true &&
+    typeof candidate.generateUnlockingBytecode === 'function' &&
+    typeof candidate.lockingBytecode === 'string' &&
+    typeof candidate.address === 'string' &&
+    typeof candidate.unlockingBytecodeSize === 'number'
+  );
+}
 
 /**
  * Create a generic placeholder `Unlocker` for any locking bytecode and expected signed unlocking

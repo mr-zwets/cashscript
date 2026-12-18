@@ -3,6 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { KindsError, generateSpecification, parseKinds, parseSystemCash, verifyKinds } from '../../src/index.js';
+import { Capability, NO_CATEGORY, declareTx } from '../../src/engine/model.js';
+import { getContext, newSolver } from '../../src/engine/z3.js';
+import { invariantViolation } from '../../src/spec/encode.js';
+import { on, type PairedInvariant } from '../../src/spec/spec.js';
+import { makeUniverse } from '../../src/verify/system.js';
 import { Z3_BIN } from '../support/corpus.js';
 
 const tempDirs: string[] = [];
@@ -287,11 +292,75 @@ describe('multi-length commitment shapes, companion predicates, stateLengths, an
 });
 
 describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & companionHoldsTokenId', () => {
-  it('proves valid [24, 36] sidecar & companionHoldsTokenId covenant and refutes broken 20-byte sidecar', async () => {
+  it('encodes companionHoldsTokenId as exact bare 32-byte tokenCategory (FT-only or immutable NFT; rejects mutable/minting even with 32B commitment)', async () => {
+    const z3 = await getContext();
+    const kinds = parseKinds(
+      {
+        schemaVersion: 1,
+        categories: { sys: {} },
+        contracts: {
+          Holder: { source: 'H.cash' },
+          Sidecar: { source: 'S.cash' },
+        },
+      },
+      '/virtual/kinds.json',
+    );
+    const universe = makeUniverse(kinds);
+    const inv: PairedInvariant = {
+      id: 'paired:Holder',
+      kind: 'paired',
+      role: 'declared',
+      statement: 'Holder is paired with Sidecar carrying a bare 32-byte tokenCategory',
+      sources: ['contracts.Holder.companion'],
+      holder: on('Holder'),
+      companion: on('Sidecar'),
+      offset: 1,
+      companionHoldsTokenId: true,
+    };
+
+    const isViolated = async (opts: {
+      category: number;
+      capability: number;
+      fts: bigint;
+      commitLen: number;
+    }): Promise<boolean> => {
+      const tx = declareTx(z3, 0, 2);
+      const s = newSolver(z3);
+      const out0 = tx.outputs[0];
+      const out1 = tx.outputs[1];
+      s.add(
+        out0.present,
+        out0.script.eq(universe.scriptId('Holder')),
+        out1.present,
+        out1.script.eq(universe.scriptId('Sidecar')),
+        out1.category.eq(opts.category),
+        out1.capability.eq(opts.capability),
+        out1.fts.eq(z3.Int.val(opts.fts)),
+        out1.commitmentLength.eq(opts.commitLen),
+        invariantViolation(z3, tx, inv, universe),
+      );
+      return (await s.check()) === 'sat';
+    };
+
+    const sysId = universe.categoryId('sys');
+    // (a) FT-only companion (capability = NONE, fts > 0, commitLen = 0): tokenCategory is 32 bytes -> NOT violated
+    expect(await isViolated({ category: sysId, capability: Capability.NONE, fts: 100n, commitLen: 0 })).toBe(false);
+    // (a) Immutable NFT companion with 1-byte commitment: tokenCategory is 32 bytes -> NOT violated
+    expect(await isViolated({ category: sysId, capability: Capability.IMMUTABLE, fts: 0n, commitLen: 1 })).toBe(false);
+    // (b) Tokenless companion (category = NO_CATEGORY): tokenCategory is 0 bytes -> VIOLATED
+    expect(await isViolated({ category: NO_CATEGORY, capability: Capability.NONE, fts: 0n, commitLen: 0 })).toBe(true);
+    // (b) Mutable NFT companion even with 32-byte commitment: tokenCategory is 33 bytes -> VIOLATED
+    expect(await isViolated({ category: sysId, capability: Capability.MUTABLE, fts: 0n, commitLen: 32 })).toBe(true);
+    // (b) Minting NFT companion even with 32-byte commitment: tokenCategory is 33 bytes -> VIOLATED
+    expect(await isViolated({ category: sysId, capability: Capability.MINTING, fts: 0n, commitLen: 32 })).toBe(true);
+  });
+
+  it('proves valid [24, 36] sidecar & companionHoldsTokenId (1B immutable NFT keeps 32B tokenCategory) and refutes mutable/20B bugs', async () => {
     const dir = makeTempDir('verify-sidecar-');
 
     // Valid covenant: Vault preserves its minting NFT at output 0 with length 24 or 36,
-    // and always creates its Sidecar companion at output 1 carrying an immutable NFT with a 32-byte token id commitment.
+    // and always creates its Sidecar companion at output 1 carrying an immutable NFT (bare 32-byte tokenCategory)
+    // with a 1-byte commitment. Consuming Sidecar proves `len(tokenCategory + bytes8) == 40`.
     const validVaultSrc = `
       pragma cashscript ^0.14.0;
       contract Vault(bytes32 vaultCat, bytes sidecarLock) {
@@ -311,17 +380,17 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
           }
           require(tx.outputs[1].lockingBytecode == sidecarLock);
           require(tx.outputs[1].tokenCategory == vaultCat);
-          require(tx.outputs[1].nftCommitment == vaultCat);
+          require(tx.outputs[1].nftCommitment == 0x01);
         }
       }
     `;
 
-    // Broken sidecar covenant: Vault keeps valid 24-byte state at output 0,
-    // but writes a 20-byte commitment onto the Sidecar companion at output 1 (violating companionHoldsTokenId + length 32).
-    const brokenSidecarSrc = `
+    // Broken sidecar covenant: Vault puts a MUTABLE NFT (33-byte tokenCategory) with a 32-byte commitment on Sidecar ->
+    // MUST be REFUTED by companionHoldsTokenId even though commitment length 32 is allowed!
+    const brokenMutableSidecarSrc = `
       pragma cashscript ^0.14.0;
       contract Vault(bytes32 vaultCat, bytes sidecarLock) {
-        function update(bytes24 okState, bytes20 badSidecar) {
+        function update(bytes24 okState) {
           require(this.activeInputIndex == 0);
           require(tx.inputs.length == 1);
           require(tx.outputs.length == 2);
@@ -331,9 +400,8 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
           require(okState.length == 24);
           require(tx.outputs[0].nftCommitment == okState);
           require(tx.outputs[1].lockingBytecode == sidecarLock);
-          require(tx.outputs[1].tokenCategory == vaultCat);
-          require(badSidecar.length == 20);
-          require(tx.outputs[1].nftCommitment == badSidecar);
+          require(tx.outputs[1].tokenCategory == vaultCat + 0x01);
+          require(tx.outputs[1].nftCommitment == vaultCat);
         }
       }
     `;
@@ -353,7 +421,7 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
           require(tx.outputs[0].nftCommitment == badState);
           require(tx.outputs[1].lockingBytecode == sidecarLock);
           require(tx.outputs[1].tokenCategory == vaultCat);
-          require(tx.outputs[1].nftCommitment == vaultCat);
+          require(tx.outputs[1].nftCommitment == 0x01);
         }
       }
     `;
@@ -361,11 +429,14 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
     const sidecarSrc = `
       pragma cashscript ^0.14.0;
       contract Sidecar(bytes32 vaultCat) {
-        function consume() {
+        function consume(bytes8 tag) {
           require(this.activeInputIndex == 0);
           require(tx.inputs.length == 1);
           require(tx.outputs.length == 1);
           require(tx.inputs[0].tokenCategory == vaultCat);
+          require(tag.length == 8);
+          bytes combined = tx.inputs[0].tokenCategory + tag;
+          require(combined.length == 40);
           require(tx.outputs[0].lockingBytecode == 0x6a);
         }
       }
@@ -379,12 +450,12 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
     fs.mkdirSync(brokenStateDir);
     fs.writeFileSync(path.join(validDir, 'Vault.cash'), validVaultSrc);
     fs.writeFileSync(path.join(validDir, 'Sidecar.cash'), sidecarSrc);
-    fs.writeFileSync(path.join(brokenSidecarDir, 'Vault.cash'), brokenSidecarSrc);
+    fs.writeFileSync(path.join(brokenSidecarDir, 'Vault.cash'), brokenMutableSidecarSrc);
     fs.writeFileSync(path.join(brokenSidecarDir, 'Sidecar.cash'), sidecarSrc);
     fs.writeFileSync(path.join(brokenStateDir, 'Vault.cash'), brokenStateSrc);
     fs.writeFileSync(path.join(brokenStateDir, 'Sidecar.cash'), sidecarSrc);
 
-    const makeKindsJson = (): Record<string, unknown> => ({
+    const makeKindsJson = (sidecarCanHoldMutable = false): Record<string, unknown> => ({
       schemaVersion: 1,
       categories: { vault: { closed: true, fungibleSupply: false } },
       contracts: {
@@ -393,12 +464,17 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
           parameters: { vaultCat: 'category:vault', sidecarLock: 'lockingBytecode:Sidecar' },
           holds: { category: 'vault', capability: 'minting', commitmentLengths: [24, 36] },
           stateLengths: [24, 36],
-          companion: { contract: 'Sidecar', offset: 1, holdsTokenId: true, commitmentLengths: [32] },
+          companion: { contract: 'Sidecar', offset: 1, holdsTokenId: true, commitmentLengths: [1, 32] },
         },
         Sidecar: {
           source: './Sidecar.cash',
           parameters: { vaultCat: 'category:vault' },
-          holds: { category: 'vault', capability: 'none', commitmentLength: 32 },
+          holds: sidecarCanHoldMutable
+            ? [
+                { category: 'vault', capability: 'none', commitmentLength: 1 },
+                { category: 'vault', capability: 'mutable', commitmentLength: 32 },
+              ]
+            : { category: 'vault', capability: 'none', commitmentLength: 1 },
         },
       },
     });
@@ -417,7 +493,9 @@ describe.skipIf(Z3_BIN === undefined)('Z3 end-to-end: multi-length sidecar & com
     expect(validCegarById.get('state-lengths:Vault')?.status).toBe('PROVED');
     expect(validCegarById.get('paired:Vault')?.status).toBe('PROVED');
 
-    const brokenSidecarKinds = parseKinds(makeKindsJson(), path.join(brokenSidecarDir, 'kinds.json'));
+    // Even when Sidecar's holds allow mutable + 32B commitment and companionCommitmentLengths allows 32,
+    // companionHoldsTokenId: true MUST STILL REFUTE the mutable NFT companion (33B tokenCategory != 32B bare ID)!
+    const brokenSidecarKinds = parseKinds(makeKindsJson(true), path.join(brokenSidecarDir, 'kinds.json'));
     const brokenSidecarResult = await verifyKinds(brokenSidecarKinds, {
       z3: Z3_BIN,
       inputs: 2,

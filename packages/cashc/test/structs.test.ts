@@ -829,6 +829,32 @@ contract Test() {
       expect(artifact.bytecode).toContain('OP_EQUALVERIFY');
     });
 
+    it('rejects non-pure .with() receiver evaluated multiple times inside a loop header', () => {
+      const loopHeaderWithCall = `
+        struct LoanState {
+          byte id;
+          bytes6 debt;
+          byte redeemed;
+        }
+
+        function getValidatedLoan(LoanState s) returns (LoanState) {
+          require(s.id == 0x01, "must be id 1");
+          return s;
+        }
+
+        contract Test() {
+          function spend(LoanState loan, bytes6 newDebt) {
+            int i = 0;
+            while (i < 1 && getValidatedLoan(loan).with({ debt: newDebt }).length > 0) {
+              i++;
+            }
+            require(i == 1);
+          }
+        }
+      `;
+      expect(() => compileString(loopHeaderWithCall)).toThrow(InvalidStructOperationError);
+    });
+
     it('rejects remaining type & naming edge cases (reserved members, bool/string fields, ~ / << widening, wrong-size bytes destructuring)', () => {
       for (const reserved of ['reverse', 'split', 'slice', 'with']) {
         expect(() =>

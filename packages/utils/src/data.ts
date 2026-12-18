@@ -31,6 +31,9 @@ export function encodeInt(int: bigint): Uint8Array {
 }
 
 export function encodeIntAsFixedBytes(int: bigint, byteLength: number): Uint8Array {
+  if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
+    throw new Error(`byteLength must be a positive safe integer, got ${byteLength}`);
+  }
   const minimal = encodeInt(int);
   if (minimal.length > byteLength) throw new Error('value exceeds the requested byteLength');
   return padMinimallyEncodedVmNumber(minimal, byteLength);

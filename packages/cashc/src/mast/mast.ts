@@ -68,6 +68,13 @@ export interface CompileMastOptions extends CompileStringOptions {
   source?: string;
   /** Compile each MAST arm leaf with the CashIR v2 backend. */
   useIr?: boolean;
+  /**
+   * Allow OP_CHECKSIG / OP_CHECKSIGVERIFY / OP_CHECKMULTISIG / OP_CHECKMULTISIGVERIFY / OP_CODESEPARATOR
+   * inside MAST leaves. Disabled by default because under the BCH-2026 Functions CHIP, `scriptCode` inside
+   * `OP_INVOKE` is the invoked leaf bytecode rather than the P2SH32 redeemScript. Enable only when signers
+   * intentionally sign against the leaf bytecode.
+   */
+  allowLeafSighash?: boolean;
 }
 
 export interface CompileMastAsyncOptions extends CompileMastOptions {
@@ -83,6 +90,30 @@ interface RawMastLeaf {
   fn: AbiFunction;
   script: Script;
   bytecode: Uint8Array;
+}
+
+const MAST_LEAF_SIGHASH_OPS = new Set<number>([
+  Op.OP_CHECKSIG,
+  Op.OP_CHECKSIGVERIFY,
+  Op.OP_CHECKMULTISIG,
+  Op.OP_CHECKMULTISIGVERIFY,
+  Op.OP_CODESEPARATOR,
+]);
+
+function scriptContainsAnyOp(script: Script, ops: Set<number>): boolean {
+  for (let i = 0; i < script.length; i += 1) {
+    const item = script[i];
+    if (typeof item === 'number' && ops.has(item)) {
+      return true;
+    }
+    if (item === Op.OP_DEFINE && i >= 2) {
+      const bodyPush = script[i - 2];
+      if (bodyPush instanceof Uint8Array && scriptContainsAnyOp(bytecodeToScript(bodyPush), ops)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function compileRawMastLeaves(artifact: Artifact, options: CompileMastOptions): RawMastLeaf[] {
@@ -116,7 +147,7 @@ function compileRawMastLeaves(artifact: Artifact, options: CompileMastOptions): 
       : compileString(armSources[armIndex], compileOpts);
     const script = asmToScript(armArtifact.bytecode);
     const usesActiveBytecode =
-      script.includes(Op.OP_ACTIVEBYTECODE) ||
+      scriptContainsAnyOp(script, new Set<number>([Op.OP_ACTIVEBYTECODE])) ||
       (armArtifact.debug?.functions?.some((f) => bytecodeToScript(hexToBin(f.bytecode)).includes(Op.OP_ACTIVEBYTECODE)) ??
         false);
     if (usesActiveBytecode) {
@@ -125,6 +156,23 @@ function compileRawMastLeaves(artifact: Artifact, options: CompileMastOptions): 
           `inside OP_INVOKE, OP_ACTIVEBYTECODE returns the leaf script rather than the P2SH32 redeemScript. ` +
           `Use tx.inputs[this.activeInputIndex].lockingBytecode instead.`,
       );
+    }
+    if (!options.allowLeafSighash) {
+      const usesLeafSighash =
+        scriptContainsAnyOp(script, MAST_LEAF_SIGHASH_OPS) ||
+        (armArtifact.debug?.functions?.some((f) =>
+          scriptContainsAnyOp(bytecodeToScript(hexToBin(f.bytecode)), MAST_LEAF_SIGHASH_OPS),
+        ) ??
+          false);
+      if (usesLeafSighash) {
+        throw new Error(
+          `MAST leaf '${fn.name}' uses signature-verification or OP_CODESEPARATOR opcodes ` +
+            `(OP_CHECKSIG/OP_CHECKSIGVERIFY/OP_CHECKMULTISIG/OP_CHECKMULTISIGVERIFY/OP_CODESEPARATOR), ` +
+            `which are rejected in MAST mode by default: under the BCH-2026 Functions CHIP, scriptCode inside ` +
+            `OP_INVOKE is the invoked leaf bytecode rather than the P2SH32 redeemScript. ` +
+            `Pass { allowLeafSighash: true } if signers intentionally sign against the leaf bytecode.`,
+        );
+      }
     }
     rawLeaves.push({
       armIndex,

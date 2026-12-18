@@ -18,8 +18,9 @@ import {
   type Z3,
 } from '../engine/z3.js';
 import { generateSpecification, toPattern } from '../kinds/generate.js';
+import { KindsError } from '../kinds/kinds.js';
 import { assumptionHypothesis, encodePredicate, invariantHypothesis } from '../spec/encode.js';
-import { token } from '../spec/spec.js';
+import { and, category, not, token } from '../spec/spec.js';
 import type { Bound } from '../verify/result.js';
 import { loadContracts, makeUniverse, type SystemUniverse } from '../verify/system.js';
 import { assertExpectedCutSites, checkBound, DEFAULT_TIMEOUT_SECONDS, type VerifyOptions } from '../verify/verify.js';
@@ -32,7 +33,7 @@ import {
 } from './systemCash.js';
 
 export type FeasibilityStatus = 'FEASIBLE' | 'INFEASIBLE' | 'UNKNOWN';
-export type ConformanceStatus = 'CONFORMS' | 'DRIFT' | 'UNKNOWN' | 'SKIPPED';
+export type ConformanceStatus = 'CONFORMS' | 'DRIFT' | 'VACUOUS' | 'UNKNOWN' | 'SKIPPED';
 
 export interface LayoutTxWitness {
   inputs: Array<{ index: number; lockedBy: string; runs: string[]; category?: string; capability?: string }>;
@@ -78,6 +79,7 @@ export async function checkSystemCashLayouts(
   const spec = generateSpecification(kinds, options.generator);
   const universe = makeUniverse(kinds);
   const contracts = await loadContracts(kinds, universe, { allowJsArtifacts: options.allowJsArtifacts });
+  validateLayoutFunctions(layouts, contracts);
   const z3 = await getContext();
   const adversarialCategories = [...kinds.categories.values()]
     .filter((facts) => facts.adversarial)
@@ -136,7 +138,23 @@ export async function checkSystemCashLayouts(
       const confQuery = appendGoal(z3, baseChunk, [anchorFormula, z3.Not(layoutFormula)]);
       const confDecision = await decideNative(confQuery, `conformance-${layout.name}`, solverOpts);
       if (confDecision.verdict === 'unsat') {
-        conformance = { status: 'CONFORMS', ms: confDecision.ms };
+        const anchorQuery = appendGoal(z3, baseChunk, [anchorFormula]);
+        const anchorDecision = await decideNative(anchorQuery, `anchor-liveness-${layout.name}`, solverOpts);
+        if (anchorDecision.verdict === 'unsat' || feasibility.status === 'INFEASIBLE') {
+          conformance = {
+            status: 'VACUOUS',
+            ms: confDecision.ms + anchorDecision.ms,
+            reason: 'anchor function(s) cannot run under the system invariants within the bound (vacuous conformance)',
+          };
+        } else if (anchorDecision.verdict === 'unknown') {
+          conformance = {
+            status: 'UNKNOWN',
+            ms: confDecision.ms + anchorDecision.ms,
+            reason: `anchor reachability check returned unknown: ${anchorDecision.reason}`,
+          };
+        } else {
+          conformance = { status: 'CONFORMS', ms: confDecision.ms + anchorDecision.ms };
+        }
       } else if (confDecision.verdict === 'sat') {
         const unmodelled = built.sites
           .filter((site) => site.havoc !== undefined && confDecision.model.get(site.selector) === 'true')
@@ -169,6 +187,33 @@ export async function checkSystemCashLayouts(
     layouts: results,
     ms: Date.now() - started,
   };
+}
+
+function validateLayoutFunctions(
+  layouts: TransactionLayout[],
+  contracts: ReadonlyArray<{ name: string; artifact: { abi: readonly { name: string }[] } }>,
+): void {
+  const abiByContract = new Map(contracts.map((c) => [c.name, new Set(c.artifact.abi.map((f) => f.name))]));
+  for (const layout of layouts) {
+    for (const anchor of layout.anchors) {
+      const fns = abiByContract.get(anchor.contract);
+      if (!fns) throw new KindsError(`transaction ${layout.name}: unknown anchor contract "${anchor.contract}"`);
+      if (!fns.has(anchor.fn)) {
+        throw new KindsError(`transaction ${layout.name}: contract ${anchor.contract} has no function "${anchor.fn}"`);
+      }
+    }
+    for (const rule of [...layout.inputs, ...layout.outputs]) {
+      if (rule.spec.kind === 'contract' && rule.spec.fn !== undefined) {
+        const fns = abiByContract.get(rule.spec.contract);
+        if (!fns) throw new KindsError(`transaction ${layout.name}: unknown contract "${rule.spec.contract}"`);
+        if (!fns.has(rule.spec.fn)) {
+          throw new KindsError(
+            `transaction ${layout.name}: contract ${rule.spec.contract} has no function "${rule.spec.fn}"`,
+          );
+        }
+      }
+    }
+  }
 }
 
 function encodeAnchors(z3: Z3, built: BuiltSystem, layout: TransactionLayout): Bool {
@@ -246,6 +291,15 @@ function encodeSlotSpec(
     );
   }
   if (spec.kind === 'token') {
+    if (spec.shape.capability === 'fungible') {
+      return encodePredicate(
+        z3,
+        utxo,
+        and(category(spec.shape.category), { op: 'fungible' }, not({ op: 'nft' })),
+        'under',
+        universe,
+      );
+    }
     return encodePredicate(z3, utxo, token(toPattern(spec.shape)), 'under', universe);
   }
   const scriptId = universe.scriptId(spec.contract);

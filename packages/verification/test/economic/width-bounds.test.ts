@@ -361,4 +361,154 @@ describe.skipIf(Z3_BIN === undefined)('Fits v n (OP_NUM2BIN / toPaddedBytes) wid
     expect(branchReport.functions.find((f) => f.fn === 'safeBranch')?.status).toBe('PROVED');
     expect(branchReport.functions.find((f) => f.fn === 'unsafeBranch')?.status).toBe('REFUTED');
   });
+
+  it('proves 8-byte tokenAmount and value encodings out-of-the-box via BCH consensus upper bounds (without manual requires)', async () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract ConsensusBounded() {
+        function encode8() {
+          bytes8 amt = toPaddedBytes(tx.inputs[0].tokenAmount, 8);
+          bytes8 val = toPaddedBytes(tx.inputs[0].value, 8);
+          require(tx.outputs[0].nftCommitment == amt + val);
+        }
+        function encode4TooSmall() {
+          bytes4 amt = toPaddedBytes(tx.inputs[0].tokenAmount, 4);
+          require(tx.outputs[0].nftCommitment == amt);
+        }
+      }
+    `;
+    const artifact = compileString(src) as Artifact;
+    const report = await verifyWidthBounds(
+      { contracts: [{ name: 'ConsensusBounded', artifact }] },
+      { z3: Z3_BIN, inputs: 1, outputs: 1 },
+    );
+    const fn8 = report.functions.find((f) => f.fn === 'encode8');
+    const fn4 = report.functions.find((f) => f.fn === 'encode4TooSmall');
+    expect(fn8?.status).toBe('PROVED');
+    expect(fn8?.sites).toHaveLength(2);
+    expect(fn4?.status).toBe('REFUTED');
+    expect(fn4?.sites[0].overflowValue! >= 2147483648n).toBe(true);
+  });
+
+  it('short-circuits functions with zero OP_NUM2BIN opcodes (including dual-count loops) immediately without symbolic execution', async () => {
+    const dualLoopSrc = `
+      pragma cashscript ^0.14.0;
+      contract DualLoopNoNum2Bin() {
+        function sweep() {
+          int i = 0;
+          do {
+            require(tx.inputs[i].value >= 0);
+            i = i + 1;
+          } while (i < tx.inputs.length);
+          int j = 0;
+          do {
+            require(tx.outputs[j].value >= 0);
+            j = j + 1;
+          } while (j < tx.outputs.length);
+          require(i > 0 && j > 0);
+        }
+      }
+    `;
+    const multiFnSrc = `
+      pragma cashscript ^0.14.0;
+      contract MixedContract(bytes32 tag) {
+        function fastLoop() {
+          int i = 0;
+          do {
+            require(tx.inputs[i].value >= 0);
+            i = i + 1;
+          } while (i < tx.inputs.length);
+          int j = 0;
+          do {
+            require(tx.outputs[j].value >= 0);
+            j = j + 1;
+          } while (j < tx.outputs.length);
+          require(tag.length == 32 && i > 0 && j > 0);
+        }
+        function guardedEncode(int x) {
+          require(x >= 0 && x <= 32767);
+          bytes2 b = toPaddedBytes(x, 2);
+          require(tag.length == 32 && tx.outputs[0].nftCommitment == b);
+        }
+      }
+    `;
+
+    const dualArtifact = compileString(dualLoopSrc) as Artifact;
+    const t0 = Date.now();
+    const dualReport = await verifyWidthBounds(
+      { contracts: [{ name: 'DualLoopNoNum2Bin', artifact: dualArtifact }] },
+      { z3: Z3_BIN, inputs: 8, outputs: 10 },
+    );
+    const elapsed = Date.now() - t0;
+    expect(dualReport.status).toBe('PROVED');
+    expect(dualReport.functions[0].sites).toEqual([]);
+    // Zero-OP_NUM2BIN fast-path skips dual-count interpretation completely
+    expect(elapsed).toBeLessThan(2000);
+
+    const mixedArtifact = compileString(multiFnSrc) as Artifact;
+    const mixedReport = await verifyWidthBounds(
+      { contracts: [{ name: 'MixedContract', artifact: mixedArtifact }] },
+      { z3: Z3_BIN, inputs: 2, outputs: 2 },
+    );
+    const fastFn = mixedReport.functions.find((f) => f.fn === 'fastLoop');
+    const encFn = mixedReport.functions.find((f) => f.fn === 'guardedEncode');
+    expect(fastFn?.status).toBe('PROVED');
+    expect(fastFn?.sites).toEqual([]);
+    expect(encFn?.status).toBe('PROVED');
+    expect(encFn?.sites).toHaveLength(1);
+
+    // Regression: 3-arm nested OP_ENDIF with OP_2 OP_NUM2BIN in the inner epilogue shared by arms 1 & 2!
+    // Arm 0 returns before the inner epilogue (PROVED, 0 sites), while arms 1 & 2 MUST catch the unguarded overflow.
+    const nestedEpilogueArtifact: Artifact = {
+      contractName: 'NestedEpilogue',
+      constructorInputs: [],
+      abi: [
+        { name: 'arm0', inputs: [{ name: 'x', type: 'int' }] },
+        { name: 'arm1', inputs: [{ name: 'x', type: 'int' }] },
+        { name: 'arm2', inputs: [{ name: 'x', type: 'int' }] },
+      ],
+      bytecode: [
+        'OP_DUP OP_0 OP_NUMEQUAL OP_IF OP_DROP OP_DROP OP_1',
+        'OP_ELSE',
+        'OP_DUP OP_1 OP_NUMEQUAL OP_IF OP_DROP',
+        'OP_ELSE OP_2 OP_NUMEQUALVERIFY',
+        'OP_ENDIF',
+        // Inner epilogue shared by arm1 and arm2 (between inner OP_ENDIF and outer OP_ENDIF):
+        'OP_2 OP_NUM2BIN OP_SIZE OP_NIP OP_2 OP_NUMEQUAL',
+        'OP_ENDIF',
+      ].join(' '),
+    };
+    const nestedReport = await verifyWidthBounds(
+      { contracts: [{ name: 'NestedEpilogue', artifact: nestedEpilogueArtifact }] },
+      { z3: Z3_BIN, inputs: 1, outputs: 1 },
+    );
+    expect(nestedReport.functions.find((f) => f.fn === 'arm0')?.status).toBe('PROVED');
+    expect(nestedReport.functions.find((f) => f.fn === 'arm0')?.sites).toEqual([]);
+    expect(nestedReport.functions.find((f) => f.fn === 'arm1')?.status).toBe('REFUTED');
+    expect(nestedReport.functions.find((f) => f.fn === 'arm2')?.status).toBe('REFUTED');
+
+    // Regression: invalid variable in `requires` must throw even when the function has 0 OP_NUM2BIN opcodes!
+    await expect(
+      verifyWidthBounds(
+        {
+          contracts: [{ name: 'DualLoopNoNum2Bin', artifact: dualArtifact }],
+          targets: [
+            {
+              contract: 'DualLoopNoNum2Bin',
+              fn: 'sweep',
+              requires: [
+                {
+                  kind: 'cmp',
+                  op: '>',
+                  left: { kind: 'var', name: 'nonExistentVar' },
+                  right: { kind: 'int', value: 0n },
+                },
+              ],
+            },
+          ],
+        },
+        { z3: Z3_BIN, inputs: 2, outputs: 2 },
+      ),
+    ).rejects.toThrow(/unknown variable "nonExistentVar"/);
+  });
 });

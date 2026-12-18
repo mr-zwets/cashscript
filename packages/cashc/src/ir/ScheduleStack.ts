@@ -51,6 +51,7 @@ import {
   IRRequireStmt,
   IRStatement,
   isCommutativeBinaryOp,
+  isDeeplyTotal,
   isNullaryIntrospection,
   ValueId,
 } from './CashIR.js';
@@ -661,8 +662,40 @@ class FunctionScheduler {
     const avail = new Set<ValueId>(entryAvail);
     const availableBefore: Set<ValueId>[] = new Array(n);
 
+    const addLiveOutRefs = (refs: Set<ValueId>): void => {
+      const walk = (id: ValueId): void => {
+        if (refs.has(id)) return;
+        refs.add(id);
+        if (avail.has(id)) return;
+        const node = this.fn.values.get(id);
+        if (!node) return;
+        if (node.kind === 'SplitPart') {
+          const splitNode = this.fn.values.get(node.split);
+          if (splitNode?.kind === 'Split') {
+            walk(splitNode.input);
+            walk(splitNode.index);
+          }
+          return;
+        }
+        if (node.kind === 'CallPart') {
+          const callNode = this.fn.values.get(node.call);
+          if (callNode?.kind === 'UserCall') {
+            for (const a of callNode.args) walk(a);
+          }
+          return;
+        }
+        for (const opId of getNodeOperands(node)) {
+          walk(opId);
+        }
+      };
+      for (const id of liveOut) {
+        walk(id);
+      }
+    };
+
     const futureRefsFrom = (startIdx: number): Set<ValueId> => {
-      const refs = new Set<ValueId>(liveOut);
+      const refs = new Set<ValueId>();
+      addLiveOutRefs(refs);
       for (let j = startIdx; j < n; j += 1) {
         this.collectStmtAllRefs(stmts[j], refs);
       }
@@ -670,7 +703,8 @@ class FunctionScheduler {
     };
 
     const futureUncondRefsFrom = (startIdx: number): Set<ValueId> => {
-      const refs = new Set<ValueId>(liveOut);
+      const refs = new Set<ValueId>();
+      addLiveOutRefs(refs);
       for (let j = startIdx; j < n; j += 1) {
         const s = stmts[j];
         if (s.kind === 'Require') this.collectExprAllRefs(s.condition, refs);
@@ -879,7 +913,11 @@ class FunctionScheduler {
           const sharedCandidates = [...thenUncond]
             .filter(
               (id) =>
-                elseUncond.has(id) && !avail.has(id) && this.matSet.has(id) && estimateReemitCost(id, this.fn.values) >= 3,
+                elseUncond.has(id) &&
+                !avail.has(id) &&
+                this.matSet.has(id) &&
+                estimateReemitCost(id, this.fn.values) >= 3 &&
+                isDeeplyTotal(this.fn.values, id),
             )
             .sort((a, b) => a - b);
 

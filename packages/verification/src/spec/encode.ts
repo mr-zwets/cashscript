@@ -9,7 +9,7 @@
 // transaction that violates a property, from inputs that satisfy the hypotheses, satisfies the witness query: UNSAT
 // means no such real transaction exists (within the bound and the modelled semantics).
 
-import { Capability, Script, type SymbolicTx, type Utxo } from '../engine/model.js';
+import { Capability, NO_CATEGORY, Script, type SymbolicTx, type Utxo } from '../engine/model.js';
 import { bytesToBigNum } from '../engine/script/script.js';
 import { all, any, countIf, type Bool, type Num, type Z3 } from '../engine/z3.js';
 import type {
@@ -60,6 +60,8 @@ export function encodePredicate(z3: Z3, utxo: Utxo, predicate: UtxoPredicate, po
       return utxo.script.eq(universe.scriptId(predicate.contract));
     case 'burned':
       return utxo.script.eq(Script.BURN);
+    case 'holdsTokenId':
+      return z3.And(utxo.category.neq(NO_CATEGORY), utxo.capability.le(Capability.IMMUTABLE));
     case 'commitmentLength':
       return any(
         z3,
@@ -217,7 +219,7 @@ export function pairedHypothesisForIndices(
 function effectiveCompanion(invariant: PairedInvariant): UtxoPredicate {
   const extras: UtxoPredicate[] = [];
   if (invariant.companionHoldsTokenId === true) {
-    extras.push({ op: 'nft' }, { op: 'commitmentMinLength', minLength: 32 });
+    extras.push({ op: 'holdsTokenId' });
   }
   if (invariant.companionCommitmentLengths !== undefined && invariant.companionCommitmentLengths.length > 0) {
     extras.push({ op: 'commitmentLength', lengths: invariant.companionCommitmentLengths });
@@ -389,6 +391,11 @@ export function evalPredicateOnModel(
       return modelInt(model, utxo.script.toString()) === BigInt(universe.scriptId(predicate.contract));
     case 'burned':
       return modelInt(model, utxo.script.toString()) === BigInt(Script.BURN);
+    case 'holdsTokenId':
+      return (
+        modelInt(model, utxo.category.toString()) !== BigInt(NO_CATEGORY) &&
+        modelInt(model, utxo.capability.toString()) <= BigInt(Capability.IMMUTABLE)
+      );
     case 'commitmentLength': {
       const len = modelInt(model, utxo.commitmentLength.toString());
       return predicate.lengths.some((expected) => len === BigInt(expected));

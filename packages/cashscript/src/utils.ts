@@ -34,6 +34,7 @@ import {
   isPlaceholderUnlocker,
 } from './interfaces.js';
 import { VERSION_SIZE, LOCKTIME_SIZE } from './constants.js';
+import { isPlaceholderP2PKHUnlocker } from './walletconnect-utils.js';
 import {
   OutputSatoshisTooSmallError,
   OutputTokenAmountTooSmallError,
@@ -95,7 +96,7 @@ function describeUnlocker(unlocker: Unlocker): string {
   }
 
   if (isPlaceholderUnlocker(unlocker)) {
-    return 'address' in unlocker ? 'placeholder P2PKH unlocker' : 'placeholder unlocker';
+    return isPlaceholderP2PKHUnlocker(unlocker) ? 'placeholder P2PKH unlocker' : 'placeholder unlocker';
   }
 
   return 'custom unlocker';

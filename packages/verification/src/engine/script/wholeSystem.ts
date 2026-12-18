@@ -186,6 +186,7 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   const adversarialSet = new Set(config.adversarialCategories ?? []);
   const talliedCategories = config.categories.filter((c) => !adversarialSet.has(c));
   let maxOutputIndex = -1;
+  let maxWarningOutputIndex = -1;
   let totalPaths = 0;
 
   for (const contract of config.contracts) {
@@ -212,6 +213,7 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
       for (const abiIndex of seededContract.abiIndices) {
         const site = buildSite(z3, tx, config, seededContract, code, inlineError, abiIndex, index, isUnconstrained);
         maxOutputIndex = Math.max(maxOutputIndex, site.maxOutputIndex);
+        maxWarningOutputIndex = Math.max(maxWarningOutputIndex, site.maxFixedOutputIndex);
         cutSites.push(...site.cuts);
         sites.push(site.site);
         totalPaths += site.site.paths;
@@ -254,10 +256,13 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   const warnings: string[] = [];
   // A violation needs an output slot no contract pins. With every slot up to the capacity read by some function, a
   // violation that needs one more output is outside the bound, which the result states rather than hides.
-  if (config.nOutputs < maxOutputIndex + 2) {
+  // When `walksOutputs: { from }` is configured, output-walking contracts intentionally read up to `nOutputs - 1` and
+  // the free-slot guard (`nOutputs > from`) already ensures an unpinned slot; only non-walking reads (or reads below
+  // `from`) can still saturate the bound.
+  if (config.nOutputs < maxWarningOutputIndex + 2) {
     warnings.push(
-      `a function reads output ${maxOutputIndex}: with ${config.nOutputs} outputs no output beyond the ones contracts ` +
-        `read is free; transactions that need more outputs are outside the bound (try --outputs ${maxOutputIndex + 2})`,
+      `a function reads output ${maxWarningOutputIndex}: with ${config.nOutputs} outputs no output beyond the ones contracts ` +
+        `read is free; transactions that need more outputs are outside the bound (try --outputs ${maxWarningOutputIndex + 2})`,
     );
   }
 
@@ -355,6 +360,7 @@ interface SiteBuild {
   commonConstraints: Bool[];
   cuts: CutSite[];
   maxOutputIndex: number;
+  maxFixedOutputIndex: number;
 }
 
 function buildSite(
@@ -479,6 +485,19 @@ function buildSite(
     bodyFormula = commonLit ? z3.And(commonLit, any(z3, pathLits)) : any(z3, pathLits);
   }
 
+  let maxFixedOutputIndex = stats.maxOutputIndex;
+  if (config.walksOutputs !== undefined) {
+    maxFixedOutputIndex = -1;
+    for (const outIdx of stats.fixedOutputReads ?? []) {
+      if (outIdx > maxFixedOutputIndex) maxFixedOutputIndex = outIdx;
+    }
+    for (const outIdx of stats.walkedOutputReads ?? []) {
+      if (outIdx < config.walksOutputs.from && outIdx > maxFixedOutputIndex) {
+        maxFixedOutputIndex = outIdx;
+      }
+    }
+  }
+
   // the selector is defined as "this script is here and one of its paths holds", so it adds no freedom
   definitions.push(z3.Eq(z3.Bool.const(selector), z3.And(tx.inputs[index].script.eq(contract.scriptId), bodyFormula)));
   return {
@@ -497,6 +516,7 @@ function buildSite(
     commonConstraints: common,
     cuts,
     maxOutputIndex: stats.maxOutputIndex,
+    maxFixedOutputIndex,
   };
 }
 
@@ -623,6 +643,8 @@ function interpretSite(
       const result = strategy(attemptStats);
       stats.maxOutputIndex = attemptStats.maxOutputIndex;
       if (attemptStats.outputReads !== undefined) stats.outputReads = attemptStats.outputReads;
+      if (attemptStats.fixedOutputReads !== undefined) stats.fixedOutputReads = attemptStats.fixedOutputReads;
+      if (attemptStats.walkedOutputReads !== undefined) stats.walkedOutputReads = attemptStats.walkedOutputReads;
       if (attemptStats.beyondCapacity !== undefined) stats.beyondCapacity = attemptStats.beyondCapacity;
       return result;
     } catch (error) {

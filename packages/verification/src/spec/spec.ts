@@ -45,6 +45,8 @@ export type UtxoPredicate =
   | { op: 'on'; contract: string }
   // a provably unspendable OP_RETURN output
   | { op: 'burned' }
+  // carries a bare 32-byte tokenCategory (fungible-only or immutable NFT: category != NO_CATEGORY && capability <= IMMUTABLE)
+  | { op: 'holdsTokenId' }
   // commitment byte length belongs to the allowed exact lengths set
   | { op: 'commitmentLength'; lengths: number[] }
   // commitment byte length is at least minLength
@@ -82,7 +84,7 @@ export interface PairedInvariant extends Statement {
   holder: UtxoPredicate;
   companion: UtxoPredicate;
   offset: 1 | -1;
-  /** Companion UTXO commitment carries a 32-byte token/category ID (`nft ∧ commitmentLength >= 32`). */
+  /** Companion UTXO carries a bare 32-byte `tokenCategory` (`category != NO_CATEGORY && capability <= IMMUTABLE`). */
   companionHoldsTokenId?: boolean;
   /** Allowed exact byte lengths for the companion UTXO commitment. */
   companionCommitmentLengths?: number[];
@@ -156,5 +158,6 @@ export const token = (pattern: TokenPattern): UtxoPredicate => ({ op: 'token', p
 export const on = (contract: string): UtxoPredicate => ({ op: 'on', contract });
 export const category = (name: string): UtxoPredicate => ({ op: 'category', category: name });
 export const implies = (a: UtxoPredicate, b: UtxoPredicate): UtxoPredicate => or(not(a), b);
+export const holdsTokenId: UtxoPredicate = { op: 'holdsTokenId' };
 export const commitmentLength = (...lengths: number[]): UtxoPredicate => ({ op: 'commitmentLength', lengths });
 export const commitmentMinLength = (minLength: number): UtxoPredicate => ({ op: 'commitmentMinLength', minLength });

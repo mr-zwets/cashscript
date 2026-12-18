@@ -27,7 +27,7 @@ type FixedWidthIntType = 'int1' | 'int2' | 'int3' | 'int4' | 'int5' | 'int6' | '
 
 type StructElement<TStructs> = NonNullable<TStructs> extends readonly (infer E)[] ? E : never;
 
-type IsWidenedStructArray<TStructs> = unknown extends TStructs
+export type IsWidenedStructArray<TStructs> = unknown extends TStructs
   ? true
   : [StructElement<TStructs>] extends [never]
     ? false
@@ -37,7 +37,7 @@ type IsWidenedStructArray<TStructs> = unknown extends TStructs
         : false
       : true;
 
-type FindStructSchema<TStructs, SName extends string> = Extract<StructElement<TStructs>, { readonly name: SName }>;
+export type FindStructSchema<TStructs, SName extends string> = Extract<StructElement<TStructs>, { readonly name: SName }>;
 
 type InferredStructFieldInput<F, TStructs = readonly [], TVisited extends string = never> = F extends {
   readonly type: FixedWidthIntType;

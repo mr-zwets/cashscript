@@ -463,8 +463,12 @@ export function createCashproofOracle(config: CashproofOracleConfig = {}): Proof
 
   const tryLoadDirect = async (): Promise<typeof loadedProveFn> => {
     if (loadedProveFn !== undefined) return loadedProveFn;
-    if (z3Bin && !process.env.Z3_BIN) {
-      process.env.Z3_BIN = z3Bin;
+    // Do not mutate global `process.env.Z3_BIN`. If the caller requested a custom `z3Bin`
+    // that differs from `process.env.Z3_BIN`, fall through to the subprocess fallback where
+    // `Z3_BIN` is passed cleanly in the child process's isolated `env`.
+    if (config.z3Bin && config.z3Bin !== process.env.Z3_BIN) {
+      loadedProveFn = null;
+      return loadedProveFn;
     }
     const candidates = [path.join(cpPath, 'dist', 'prove.js'), path.join(cpPath, 'src', 'prove.ts')];
     for (const candidate of candidates) {
@@ -510,12 +514,28 @@ export function createCashproofOracle(config: CashproofOracleConfig = {}): Proof
       args.push('--functions', JSON.stringify(options.functions));
     }
 
+    const killTimeoutMs = timeoutMs + 5_000;
     return new Promise<ProofOracleResult>((resolve) => {
+      let settled = false;
       const child = spawn(cmd, args, {
         cwd: cpPath,
         env: { ...process.env, ...(z3Bin ? { Z3_BIN: z3Bin } : {}) },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      const finish = (result: ProofOracleResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish({
+          verdict: 'unknown',
+          assumptions: [],
+          reason: `cashproof subprocess timed out after ${killTimeoutMs}ms`,
+        });
+      }, killTimeoutMs);
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (chunk: Buffer) => {
@@ -525,11 +545,11 @@ export function createCashproofOracle(config: CashproofOracleConfig = {}): Proof
         stderr += chunk.toString('utf8');
       });
       child.on('error', (err) => {
-        resolve({ verdict: 'unknown', assumptions: [], reason: `cashproof spawn failed: ${err.message}` });
+        finish({ verdict: 'unknown', assumptions: [], reason: `cashproof spawn failed: ${err.message}` });
       });
       child.on('close', (code) => {
         if (code !== 0) {
-          resolve({
+          finish({
             verdict: 'unknown',
             assumptions: [],
             reason: `cashproof exited with code ${code}: ${stderr.trim().slice(0, 300)}`,
@@ -538,9 +558,9 @@ export function createCashproofOracle(config: CashproofOracleConfig = {}): Proof
         }
         try {
           const parsed = JSON.parse(stdout.trim()) as ProofOracleResult;
-          resolve(parsed);
+          finish(parsed);
         } catch (err) {
-          resolve({
+          finish({
             verdict: 'unknown',
             assumptions: [],
             reason: `invalid cashproof JSON: ${(err as Error).message}`,

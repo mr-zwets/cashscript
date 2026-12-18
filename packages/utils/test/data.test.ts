@@ -94,6 +94,14 @@ describe('data utils', () => {
     });
   });
 
+  describe('encodeIntAsFixedBytes()', () => {
+    it('should reject non-positive or non-safe-integer byteLength values', () => {
+      for (const badLength of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20]) {
+        expect(() => encodeIntAsFixedBytes(0n, badLength)).toThrow(/byteLength must be a positive safe integer/);
+      }
+    });
+  });
+
   describe('encodeString()', () => {
     it('should encode utf8 strings', () => {
       expect(encodeString('Hello World')).toEqual(hexToBin('48656c6c6f20576f726c64'));
