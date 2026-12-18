@@ -10,6 +10,7 @@ import {
 import { interpret } from '../../src/engine/script/interpreter.js';
 import { Op, type Script as ScriptOps } from '../../src/engine/script/script.js';
 import { getContext, newSolver, type Z3 } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 // The opcodes the interpreter handles as opaque (bit shifts, OP_INVERT, OP_WITHIN, OP_REVERSEBYTES, OP_INPUTBYTECODE,
 // OP_CHECKMULTISIG): each must keep the stack exactly as the VM does, so whatever libauth accepts the model admits, and
@@ -79,7 +80,7 @@ const cases: { name: string; body: ScriptOps; args?: Uint8Array[] }[] = [
   { name: 'OP_CHECKMULTISIGVERIFY 0-of-1', body: [Op.OP_0, Op.OP_0, key(), Op.OP_1, Op.OP_CHECKMULTISIGVERIFY, Op.OP_1] },
 ];
 
-describe('opaque opcodes vs libauth', () => {
+describe.skipIf(!Z3_BIN)('opaque opcodes vs libauth', () => {
   for (const testCase of cases) {
     it(`${testCase.name}: whatever libauth accepts, the model admits`, async () => {
       const { real, admits } = await differential(testCase.body, testCase.args);

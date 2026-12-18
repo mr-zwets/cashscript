@@ -1,3 +1,4 @@
+import { asmToBytecode } from '@cashscript/utils';
 import { compileString, compileStringWithIR } from 'cashc';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -287,7 +288,7 @@ describe('CashIR v2 live BCH_2026_05 VM execution', () => {
     });
 
     it('compiles smaller than stock cashc and executes Close() arm on live BCH_2026_05 VM', async () => {
-      expect(irArtifact.bytecode.length).toBeLessThan(stockArtifact.bytecode.length);
+      expect(asmToBytecode(irArtifact.bytecode).length).toBeLessThan(asmToBytecode(stockArtifact.bytecode).length);
       const utxo = getLargestUtxo(await ledger.getUtxos());
 
       // Wrong signer B must fail

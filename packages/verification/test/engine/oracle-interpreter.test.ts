@@ -14,6 +14,7 @@ import {
 } from '../../src/engine/oracle/concrete.js';
 import { generateScript } from '../../src/engine/oracle/scriptgen.js';
 import { getContext, newSolver, type Z3 } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 /**
  * Differential test of the symbolic interpreter against libauth's BCH VM (the oracle).
@@ -26,9 +27,7 @@ import { getContext, newSolver, type Z3 } from '../../src/engine/z3.js';
  * guards against the trivial way to pass the soundness check: admitting everything.
  *
  * Every case is reproducible from its seed (`ORACLE_SEED`), and the case count scales with
- * `ORACLE_CASES` (default 60 per mode). Z3's wasm heap is never reclaimed within a process, so keep a
- * single run at or below ~1000 cases per mode (1500 exhausts the 2 GB heap with the commitment-length
- * model); for a larger sweep run several times with different `ORACLE_SEED`s.
+ * `ORACLE_CASES` (default 60 per mode).
  */
 const CASES = Number(process.env.ORACLE_CASES ?? 60);
 const BASE_SEED = Number(process.env.ORACLE_SEED ?? 1);
@@ -142,7 +141,7 @@ function describeCase(r: CaseResult): string {
 // (underflow, bad split, invalid index) means the generator emitted a malformed program.
 const EXPECTED_FAILURE = /OP_VERIFY|non-truthy|OP_EQUALVERIFY|OP_NUMEQUALVERIFY/;
 
-describe('interpreter vs libauth VM (differential oracle)', () => {
+describe.skipIf(!Z3_BIN)('interpreter vs libauth VM (differential oracle)', () => {
   it('exact subset: model and libauth agree in both directions', async () => {
     const stats = { accept: 0, reject: 0 };
     const disagreements: string[] = [];

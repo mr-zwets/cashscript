@@ -2,7 +2,7 @@
 // verdict on each, and the judge's verdict on every accepted one (which kind each output breaks). The verifier's
 // results are held against that ground truth.
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -11,7 +11,25 @@ import { fileURLToPath } from 'node:url';
 import type { Bound, VerificationResult } from '../../src/verify/result.js';
 
 export const CORPUS = fileURLToPath(new URL('../corpus/', import.meta.url));
-export const Z3_BIN = process.env.Z3_BIN;
+
+function detectNativeZ3(): string | undefined {
+  if (process.env.Z3_BIN !== undefined) {
+    return process.env.Z3_BIN.length > 0 ? process.env.Z3_BIN : undefined;
+  }
+  try {
+    const out = execFileSync('z3', ['-version'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const match = /Z3 version\s+(\d+)\.(\d+)/i.exec(out);
+    if (!match) return undefined;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    if (major < 4 || (major === 4 && minor < 12)) return undefined;
+    return 'z3';
+  } catch {
+    return undefined;
+  }
+}
+
+export const Z3_BIN = detectNativeZ3();
 
 export interface Variant {
   folder: string;

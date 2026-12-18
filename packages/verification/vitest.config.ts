@@ -6,7 +6,7 @@ export default defineConfig({
     include: ['test/**/*.{test,spec}.?(c|m)[jt]s?(x)', 'examples/**/*.test.ts'],
     globals: true,
     silent: 'passed-only',
-    // the z3 wasm build never frees its memory and is not safe across worker threads: one process per test file
+    // isolate native z3 worker pools per test file
     pool: 'forks',
     isolate: true,
     testTimeout: 120_000,

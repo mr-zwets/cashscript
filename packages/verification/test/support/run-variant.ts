@@ -1,5 +1,4 @@
-// Child process entry for the solver suites: verify one kinds file and write the result as JSON. Each system is
-// verified in its own process, because the z3 wasm build used to construct terms never frees its memory.
+// Child process entry for the solver suites: verify one kinds file in an isolated process and write the result as JSON.
 import fs from 'node:fs';
 import { verify } from '../../src/index.js';
 

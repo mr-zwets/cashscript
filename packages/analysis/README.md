@@ -253,13 +253,12 @@ Not tested against the VM: observations, and `this.age` checks whose operand is 
 The number of random transactions per honest one is a constant (`VM_DIFFERENTIAL_TRIES`, default 120).
 
 **Mutation run.** `pnpm --filter @cashscript/analysis run mutants` plants each bug of `scripts/mutants.json` in a copy
-of the sources and runs the test suite on it: the mutants of the third, fourth and fifth reviews, one per bug class
-found in all five reviews, and seven for running out of budget, 101 in all. 96 are killed, 72 of them by the VM test (22 by it
-alone). The 5 that survive change no output, and each is marked `equivalent` with the reason in
-`scripts/mutants.json`: two remove one of the two layers that give a helper cut short by the budget an unknown value
-(the other layer covers it; removing both, the fourth review's bug, is killed), and three change code that a function
-never reaches in that state (a constant guard on a fact, a loop reached after the budget ran out, unrolling after it
-ran out).
+of the sources and runs the test suite on it: 101 mutants covering soundness invariants, folding rules, and budget
+exhaustion. 96 are killed, 72 of them by the VM test (22 by it alone). The 5 that survive change no output, and each
+is marked `equivalent` with the reason in `scripts/mutants.json`: two remove one of the two layers that give a helper
+cut short by the budget an unknown value (the other layer covers it; removing both is killed), and three change code
+that a function never reaches in that state (a constant guard on a fact, a loop reached after the budget ran out,
+unrolling after it ran out).
 
 ### Future work
 

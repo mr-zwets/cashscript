@@ -1,8 +1,7 @@
 // Pure-TypeScript SMT-LIB2 AST/term builder and stack-safe DAG serializer.
 //
-// Builds typed Int/Bool expressions and emits compact, `(let ...)`-shared SMT-LIB2 directly with zero WASM
-// dependencies. Solver execution is pluggable: `z3.ts` routes `.check()` through the native `z3 -in` worker pool
-// when a native binary is available, and falls back to lazily-loaded `z3-solver` WASM only when native Z3 is absent.
+// Builds typed Int/Bool expressions and emits compact, `(let ...)`-shared SMT-LIB2 directly in pure TypeScript.
+// Solver execution is pluggable: `z3.ts` routes `.check()` through a native `z3` (`>= 4.12`) worker pool or process.
 
 /** Pre-serialized SMT-LIB fragment split into deduplicable declarations and assertion forms. */
 export interface SmtChunk {
@@ -428,7 +427,7 @@ export function serializeTerm(root: SmtExpr, decls?: Map<string, string>): strin
   return body;
 }
 
-/** Serialize a list of `SmtBool` assertions directly into a deduplicable `SmtChunk` (zero WASM). */
+/** Serialize a list of `SmtBool` assertions directly into a deduplicable `SmtChunk` in pure TypeScript. */
 export function serializeSmtChunk(assertions: readonly SmtBool[]): SmtChunk {
   if (assertions.length === 0) return { decls: new Map(), asserts: '', bytes: 0 };
   const decls = new Map<string, string>();
@@ -812,7 +811,7 @@ export interface SmtContext {
   readonly Optimize: new () => SmtOptimize;
 }
 
-/** Create a pure-TS SMT-LIB2 context backed by `backend` for `.check()` calls (zero WASM initialization). */
+/** Create a pure-TS SMT-LIB2 context backed by `backend` for `.check()` calls. */
 export function createSmtContext(backend: SmtCheckBackend): SmtContext {
   class BoundSolver extends SmtSolver {
     constructor(logic?: string) {

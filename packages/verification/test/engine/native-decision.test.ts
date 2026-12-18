@@ -129,7 +129,7 @@ describe('decideNative with misbehaving solvers', () => {
 });
 
 const realZ3 = process.env.Z3_BIN;
-describe.skipIf(realZ3 === undefined)('the real z3 (Z3_BIN)', () => {
+describe.skipIf(!realZ3)('the real z3 (Z3_BIN)', () => {
   it('names itself and decides a trivial query', async () => {
     expect(await probeZ3({ bin: realZ3 })).toMatch(/Z3 version/);
     const decision = await decideNative(QUERY, 'real', { bin: realZ3, timeoutMs: 20_000 });

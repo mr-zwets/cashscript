@@ -346,7 +346,6 @@ export const optimisationReplacements = [
   ['OP_ROT OP_SWAP OP_1SUB OP_ADD', 'OP_1SUB OP_ROT OP_ADD'],
   ['OP_ROT OP_SWAP OP_BIN2NUM OP_SWAP', 'OP_BIN2NUM OP_ROT'],
   ['OP_ROT OP_SWAP OP_1ADD OP_SWAP', 'OP_1ADD OP_ROT'],
-  ['OP_ROT OP_SWAP OP_BIN2NUM OP_NIP', 'OP_BIN2NUM OP_ROT OP_DROP'],
 
   // Arithmetic & boolean identities
   ['OP_EQUAL OP_0 OP_NUMEQUAL', 'OP_EQUAL OP_NOT'],

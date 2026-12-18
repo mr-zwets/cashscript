@@ -11,6 +11,7 @@ import {
   type ConcreteUtxo,
 } from '../../src/engine/oracle/concrete.js';
 import { getContext, newSolver, type Z3 } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 /**
  * Targeted differential cases for the commitment abstraction, where random search does not reach.
@@ -89,7 +90,7 @@ const headOfSuffixed = (suffix: Uint8Array, expected: Uint8Array): ScriptOps => 
   Op.OP_EQUAL,
 ];
 
-describe('a commitment field at the front of a concatenation', () => {
+describe.skipIf(!Z3_BIN)('a commitment field at the front of a concatenation', () => {
   const suffix = Uint8Array.of(0x05);
 
   it('an EMPTY commitment takes its head from what follows it', async () => {
@@ -141,7 +142,7 @@ describe('a commitment field at the front of a concatenation', () => {
   });
 });
 
-describe('long commitments (beyond the exact range of a JS number)', () => {
+describe.skipIf(!Z3_BIN)('long commitments (beyond the exact range of a JS number)', () => {
   const long = (fill: number, last: number): Uint8Array => Uint8Array.from([...new Array(31).fill(fill), last]);
   const body: ScriptOps = [Op.OP_0, Op.OP_UTXOTOKENCOMMITMENT, long(0xab, 0x2b), Op.OP_EQUAL];
 

@@ -1,6 +1,6 @@
 // The solver interface. Terms and SMT-LIB2 scripts are built in pure TypeScript (`smt.ts`) with zero WASM overhead;
-// verification queries and `SmtSolver.check()` run against the native `z3` binary (via persistent `z3 -in` workers or
-// one-shot processes), falling back to lazily-loaded `z3-solver` WASM only when no native `z3` binary is installed.
+// verification queries and `SmtSolver.check()` run against a native `z3` binary (`>= 4.12`, via persistent `z3 -in`
+// workers or one-shot processes).
 // A query that does not come back with exactly `sat` or `unsat` is never a verdict.
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -34,67 +34,12 @@ export type Z3Solver = SmtSolver;
 export type { SmtChunk, SmtLogic, SmtModel, SmtOptimize };
 
 const CONTEXT_KEY = '__cashscript_verification_smt_context__';
-const WASM_LOADED_KEY = '__cashscript_verification_z3_wasm_loaded__';
-const WASM_CONTEXT_KEY = '__cashscript_verification_z3_wasm_context__';
 const NATIVE_POOLS_KEY = '__cashscript_verification_native_solver_pools__';
-
-export interface WasmZ3FuncDecl {
-  arity(): number;
-  name(): string | number;
-}
-
-export interface WasmZ3Interp {
-  sexpr?(): string;
-  toString(): string;
-}
-
-export interface WasmZ3Model {
-  decls(): WasmZ3FuncDecl[];
-  getInterp(decl: WasmZ3FuncDecl): WasmZ3Interp | null | undefined;
-}
-
-type WasmZ3Context = {
-  Solver: new (logic?: string) => {
-    set(key: string, value: string | number | boolean): void;
-    fromString(smt: string): void;
-    check(): Promise<'sat' | 'unsat' | 'unknown'>;
-    model(): WasmZ3Model;
-  };
-  Optimize: new () => {
-    set(key: string, value: string | number | boolean): void;
-    fromString(smt: string): void;
-    check(): Promise<'sat' | 'unsat' | 'unknown'>;
-    model(): WasmZ3Model;
-  };
-};
-
-/** Extract 0-ary constant interpretations from a `z3-solver` WASM `Model` into the canonical `name -> value` map. */
-export function extractWasmModel(model: WasmZ3Model): Map<string, string> {
-  const result = new Map<string, string>();
-  for (const decl of model.decls()) {
-    if (decl.arity() !== 0) continue;
-    const interp = model.getInterp(decl);
-    if (interp === null || interp === undefined) continue;
-    const rawName = String(decl.name());
-    const name = rawName.startsWith('|') && rawName.endsWith('|') && rawName.length >= 2 ? rawName.slice(1, -1) : rawName;
-    const rawVal = (typeof interp.sexpr === 'function' ? interp.sexpr() : interp.toString()).trim();
-    const negMatch = /^\(\s*-\s*(\d+)\s*\)$/.exec(rawVal);
-    result.set(name, negMatch ? `-${negMatch[1]}` : rawVal);
-  }
-  return result;
-}
 
 type ProcessWithSmt = NodeJS.Process & {
   [CONTEXT_KEY]?: Z3;
-  [WASM_LOADED_KEY]?: boolean;
-  [WASM_CONTEXT_KEY]?: Promise<WasmZ3Context>;
   [NATIVE_POOLS_KEY]?: Map<string, Z3WorkerPool>;
 };
-
-/** Returns true iff the `z3-solver` WASM fallback has been loaded in this process. */
-export function isWasmLoaded(): boolean {
-  return (process as ProcessWithSmt)[WASM_LOADED_KEY] === true;
-}
 
 const DEFAULT_SOLVER_CHECK_TIMEOUT_MS = 30_000;
 
@@ -114,23 +59,6 @@ function getNativeSolverPool(logic: SmtLogic): Z3WorkerPool {
     holder[NATIVE_POOLS_KEY].set(key, pool);
   }
   return pool;
-}
-
-async function getWasmContextFallback(): Promise<WasmZ3Context> {
-  const holder = process as ProcessWithSmt;
-  holder[WASM_LOADED_KEY] = true;
-  holder[WASM_CONTEXT_KEY] ??= import('z3-solver')
-    .then(({ init }) => init())
-    .then(({ Context, Z3: lowLevel }) => {
-      const context = Context('main');
-      lowLevel.enable_concurrent_dec_ref(context.ptr);
-      return context as unknown as WasmZ3Context;
-    })
-    .catch((error) => {
-      delete holder[WASM_CONTEXT_KEY];
-      throw error;
-    });
-  return holder[WASM_CONTEXT_KEY];
 }
 
 function formatNativeOptionValue(value: string | number | boolean): string {
@@ -154,7 +82,7 @@ function normalizeNativeOptions(options: ReadonlyMap<string, string | number | b
       timeoutMs = value;
       continue;
     }
-    // Map z3-solver's short solver-local parameter names (e.g. `arith.solver`) to SMT-LIB2 module-qualified names.
+    // Map short solver-local parameter names (e.g. `arith.solver`) to SMT-LIB2 module-qualified names.
     const smtKey = cleanKey.startsWith('arith.') ? `smt.${cleanKey}` : cleanKey;
     if (!(smtKey === 'smt.arith.solver' && value === 2)) {
       mutatesGlobalState = true;
@@ -181,39 +109,34 @@ async function checkOptimizeNative(script: string, timeoutMs: number, setOptionL
 
 const defaultCheckBackend: SmtCheckBackend = {
   async check({ logic, script, options, optimize }): Promise<SmtCheckResult> {
-    if (await supportsInteractiveZ3()) {
-      const { timeoutMs, setOptionLines, mutatesGlobalState } = normalizeNativeOptions(options);
-      if (optimize) {
-        return checkOptimizeNative(script, timeoutMs, setOptionLines);
-      }
-      const pool = getNativeSolverPool(logic);
-      const decision = await pool.withSession(async (session) => {
-        if (setOptionLines.length > 0) session.send(`${setOptionLines.join('\n')}\n`);
-        if (script.length > 0) session.send(`${script}\n`);
-        const res = await session.checkSat(timeoutMs, true);
-        // `(set-option ...)` is global across `(pop 1)`, so discard the worker if non-default options were mutated.
-        if (mutatesGlobalState) session.discard();
-        return res;
-      });
-      if (decision.verdict === 'sat') return { verdict: 'sat', model: decision.model };
-      if (decision.verdict === 'unsat') return { verdict: 'unsat' };
-      return { verdict: 'unknown' };
+    if (!(await supportsInteractiveZ3())) {
+      throw new Error(
+        `Native z3 (>= ${MIN_Z3_MAJOR}.${MIN_Z3_MINOR}) is required for SMT solver execution (tried '${z3Binary({})}'). ` +
+          `Install z3 >= ${MIN_Z3_MAJOR}.${MIN_Z3_MINOR} on PATH or set Z3_BIN.`,
+      );
     }
-    const wasmCtx = await getWasmContextFallback();
-    const solver = optimize ? new wasmCtx.Optimize() : new wasmCtx.Solver(logic);
-    for (const [key, value] of options) solver.set(key, value);
-    if (script.length > 0) solver.fromString(script);
-    const verdict = await solver.check();
-    if (verdict === 'sat') {
-      return { verdict: 'sat', model: extractWasmModel(solver.model()) };
+    const { timeoutMs, setOptionLines, mutatesGlobalState } = normalizeNativeOptions(options);
+    if (optimize) {
+      return checkOptimizeNative(script, timeoutMs, setOptionLines);
     }
-    return { verdict };
+    const pool = getNativeSolverPool(logic);
+    const decision = await pool.withSession(async (session) => {
+      if (setOptionLines.length > 0) session.send(`${setOptionLines.join('\n')}\n`);
+      if (script.length > 0) session.send(`${script}\n`);
+      const res = await session.checkSat(timeoutMs, true);
+      // `(set-option ...)` is global across `(pop 1)`, so discard the worker if non-default options were mutated.
+      if (mutatesGlobalState) session.discard();
+      return res;
+    });
+    if (decision.verdict === 'sat') return { verdict: 'sat', model: decision.model };
+    if (decision.verdict === 'unsat') return { verdict: 'unsat' };
+    return { verdict: 'unknown' };
   },
 };
 
 /**
- * The shared pure-TS SMT context. Constructing expressions and serializing SMT-LIB2 runs entirely in TypeScript with
- * zero WASM boot; `.check()` routes through the native `z3` binary whenever installed.
+ * The shared pure-TS SMT context. Constructing expressions and serializing SMT-LIB2 runs entirely in TypeScript;
+ * `.check()` routes through the native `z3` binary (`>= 4.12`, via `Z3_BIN` or `PATH`).
  */
 export async function getContext(): Promise<Z3> {
   const holder = process as ProcessWithSmt;
@@ -223,7 +146,7 @@ export async function getContext(): Promise<Z3> {
 
 /**
  * A solver for unit/oracle queries and SMT-LIB serialization. Logic defaults to `QF_LIA` (linear integer arithmetic
- * over booleans) and uses native `z3` when available, falling back to lazy `z3-solver` WASM otherwise.
+ * over booleans) and executes via the native `z3` binary (`>= 4.12`).
  */
 export function newSolver(z3: Z3, logic: 'QF_LIA' | 'QF_NIA' = 'QF_LIA'): Z3Solver {
   const solver = new z3.Solver(logic);

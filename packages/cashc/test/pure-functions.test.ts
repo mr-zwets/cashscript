@@ -27,7 +27,6 @@ import {
   compileStructLibraryFile,
   compileStructLibraryString,
   MissingContractError,
-  superoptimizeArtifact,
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -779,8 +778,8 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
     });
   });
 
-  describe('Integration: CashIR v2, stripArtifact, superoptimizeArtifact, CLI --export-pure, and standalone libraries', () => {
-    it('exports identical pureFunctions on stock compileString and CashIR compileStringWithIR, and preserves them in stripArtifact and superoptimizeArtifact', async () => {
+  describe('Integration: CashIR v2, stripArtifact, CLI --export-pure, and standalone libraries', () => {
+    it('exports identical pureFunctions on stock compileString and CashIR compileStringWithIR, and preserves them in stripArtifact', () => {
       const source = `
         int constant MULT = 3;
 
@@ -806,10 +805,6 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       // Verify live execution of stock artifact
       const scaleFn = getPureFn(stockArtifact.pureFunctions, 'scale');
       expect(vmNumberToBigInt(executePureBytecode(scaleFn.bytecode, [intArg(9n)]).stack[0])).toBe(27n);
-
-      // Verify superoptimizeArtifact preserves pureFunctions untouched
-      const { artifact: superoptArtifact } = await superoptimizeArtifact(stockArtifact);
-      expect(superoptArtifact.pureFunctions).toEqual(stockArtifact.pureFunctions);
 
       // Verify stripArtifact removes debug while preserving pureFunctions
       const cloned = structuredClone(stockArtifact);

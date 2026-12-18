@@ -1,4 +1,4 @@
-// Regression tests for the soundness review: one block per finding. Each states what the summary must not claim,
+// Regression tests for soundness invariants. Each block states what the summary must not claim,
 // and what it says instead. The VM-differential test (vm-differential.test.ts) runs the same shapes on the VM.
 import {
   Check,
@@ -16,7 +16,7 @@ const summarise = (body: string, options: SummaryOptions = {}, params = ''): Fun
 const L1 = `0x${'00'.repeat(31)}01`;
 const L2 = `0x${'00'.repeat(31)}02`;
 
-describe('B1: loops whose counter is not a plain +1 step are not quantified', () => {
+describe('loops whose counter is not a plain +1 step are not quantified', () => {
   it('treats a for loop that also assigns its counter in the body as data-dependent', () => {
     const f = summarise(`function f(int n) {
       for (int i = 0; i < n; i = i + 1) { require(tx.outputs[i].value == 1000); i = i + 1; }
@@ -45,7 +45,7 @@ describe('B1: loops whose counter is not a plain +1 step are not quantified', ()
   });
 });
 
-describe('B2 and B6: checks inside a loop keep the loop as a condition', () => {
+describe('checks inside a loop keep the loop as a condition', () => {
   const f = summarise(`function f(int n) {
     for (int i = 0; i < n; i = i + 1) {
       require(tx.outputs[0].value == 1000);
@@ -94,7 +94,7 @@ describe('B2 and B6: checks inside a loop keep the loop as a condition', () => {
   });
 });
 
-describe('B3: values are compared by their full canonical key', () => {
+describe('values are compared by their full canonical key', () => {
   it('does not merge two branches whose 32-byte literals share a prefix', () => {
     const f = summarise(`function f() {
       if (tx.inputs[0].nftCommitment == ${L1}) { require(tx.outputs[0].value == 1000); }
@@ -132,7 +132,7 @@ describe('B3: values are compared by their full canonical key', () => {
   });
 });
 
-describe('B4: the length of a projection is not the length of the field', () => {
+describe('the length of a projection is not the length of the field', () => {
   it('records .length of a split as a constraint on that part', () => {
     const f = summarise(`function f() { require(tx.outputs[0].nftCommitment.split(4)[1].length == 3); }`);
     expect(constrained(output(f, '0'), 'nftCommitment')[0]).toMatchObject({ projection: '[4:].length', value: '3' });
@@ -144,7 +144,7 @@ describe('B4: the length of a projection is not the length of the field', () => 
   });
 });
 
-describe('B5: the active input index is a value of its own', () => {
+describe('the active input index is a value of its own', () => {
   it('does not confuse a function argument named A with the active input index', () => {
     const f = summarise(`function f(int A) {
       require(tx.outputs[A].value == 1000);
@@ -165,7 +165,7 @@ describe('B5: the active input index is a value of its own', () => {
   });
 });
 
-describe('D1-D3: helpers deep, in loop conditions and in for-updates', () => {
+describe('helpers deep, in loop conditions and in for-updates', () => {
   // h1 calls h2 ... calls h12, which checks out[0].value; every other helper checks v > 0 after the call
   const chain = Array.from({ length: 12 }, (_, i) =>
     i === 11
@@ -226,7 +226,7 @@ describe('D1-D3: helpers deep, in loop conditions and in for-updates', () => {
   });
 });
 
-describe('D4: count checks not folded into a bound are printed', () => {
+describe('count checks not folded into a bound are printed', () => {
   it('prints != and conditional count checks verbatim', () => {
     const f = summarise(`function f(bool b) {
       require(tx.outputs.length != 2);
@@ -237,14 +237,14 @@ describe('D4: count checks not folded into a bound are printed', () => {
   });
 });
 
-describe('I1-I5: classification details', () => {
-  it('I1: a self-comparison is not a constraint', () => {
+describe('classification details', () => {
+  it('a self-comparison is not a constraint', () => {
     const f = summarise(`function f() { require(tx.outputs[0].value == tx.outputs[0].value); }`);
     expect(statusOf(output(f, '0'), 'value')).toEqual(['unconstrained']);
     expect(f.otherChecks[0]).toMatchObject({ note: 'always true' });
   });
 
-  it('I2: inputs and outputs read only on a right-hand side or in a condition get a row', () => {
+  it('inputs and outputs read only on a right-hand side or in a condition get a row', () => {
     const f = summarise(`function f() {
       if (tx.outputs[3].value > 10) { require(tx.outputs[0].value == tx.inputs[2].value); }
     }`);
@@ -252,7 +252,7 @@ describe('I1-I5: classification details', () => {
     expect(output(f, '3').read).toEqual(['value']);
   });
 
-  it('I3: a field read by a check that was not analysed shows as not analysed', () => {
+  it('a field read by a check that was not analysed shows as not analysed', () => {
     const f = summarise(`function f(int n) {
       int s = 0;
       for (int i = 0; i < n; i = i + 1) { s = s + i; require(tx.outputs[0].value == s); }
@@ -261,12 +261,12 @@ describe('I1-I5: classification details', () => {
     expect(statusOf(output(f, '0'), 'value')).toEqual(['notAnalysed']);
   });
 
-  it('I4: true || X does not hide X when X can fail', () => {
+  it('true || X does not hide X when X can fail', () => {
     const f = summarise(`function f() { require(true || tx.outputs[0].nftCommitment.split(4)[0] == 0x00000000); }`);
     expect(f.relations).toHaveLength(1);
   });
 
-  it('I5: names an index built from more nested conditions than are split into cases', () => {
+  it('names an index built from more nested conditions than are split into cases', () => {
     const steps = ['a', 'b', 'c', 'd', 'e'].map((x) => `if (${x}) { k = k + 1; }`).join(' ');
     const f = summarise(`function f(bool a, bool b, bool c, bool d, bool e) {
       int k = 0; ${steps}
@@ -277,7 +277,7 @@ describe('I1-I5: classification details', () => {
   });
 });
 
-describe('I6: observations', () => {
+describe('observations', () => {
   const ids = (f: FunctionSummary): string[] => f.observations.map((o) => o.id);
 
   it('raises output-shared-by-inputs for an output index chosen by an argument', () => {
@@ -322,7 +322,7 @@ describe('I6: observations', () => {
   });
 });
 
-describe('F1: loop-carried variables other than the counter are not known inside a counted loop', () => {
+describe('loop-carried variables other than the counter are not known inside a counted loop', () => {
   it('marks a check on an accumulated value as not analysed', () => {
     const f = summarise(`function f(int n) {
       int total = 0;
@@ -336,7 +336,7 @@ describe('F1: loop-carried variables other than the counter are not known inside
   });
 });
 
-describe('F2: compiler options', () => {
+describe('compiler options', () => {
   const body = `function f(bytes32 category) {
     require(tx.outputs[0].tokenCategory != category);
     require(tx.inputs[1].tokenCategory == category);
@@ -366,7 +366,7 @@ describe('F2: compiler options', () => {
   });
 });
 
-describe('F6: folding never makes a failing expression look stronger', () => {
+describe('folding never makes a failing expression look stronger', () => {
   it('does not fold an out-of-range split', () => {
     const f = summarise(`function f() { bytes data = 0x0102; require(tx.outputs[0].nftCommitment == data.split(5)[0]); }`);
     const entry = constrained(output(f, '0'), 'nftCommitment')[0] as ConstrainedEntry & { value: string };
@@ -382,7 +382,7 @@ describe('F6: folding never makes a failing expression look stronger', () => {
   });
 });
 
-describe('R2-1: nested loops', () => {
+describe('nested loops', () => {
   it('conditions a check in an inner loop on that loop running for the outer index', () => {
     const f = summarise(`function f() {
       for (int i = 0; i < tx.outputs.length; i++) { for (int j = 0; j < i; j++) { require(tx.outputs[i].value == 1000); } }
@@ -420,7 +420,7 @@ describe('R2-1: nested loops', () => {
   });
 });
 
-describe('R2-2 and R2-3: casts', () => {
+describe('casts', () => {
   const entry = (f: FunctionSummary, label: string, field: string): ConstrainedEntry =>
     constrained(output(f, label), field)[0];
 
@@ -463,7 +463,7 @@ describe('R2-2 and R2-3: casts', () => {
   });
 });
 
-describe('R2-4: no output proportional to a literal', () => {
+describe('no output proportional to a literal', () => {
   it('summarises a large output-count bound as a range', () => {
     const f = summarise(`function f() { require(tx.outputs.length <= 150000); require(tx.outputs[3].value == 1); }`);
     expect(f.unmentionedOutputs).toEqual([
@@ -532,7 +532,7 @@ describe('several checks on one field', () => {
   });
 });
 
-describe('R3-1: this.age', () => {
+describe('this.age', () => {
   const lock = (operand: string): Check =>
     summarise(`function f(int m) { require(this.age >= ${operand}); require(m >= 0); }`).timeChecks[0];
 
@@ -559,20 +559,20 @@ describe('R3-1: this.age', () => {
 const checksOnSymbolicIndices = (n: number): string =>
   Array.from({ length: n }, (_, i) => `require(tx.outputs[n * ${i + 2}].value == ${i});`).join(' ');
 
-describe('fourth review: output that could mislead', () => {
-  it('N05: a negative or over-long this.age operand always fails', () => {
+describe('summary precision and resource exhaustion', () => {
+  it('a negative or over-long this.age operand always fails', () => {
     const lock = (operand: string): Check => summarise(`function f() { require(this.age >= ${operand}); }`).timeChecks[0];
     expect(lock('-1').sequenceLock).toEqual({ kind: 'fails' });
     expect(lock('549755813888').sequenceLock).toEqual({ kind: 'fails' });
   });
 
-  it('N12: a capped list of positions says how many more there are', () => {
+  it('a capped list of positions says how many more there are', () => {
     const f = summarise(`function f(int n) { ${checksOnSymbolicIndices(15)} }`);
     expect(f.outputs[0].mayBeSameAs).toHaveLength(10);
     expect(f.outputs[0].mayBeSameAsMore).toEqual(4);
   });
 
-  it('N13: a not-analysed check reached through several call paths counts them', () => {
+  it('a not-analysed check reached through several call paths counts them', () => {
     const f = summarizeString(
       `function deep(int v) { require(tx.outputs[0].value == v); }
       function mid(int v) { deep(v); deep(v + 1); require(v > 0); }
@@ -583,7 +583,7 @@ describe('fourth review: output that could mislead', () => {
     expect(f.notAnalysed[0].occurrences).toEqual(2);
   });
 
-  it('N17: a loop does not cover the remaining outputs when its checks have conditions', () => {
+  it('a loop does not cover the remaining outputs when its checks have conditions', () => {
     const f = summarise(
       `function f(bool b) { for (int i = 0; i < tx.outputs.length; i++) {
         if (b) { require(tx.outputs[i].value == 1000); } } }`,
@@ -591,7 +591,7 @@ describe('fourth review: output that could mislead', () => {
     expect(f.furtherOutputs.kind).toEqual('unconstrained');
   });
 
-  it('R4-1: a check whose helper runs out of budget is not analysed, and the summary says so', () => {
+  it('a check whose helper runs out of budget is not analysed, and the summary says so', () => {
     const helpers = Array.from({ length: 4 }, (_, i) =>
       i === 3
         ? 'function h4(int x) returns (int) { return x + 1; }'
@@ -621,8 +621,8 @@ describe('fourth review: output that could mislead', () => {
   });
 });
 
-describe('fifth review', () => {
-  it('X17: a check in flight when the clock runs out is not recorded', () => {
+describe('clock guard, key provenance, and folding edge cases', () => {
+  it('a check in flight when the clock runs out is not recorded', () => {
     const code = `function h(int x) returns (int) { int r = x; r = r + 1; return r; }
       contract T() { function f() { require(tx.outputs[0].value == 5 && h(1) > 0); require(tx.outputs[1].value == 7); } }`;
     // reads: the deadline, the first require, then the statements of h: the clock runs out at h's second statement
@@ -642,7 +642,7 @@ describe('fifth review', () => {
     }
   });
 
-  it('X19: a key compared with a constant only under a condition is an argument', () => {
+  it('a key compared with a constant only under a condition is an argument', () => {
     const f = summarise(
       `function f(sig s, pubkey pk, bool flag) { if (flag) { require(hash160(pk) == pkh); } require(checkSig(s, pk)); }`,
       {},
@@ -651,7 +651,7 @@ describe('fifth review', () => {
     expect(f.signatures[0].keyOrigin).toEqual('argument');
   });
 
-  it('X01, X03: a division by zero and an out-of-range split are not folded', () => {
+  it('a division by zero and an out-of-range split are not folded', () => {
     const f = summarise('function f(int a) { int z = 0; require(tx.outputs[0].value == 1000 + 7 / z); }');
     expect(constrained(output(f, '0'), 'value')[0]).toMatchObject({ value: '1000 + (7 / 0)' });
     const g = summarise(`function f() { bytes d = 0x0102;
@@ -659,7 +659,7 @@ describe('fifth review', () => {
     expect(g.unreachable).toEqual([]);
   });
 
-  it('X18: a check in a loop whose bound is unknown is not analysed', () => {
+  it('a check in a loop whose bound is unknown is not analysed', () => {
     const code = `function n() returns (int) { return 3; }
       contract T() { function f() {
         for (int i = 0; i < n(); i = i + 1) { require(tx.outputs[i].value == 7); }
@@ -670,7 +670,7 @@ describe('fifth review', () => {
     expect(f.outputs.map((p) => p.index)).toEqual([{ kind: 'fixed', index: 3 }]);
   });
 
-  it('R4-1b: a branch whose condition runs out of budget counts as one control path', () => {
+  it('a branch whose condition runs out of budget counts as one control path', () => {
     const code = `function h(int x) returns (int) { int r = x; r = r + 1; r = r + 1; return r; }
       contract T() { function f(int a) {
         if (h(a) > 3) { require(tx.outputs[0].value == 1); } else { require(tx.outputs[0].value == 2); } } }`;

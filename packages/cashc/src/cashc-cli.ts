@@ -13,23 +13,14 @@ import {
 import { program, Option } from 'commander';
 import fs from 'fs';
 import path from 'path';
-import {
-  compileFile,
-  compileFileWithIR,
-  compileMast,
-  compileMastAsync,
-  compilePureLibraryFile,
-  superoptimizeArtifact,
-  superoptimizeAsm,
-  version,
-} from './index.js';
+import { compileFile, compileFileWithIR, compileMast, compilePureLibraryFile, version } from './index.js';
 import { MAX_INPUT_BYTESIZE } from './constants.js';
 
 program
   .storeOptionsAsProperties(false)
   .name('cashc')
   .version(version, '-V, --version', 'Output the version number.')
-  .argument('[source_file]', 'The source file to compile (or omit when using --superopt-asm).')
+  .argument('[source_file]', 'The source file to compile.')
   .option('-o, --output <path>', 'Specify a file to output the generated artifact.')
   .option('-h, --hex', 'Compile the contract to hex format rather than a full artifact.')
   .option('-A, --asm', 'Compile the contract to ASM format rather than a full artifact.')
@@ -44,10 +35,6 @@ program
   .option('--pure-library', 'Compile a standalone contract-less .cash library file to a pure-function library artifact.')
   .option('-m, --mast', 'Compile multi-arm contract into a May 2026 CashVM MAST artifact.')
   .option('--ir', 'Compile using the CashIR v2 SSA backend.')
-  .option('--superopt', 'Run the verified CashVM superoptimizer (cashc-opt).')
-  .option('--superopt-outline', 'Enable verified OP_DEFINE/OP_INVOKE chunk outlining (size-first track).')
-  .option('--superopt-asm <asm>', 'Superoptimize a raw CashAssembly string directly.')
-  .option('--cashproof <path>', 'Path to a cashproof-ts checkout for live Z3 verification.')
   .addOption(
     new Option('-f, --format <format>', 'Specify the format of the output.').choices(['json', 'ts']).default('json'),
   )
@@ -56,40 +43,12 @@ program
 
 const opts = program.opts();
 
-void run();
+run();
 
-async function run(): Promise<void> {
+function run(): void {
   ensure(!(opts.asm && opts.hex), 'Flags --asm and --hex cannot be used together');
   ensure(!(opts.asm || opts.hex) || !opts.output, 'Flags --asm or --hex cannot be used with --output');
   ensure(!opts.args || opts.asm || opts.hex, '--args can only be used with --asm or --hex');
-
-  const superoptOptions = {
-    cashproofPath: opts.cashproof as string | undefined,
-    allowOutlineCostOverhead: Boolean(opts.superoptOutline),
-  };
-
-  if (typeof opts.superoptAsm === 'string') {
-    try {
-      const res = await superoptimizeAsm(opts.superoptAsm, superoptOptions);
-      if (opts.hex) {
-        console.log(binToHex(res.bytecode));
-        return;
-      }
-      if (opts.opcount || opts.size) {
-        if (opts.opcount) {
-          console.log('Opcode count:', res.opsAfter);
-        }
-        if (opts.size) {
-          console.log('Bytesize:', res.bytesAfter);
-        }
-        return;
-      }
-      console.log(res.asm);
-      return;
-    } catch (e: any) {
-      abort(e.message);
-    }
-  }
 
   const positionalArgs = [...program.args];
   let exportPureMode: CompilerOptions['exportPureFunctions'];
@@ -120,17 +79,8 @@ async function run(): Promise<void> {
   try {
     if (opts.pureLibrary) {
       ensure(
-        !(
-          opts.mast ||
-          opts.ir ||
-          opts.superopt ||
-          opts.superoptOutline ||
-          opts.asm ||
-          opts.hex ||
-          opts.opcount ||
-          opts.size
-        ),
-        'Flag --pure-library cannot be combined with --mast, --ir, --superopt, --superopt-outline, --asm, --hex, --opcount, or --size',
+        !(opts.mast || opts.ir || opts.asm || opts.hex || opts.opcount || opts.size),
+        'Flag --pure-library cannot be combined with --mast, --ir, --asm, --hex, --opcount, or --size',
       );
       const libraryArtifact = compilePureLibraryFile(sourceFile, compilerOptions);
       const formattedLibrary = formatArtifact(libraryArtifact as unknown as Artifact, opts.format);
@@ -146,24 +96,16 @@ async function run(): Promise<void> {
       return;
     }
 
-    let artifact = opts.ir
+    const artifact = opts.ir
       ? compileFileWithIR(sourceFile, compilerOptions).artifact
       : compileFile(sourceFile, compilerOptions);
     const artifactSources = artifact.debug?.sources ? { ...artifact.debug.sources } : undefined;
-    const useSuperopt = Boolean(opts.superopt || opts.superoptOutline);
     if (opts.mast) {
-      const mast = useSuperopt
-        ? await compileMastAsync(artifact, {
-            ...compilerOptions,
-            ...(artifactSources ? { files: artifactSources } : {}),
-            useIr: Boolean(opts.ir),
-            superopt: superoptOptions,
-          })
-        : compileMast(artifact, {
-            ...compilerOptions,
-            ...(artifactSources ? { files: artifactSources } : {}),
-            useIr: Boolean(opts.ir),
-          });
+      const mast = compileMast(artifact, {
+        ...compilerOptions,
+        ...(artifactSources ? { files: artifactSources } : {}),
+        useIr: Boolean(opts.ir),
+      });
       if (opts.asm) {
         console.log(mast.dispatcherAsm);
         return;
@@ -188,9 +130,6 @@ async function run(): Promise<void> {
         console.log(mastJson);
       }
       return;
-    }
-    if (useSuperopt) {
-      artifact = (await superoptimizeArtifact(artifact, superoptOptions)).artifact;
     }
     const script = asmToScript(artifact.bytecode);
 

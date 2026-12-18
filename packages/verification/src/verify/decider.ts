@@ -114,7 +114,7 @@ export function makeZ3Decider(
   const allScriptIds = [...built.contractDefinitions.keys()].sort((a, b) => a - b);
   const allScriptSet = new Set<number>(allScriptIds);
 
-  // Per-chunk SMT-LIB caches: each logical unit is serialized via WASM at most ONCE across the entire run.
+  // Per-chunk SMT-LIB caches: each logical unit is serialized at most ONCE across the entire run.
   let baseChunkCache: SmtChunk | undefined;
   const getBaseChunk = (): SmtChunk => {
     baseChunkCache ??= toSmtChunk(z3, built.base);

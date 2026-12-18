@@ -1,5 +1,5 @@
-// Unified Speedrun Flagship Showcase (Tracks A + B + C):
-//   1. `#27` Structs + `CashIR` v2 (`#508`) + Seam A (`artifact.structs`) + `QF_NIA` Economic Verifier (`#528`)
+// End-to-End Integration Showcase:
+//   1. `#27` Structs + `CashIR` v2 (`#508`) + `artifact.structs` + `QF_NIA` Economic Verifier (`#528`)
 //   2. `#27` Structs + Typed Inline `asm function` (`#214`/`#157`) + `CashIR` v2 (`--ir`) + `--mast` (`#348`) Live BCH_2026_05 VM
 
 import path from 'node:path';
@@ -187,7 +187,7 @@ function encodeVaultState(tag: number, balance: bigint, nonce: bigint): Uint8Arr
   return out;
 }
 
-describe('Speedrun Unified Flagship Showcase (Tracks A + B + C)', () => {
+describe('End-to-End Integration Showcase (Structs + CashIR v2 + MAST + Verification)', () => {
   describe.skipIf(Z3_BIN === undefined)(
     '1. #27 Structs + CashIR v2 (#508) + Seam A (artifact.structs) + QF_NIA Economic Verifier (#528)',
     () => {

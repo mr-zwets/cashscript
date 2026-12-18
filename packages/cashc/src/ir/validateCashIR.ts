@@ -4,7 +4,7 @@ import {
   decodeAuthenticationInstructions,
   hexToBin,
 } from '@bitauth/libauth';
-import { asmToScript, Op, Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
+import { asmToScript, Op, OpOrData, Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
 import {
   AssignNode,
   Ast,
@@ -26,9 +26,25 @@ import AstTraversal from '../ast/AstTraversal.js';
 import { compileString, CompileStringOptions } from '../compiler.js';
 import { createMemoryResolver, resolveDependencies } from '../dependency-resolution.js';
 import { version } from '../index.js';
-import { bytesToPushOp, pushOpToBytes } from '../opt/outliner.js';
 import { parseCode } from '../parser.js';
 import { compileStringWithIR } from './compileCashIR.js';
+
+function pushOpToBytes(op: OpOrData): Uint8Array | undefined {
+  if (op instanceof Uint8Array) return op;
+  if (op === Op.OP_0) return new Uint8Array(0);
+  if (op === Op.OP_1NEGATE) return Uint8Array.of(0x81);
+  if (op >= Op.OP_1 && op <= Op.OP_16) return Uint8Array.of(op - Op.OP_1 + 1);
+  return undefined;
+}
+
+function bytesToPushOp(bytes: Uint8Array): OpOrData {
+  if (bytes.length === 0) return Op.OP_0;
+  if (bytes.length === 1) {
+    if (bytes[0] === 0x81) return Op.OP_1NEGATE;
+    if (bytes[0] >= 1 && bytes[0] <= 16) return Op.OP_1 + bytes[0] - 1;
+  }
+  return bytes;
+}
 
 export interface CashProofCostSummary {
   constantDelta?: number;

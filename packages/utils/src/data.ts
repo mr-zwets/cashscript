@@ -1,11 +1,10 @@
 import {
   bigIntToVmNumber,
-  binToHex,
   binToUtf8,
-  hexToBin,
   isHex,
   isVmNumberError,
   padMinimallyEncodedVmNumber,
+  swapEndianness,
   utf8ToBin,
   vmNumberToBigInt,
 } from '@bitauth/libauth';
@@ -143,5 +142,5 @@ export function reverseHex(hex: string): string {
     throw new Error(`Invalid hex string: '${hex}' (expected even-length hexadecimal digits)`);
   }
 
-  return binToHex(hexToBin(hex).reverse());
+  return swapEndianness(hex);
 }

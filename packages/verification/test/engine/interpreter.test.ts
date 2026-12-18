@@ -14,6 +14,7 @@ import { Op, bytesToNum, inlineFunctions, isTruthyBytes } from '../../src/engine
 import { bigNumToBytes, numToBytes } from '../../src/engine/script/value.js';
 import { buildSystem, type Artifact } from '../../src/engine/script/wholeSystem.js';
 import { getContext, newSolver, type Bool, type Z3 } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 let z3: Z3;
 beforeAll(async () => {
@@ -74,111 +75,120 @@ describe('interpreter faithfulness regressions', () => {
     expect(() => numToBytes(Infinity)).toThrow(RangeError);
   });
 
-  it('appendedCategory only pins outpoint + capability to a fresh genesis category when outpointIndex == 0', async () => {
-    const tx = declareTx(z3, 2, 2);
-    // Buggy factory: checks outputs[0].tokenCategory == inputs[0].outpointTransactionHash + 0x02 WITHOUT checking outpointIndex == 0
-    const buggy = [
-      Op.OP_0,
-      Op.OP_OUTPUTTOKENCATEGORY,
-      Op.OP_0,
-      Op.OP_OUTPOINTTXHASH,
-      Uint8Array.of(Capability.MINTING),
-      Op.OP_CAT,
-      Op.OP_EQUALVERIFY,
-      Op.OP_1,
-    ];
-    const buggyPaths = interpret(z3, tx, buggy, { activeIndex: 0, initialStack: [] });
-    expect(buggyPaths).toHaveLength(1);
-    // Sibling non-genesis input (outpointIndex == 1) CAN match declared category 1
-    const sBuggy = newSolver(z3);
-    sBuggy.add(
-      ...buggyPaths[0].constraints,
-      tx.inputs[0].outpointIndex.eq(1),
-      tx.outputs[0].category.eq(1),
-      tx.outputs[0].capability.eq(Capability.MINTING),
-    );
-    expect(await sBuggy.check()).toBe('sat');
+  it.skipIf(!Z3_BIN)(
+    'appendedCategory only pins outpoint + capability to a fresh genesis category when outpointIndex == 0',
+    async () => {
+      const tx = declareTx(z3, 2, 2);
+      // Buggy factory: checks outputs[0].tokenCategory == inputs[0].outpointTransactionHash + 0x02 WITHOUT checking outpointIndex == 0
+      const buggy = [
+        Op.OP_0,
+        Op.OP_OUTPUTTOKENCATEGORY,
+        Op.OP_0,
+        Op.OP_OUTPOINTTXHASH,
+        Uint8Array.of(Capability.MINTING),
+        Op.OP_CAT,
+        Op.OP_EQUALVERIFY,
+        Op.OP_1,
+      ];
+      const buggyPaths = interpret(z3, tx, buggy, { activeIndex: 0, initialStack: [] });
+      expect(buggyPaths).toHaveLength(1);
+      // Sibling non-genesis input (outpointIndex == 1) CAN match declared category 1
+      const sBuggy = newSolver(z3);
+      sBuggy.add(
+        ...buggyPaths[0].constraints,
+        tx.inputs[0].outpointIndex.eq(1),
+        tx.outputs[0].category.eq(1),
+        tx.outputs[0].capability.eq(Capability.MINTING),
+      );
+      expect(await sBuggy.check()).toBe('sat');
 
-    // Correct factory: also enforces inputs[0].outpointIndex == 0 -> cannot equal declared category 1 (outpointTx >= 0)
-    const fixed = [Op.OP_0, Op.OP_OUTPOINTINDEX, Op.OP_0, Op.OP_NUMEQUALVERIFY, ...buggy];
-    const fixedPaths = interpret(z3, tx, fixed, { activeIndex: 0, initialStack: [] });
-    expect(fixedPaths).toHaveLength(1);
-    const sFixed = newSolver(z3);
-    sFixed.add(
-      ...fixedPaths[0].constraints,
-      tx.inputs[0].outpointTx.ge(0),
-      tx.outputs[0].category.eq(1),
-      tx.outputs[0].capability.eq(Capability.MINTING),
-    );
-    expect(await sFixed.check()).toBe('unsat');
+      // Correct factory: also enforces inputs[0].outpointIndex == 0 -> cannot equal declared category 1 (outpointTx >= 0)
+      const fixed = [Op.OP_0, Op.OP_OUTPOINTINDEX, Op.OP_0, Op.OP_NUMEQUALVERIFY, ...buggy];
+      const fixedPaths = interpret(z3, tx, fixed, { activeIndex: 0, initialStack: [] });
+      expect(fixedPaths).toHaveLength(1);
+      const sFixed = newSolver(z3);
+      sFixed.add(
+        ...fixedPaths[0].constraints,
+        tx.inputs[0].outpointTx.ge(0),
+        tx.outputs[0].category.eq(1),
+        tx.outputs[0].capability.eq(Capability.MINTING),
+      );
+      expect(await sFixed.check()).toBe('unsat');
 
-    // split(32)[0] on an outpoint-derived category must preserve outpointGuard so outpointIndex == 1 is still sat
-    const splitBuggy = [
-      Op.OP_0,
-      Op.OP_OUTPUTTOKENCATEGORY,
-      Uint8Array.of(32),
-      Op.OP_SPLIT,
-      Op.OP_DROP,
-      Op.OP_0,
-      Op.OP_OUTPOINTTXHASH,
-      Uint8Array.of(Capability.MINTING),
-      Op.OP_CAT,
-      Uint8Array.of(32),
-      Op.OP_SPLIT,
-      Op.OP_DROP,
-      Op.OP_EQUALVERIFY,
-      Op.OP_1,
-    ];
-    const splitPaths = interpret(z3, tx, splitBuggy, { activeIndex: 0, initialStack: [] });
-    expect(splitPaths).toHaveLength(1);
-    const sSplit = newSolver(z3);
-    sSplit.add(
-      ...splitPaths[0].constraints,
-      tx.inputs[0].outpointTx.ge(0),
-      tx.inputs[0].outpointIndex.eq(1),
-      tx.outputs[0].category.eq(1),
-      tx.outputs[0].capability.eq(Capability.MINTING),
-    );
-    expect(await sSplit.check()).toBe('sat');
-  });
+      // split(32)[0] on an outpoint-derived category must preserve outpointGuard so outpointIndex == 1 is still sat
+      const splitBuggy = [
+        Op.OP_0,
+        Op.OP_OUTPUTTOKENCATEGORY,
+        Uint8Array.of(32),
+        Op.OP_SPLIT,
+        Op.OP_DROP,
+        Op.OP_0,
+        Op.OP_OUTPOINTTXHASH,
+        Uint8Array.of(Capability.MINTING),
+        Op.OP_CAT,
+        Uint8Array.of(32),
+        Op.OP_SPLIT,
+        Op.OP_DROP,
+        Op.OP_EQUALVERIFY,
+        Op.OP_1,
+      ];
+      const splitPaths = interpret(z3, tx, splitBuggy, { activeIndex: 0, initialStack: [] });
+      expect(splitPaths).toHaveLength(1);
+      const sSplit = newSolver(z3);
+      sSplit.add(
+        ...splitPaths[0].constraints,
+        tx.inputs[0].outpointTx.ge(0),
+        tx.inputs[0].outpointIndex.eq(1),
+        tx.outputs[0].category.eq(1),
+        tx.outputs[0].capability.eq(Capability.MINTING),
+      );
+      expect(await sSplit.check()).toBe('sat');
+    },
+  );
 
-  it('OP_ACTIVEBYTECODE compared with a 0x76-prefixed redeem script does not falsely contradict the contract script id', async () => {
-    const tx = declareTx(z3, 1, 1);
-    // OP_ACTIVEBYTECODE == 0x7651 (a redeem script starting with OP_DUP = 0x76)
-    const paths = interpret(z3, tx, [Op.OP_ACTIVEBYTECODE, Uint8Array.of(0x76, 0x51), Op.OP_EQUALVERIFY, Op.OP_1], {
-      activeIndex: 0,
-      initialStack: [],
-    });
-    expect(paths).toHaveLength(1);
-    const s = newSolver(z3);
-    s.add(...paths[0].constraints, tx.inputs[0].script.eq(2));
-    expect(await s.check()).toBe('sat');
-  });
+  it.skipIf(!Z3_BIN)(
+    'OP_ACTIVEBYTECODE compared with a 0x76-prefixed redeem script does not falsely contradict the contract script id',
+    async () => {
+      const tx = declareTx(z3, 1, 1);
+      // OP_ACTIVEBYTECODE == 0x7651 (a redeem script starting with OP_DUP = 0x76)
+      const paths = interpret(z3, tx, [Op.OP_ACTIVEBYTECODE, Uint8Array.of(0x76, 0x51), Op.OP_EQUALVERIFY, Op.OP_1], {
+        activeIndex: 0,
+        initialStack: [],
+      });
+      expect(paths).toHaveLength(1);
+      const s = newSolver(z3);
+      s.add(...paths[0].constraints, tx.inputs[0].script.eq(2));
+      expect(await s.check()).toBe('sat');
+    },
+  );
 
-  it('chained category append on a symbolic field does not collapse classes 4..9 into 0x01/0x02', async () => {
-    const tx = declareTx(z3, 1, 1);
-    // (inputs[0].tokenCategory + 0x01) + 0x01 != (0x + 0x01): when input 0 has no token, LHS is 0x0101 != 0x01
-    const script = [
-      Op.OP_0,
-      Op.OP_UTXOTOKENCATEGORY,
-      Uint8Array.of(Capability.MUTABLE),
-      Op.OP_CAT,
-      Uint8Array.of(Capability.MUTABLE),
-      Op.OP_CAT,
-      Uint8Array.of(),
-      Uint8Array.of(Capability.MUTABLE),
-      Op.OP_CAT,
-      Op.OP_EQUAL,
-      Op.OP_NOT,
-      Op.OP_VERIFY,
-      Op.OP_1,
-    ];
-    const paths = interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
-    expect(paths).toHaveLength(1);
-    const s = newSolver(z3);
-    s.add(...paths[0].constraints, tx.inputs[0].category.eq(0));
-    expect(await s.check()).toBe('sat');
-  });
+  it.skipIf(!Z3_BIN)(
+    'chained category append on a symbolic field does not collapse classes 4..9 into 0x01/0x02',
+    async () => {
+      const tx = declareTx(z3, 1, 1);
+      // (inputs[0].tokenCategory + 0x01) + 0x01 != (0x + 0x01): when input 0 has no token, LHS is 0x0101 != 0x01
+      const script = [
+        Op.OP_0,
+        Op.OP_UTXOTOKENCATEGORY,
+        Uint8Array.of(Capability.MUTABLE),
+        Op.OP_CAT,
+        Uint8Array.of(Capability.MUTABLE),
+        Op.OP_CAT,
+        Uint8Array.of(),
+        Uint8Array.of(Capability.MUTABLE),
+        Op.OP_CAT,
+        Op.OP_EQUAL,
+        Op.OP_NOT,
+        Op.OP_VERIFY,
+        Op.OP_1,
+      ];
+      const paths = interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
+      expect(paths).toHaveLength(1);
+      const s = newSolver(z3);
+      s.add(...paths[0].constraints, tx.inputs[0].category.eq(0));
+      expect(await s.check()).toBe('sat');
+    },
+  );
 
   it('rejects multiple OP_ELSE in one OP_IF block so unsupported control flow degrades to havoc', () => {
     const tx = declareTx(z3, 1, 1);
@@ -195,19 +205,22 @@ describe('constraint-only branch merging', () => {
   const either = (paths: { constraints: Bool[] }[]): Bool => z3.Or(...paths.map((p) => z3.And(...p.constraints)));
 
   [Op.OP_IF, Op.OP_NOTIF].forEach((ifOp) => {
-    it(`${ifOp === Op.OP_IF ? 'OP_IF' : 'OP_NOTIF'}: one path, equivalent to the fork an empty else forces`, () => {
-      const tx = declareTx(z3, 1, 3);
-      const run = (script: (number | Uint8Array)[]): Path[] =>
-        interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
-      const merged = run([...cond, ifOp, ...body, Op.OP_ENDIF, Op.OP_1]);
-      // An empty OP_ELSE runs the same in the VM but is not merged, so it is the fork
-      const forked = run([...cond, ifOp, ...body, Op.OP_ELSE, Op.OP_ENDIF, Op.OP_1]);
-      expect(merged).toHaveLength(1);
-      expect(forked).toHaveLength(2);
-      const s = new z3.Solver();
-      s.add(z3.Not(z3.Eq(either(merged), either(forked))));
-      return s.check().then((r) => expect(r).toBe('unsat'));
-    });
+    it.skipIf(!Z3_BIN)(
+      `${ifOp === Op.OP_IF ? 'OP_IF' : 'OP_NOTIF'}: one path, equivalent to the fork an empty else forces`,
+      () => {
+        const tx = declareTx(z3, 1, 3);
+        const run = (script: (number | Uint8Array)[]): Path[] =>
+          interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
+        const merged = run([...cond, ifOp, ...body, Op.OP_ENDIF, Op.OP_1]);
+        // An empty OP_ELSE runs the same in the VM but is not merged, so it is the fork
+        const forked = run([...cond, ifOp, ...body, Op.OP_ELSE, Op.OP_ENDIF, Op.OP_1]);
+        expect(merged).toHaveLength(1);
+        expect(forked).toHaveLength(2);
+        const s = new z3.Solver();
+        s.add(z3.Not(z3.Eq(either(merged), either(forked))));
+        return s.check().then((r) => expect(r).toBe('unsat'));
+      },
+    );
   });
 
   it('a body that leaves the stack changed, or a condition kept for later, still forks', () => {
@@ -217,7 +230,7 @@ describe('constraint-only branch merging', () => {
     expect(run([...cond, Op.OP_DUP, Op.OP_IF, ...body, Op.OP_ENDIF, Op.OP_DROP, Op.OP_1])).toHaveLength(2);
   });
 
-  it('a body the probe finds infeasible forks, and the taken branch is pruned as before', () => {
+  it.skipIf(!Z3_BIN)('a body the probe finds infeasible forks, and the taken branch is pruned as before', () => {
     const tx = declareTx(z3, 1, 3);
     const run = (script: (number | Uint8Array)[]): Path[] => interpret(z3, tx, script, { activeIndex: 0, initialStack: [] });
     // A concrete-false require, and a read of output 3 past the capacity of 3: only the untaken branch is left
@@ -333,8 +346,10 @@ describe('inlineFunctions', () => {
 });
 
 describe('bounded symbolic-index case-splitting', () => {
-  it('forks over valid input and output slots for symbolic parameters i and j with exact guards', async () => {
-    const artifact = compileString(`
+  it.skipIf(!Z3_BIN)(
+    'forks over valid input and output slots for symbolic parameters i and j with exact guards',
+    async () => {
+      const artifact = compileString(`
       contract SymIdx(bytes32 cat, bytes targetLock) {
         function spend(int i, int j) {
           require(tx.inputs[i].tokenCategory == cat);
@@ -342,73 +357,74 @@ describe('bounded symbolic-index case-splitting', () => {
         }
       }
     `) as Artifact;
-    const built = buildSystem(z3, {
-      nInputs: 2,
-      nOutputs: 3,
-      categories: [1],
-      contracts: [
-        {
-          name: 'SymIdx',
-          scriptId: 2,
-          artifact,
-          seeds: [seedCategory(1), seedScript(3)],
-          abiIndices: [0],
-        },
-      ],
-      trackReads: true,
-    });
-    expect(built.sites).toHaveLength(2);
-    expect(built.sites.every((site) => site.havoc === undefined)).toBe(true);
-    // 2 inputs x 3 outputs = 6 paths at each site
-    expect(built.sites[0].paths).toBe(6);
-    expect([...built.sites[0].readLits.keys()].sort((a, b) => a - b)).toEqual([0, 1]);
+      const built = buildSystem(z3, {
+        nInputs: 2,
+        nOutputs: 3,
+        categories: [1],
+        contracts: [
+          {
+            name: 'SymIdx',
+            scriptId: 2,
+            artifact,
+            seeds: [seedCategory(1), seedScript(3)],
+            abiIndices: [0],
+          },
+        ],
+        trackReads: true,
+      });
+      expect(built.sites).toHaveLength(2);
+      expect(built.sites.every((site) => site.havoc === undefined)).toBe(true);
+      // 2 inputs x 3 outputs = 6 paths at each site
+      expect(built.sites[0].paths).toBe(6);
+      expect([...built.sites[0].readLits.keys()].sort((a, b) => a - b)).toEqual([0, 1]);
 
-    // Check Z3 semantics on site 0: with i == 1 and j == 2, input 1 must be present & hold cat 1,
-    // and output 2 must be present & carry script 3.
-    const argI = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.i`);
-    const argJ = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.j`);
-    const satSolver = newSolver(z3);
-    satSolver.add(
-      ...built.base,
-      ...built.definitions,
-      ...built.implications,
-      built.tx.inputs[0].present,
-      built.tx.inputs[0].script.eq(2),
-      argI.eq(1),
-      argJ.eq(2),
-      built.tx.inputs[1].category.eq(1),
-      built.tx.outputs[2].script.eq(3),
-    );
-    expect(await satSolver.check()).toBe('sat');
+      // Check Z3 semantics on site 0: with i == 1 and j == 2, input 1 must be present & hold cat 1,
+      // and output 2 must be present & carry script 3.
+      const argI = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.i`);
+      const argJ = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.j`);
+      const satSolver = newSolver(z3);
+      satSolver.add(
+        ...built.base,
+        ...built.definitions,
+        ...built.implications,
+        built.tx.inputs[0].present,
+        built.tx.inputs[0].script.eq(2),
+        argI.eq(1),
+        argJ.eq(2),
+        built.tx.inputs[1].category.eq(1),
+        built.tx.outputs[2].script.eq(3),
+      );
+      expect(await satSolver.check()).toBe('sat');
 
-    // Wrong category on input 1 while i == 1 must be unsat
-    const unsatCat = newSolver(z3);
-    unsatCat.add(
-      ...built.base,
-      ...built.definitions,
-      ...built.implications,
-      built.tx.inputs[0].present,
-      built.tx.inputs[0].script.eq(2),
-      argI.eq(1),
-      argJ.eq(2),
-      built.tx.inputs[1].category.neq(1),
-    );
-    expect(await unsatCat.check()).toBe('unsat');
+      // Wrong category on input 1 while i == 1 must be unsat
+      const unsatCat = newSolver(z3);
+      unsatCat.add(
+        ...built.base,
+        ...built.definitions,
+        ...built.implications,
+        built.tx.inputs[0].present,
+        built.tx.inputs[0].script.eq(2),
+        argI.eq(1),
+        argJ.eq(2),
+        built.tx.inputs[1].category.neq(1),
+      );
+      expect(await unsatCat.check()).toBe('unsat');
 
-    // Absent output 2 while j == 2 must be unsat (slot[k].present guard)
-    const unsatAbsent = newSolver(z3);
-    unsatAbsent.add(
-      ...built.base,
-      ...built.definitions,
-      ...built.implications,
-      built.tx.inputs[0].present,
-      built.tx.inputs[0].script.eq(2),
-      argI.eq(1),
-      argJ.eq(2),
-      z3.Not(built.tx.outputs[2].present),
-    );
-    expect(await unsatAbsent.check()).toBe('unsat');
-  });
+      // Absent output 2 while j == 2 must be unsat (slot[k].present guard)
+      const unsatAbsent = newSolver(z3);
+      unsatAbsent.add(
+        ...built.base,
+        ...built.definitions,
+        ...built.implications,
+        built.tx.inputs[0].present,
+        built.tx.inputs[0].script.eq(2),
+        argI.eq(1),
+        argJ.eq(2),
+        z3.Not(built.tx.outputs[2].present),
+      );
+      expect(await unsatAbsent.check()).toBe('unsat');
+    },
+  );
 
   it('correlates repeated reads of the same symbolic index and linear offsets (i and i + 1) without quadratic blowup', () => {
     const artifact = compileString(`
@@ -455,7 +471,7 @@ describe('bounded symbolic-index case-splitting', () => {
     ).toThrow(/path explosion/);
   });
 
-  it('correlates opaque int constructor arguments across input and output offsets (count + 1)', async () => {
+  it.skipIf(!Z3_BIN)('correlates opaque int constructor arguments across input and output offsets (count + 1)', async () => {
     const artifact = compileString(`
       contract Counted(int count) {
         function spend() {

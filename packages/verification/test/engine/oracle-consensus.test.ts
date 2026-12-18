@@ -11,6 +11,7 @@ import {
   type ConcreteUtxo,
 } from '../../src/engine/oracle/concrete.js';
 import { getContext, newSolver, type Bool, type Z3, type Z3Solver } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 /**
  * Differential test of the hand-written CashTokens tally (src/engine/consensus.ts) against libauth's
@@ -48,7 +49,7 @@ const slot = (u: ConcreteUtxo): string =>
 const describeTx = (ctx: ConcreteTx): string =>
   `inputs:  ${ctx.inputs.map(slot).join(' | ')}\noutputs: ${ctx.outputs.map(slot).join(' | ')}`;
 
-describe('consensus tally vs libauth token validation (differential oracle)', () => {
+describe.skipIf(!Z3_BIN)('consensus tally vs libauth token validation (differential oracle)', () => {
   it('whatever libauth accepts, the model admits (soundness)', async () => {
     const stats = { accept: 0, reject: 0, rejectAdmitted: 0 };
     const unsound: string[] = [];

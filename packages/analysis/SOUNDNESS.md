@@ -52,16 +52,16 @@ unknown carries (`unknownPart` in classify.ts). Covered by M16, M19, M20, R4-1g,
 | Branch joins | the same value on both sides | `ite` |
 | Loops | unrolled while the condition folds to a constant (up to the unroll limit); a counted loop evaluated once with a symbolic counter | every variable the loop changes is unknown |
 
-A folded value is never stronger than the VM: anything the VM would fail on is not folded. Covered by soundness
-"F6", "I4", M30, M31, M37, M41.
+A folded value is never stronger than the VM: anything the VM would fail on is not folded. Covered by the folding
+regression tests in `test/soundness.test.ts` and the folding mutants.
 
 ## When a check is unreachable
 
 Only when (a) a branch condition folds to a constant (computed from constants, or by an `&&`/`||` whose constant
-operand decides it and whose other operand cannot fail, before the budget ran out: E3, E7, T1, R4-1f), (b)
+operand decides it and whose other operand cannot fail, before the budget ran out), (b)
 the conditions of a fact contain a condition and its negation, or a condition folding to false (compared by
-canonical key), or (c) a loop whose condition folds to false runs zero times. Covered by soundness "B3" and the
-budget scan (no check is unreachable at a lower budget that is reachable at the full one), R4-1g.
+canonical key), or (c) a loop whose condition folds to false runs zero times. Covered by the canonical-key tests in
+`test/soundness.test.ts` and the budget scan (no check is unreachable at a lower budget that is reachable at the full one).
 
 ## How conditions attach to facts
 
@@ -80,7 +80,7 @@ one condition and its exact negation. Covered by M01, M05, M08, M10, M13, M14, M
 | Claim | Asserts |
 |---|---|
 | `constant`, `expression`, `functionArgument` (`==`) | the field (or its projection) equals the value, evaluated on the same transaction |
-| `copiedFromInput` | the field equals the same field of input `copiedFrom`, bare on both sides (M28, R2-3) |
+| `copiedFromInput` | the field equals the same field of input `copiedFrom`, bare on both sides |
 | `inequality`, `exclusion` | the comparison holds |
 | `oneOf` | the field equals one of the values (M24) |
 | `within(x, a, b)` | `a <= x` and `x < b` (M31) |
@@ -121,9 +121,9 @@ The work budget (statements and checks), the call-depth limit, the unroll limit,
 wall-clock guard. Facts recorded before the budget ran out stand: they were evaluated in full. From the moment it runs
 out, no statement is executed, no check is recorded (including the one being evaluated), every helper returns an
 unknown, no branch condition is folded or used, and the function's `budgetExceeded` is true. The wall-clock guard is
-the same event (soundness "X17", the clock scan, X11, X17). The other limits produce unknowns at the point they apply;
-an unknown loop bound makes the checks in that loop not analysed (soundness "X18", X18). Covered by
-`test/limits.test.ts`, soundness "R4-1", the budget, clock and limit scans, and the R4-1 mutants.
+the same event (see `test/soundness.test.ts` and the clock scan). The other limits produce unknowns at the point they apply;
+an unknown loop bound makes the checks in that loop not analysed. Covered by
+`test/limits.test.ts`, `test/soundness.test.ts`, the budget, clock and limit scans, and the budget mutants.
 
 ## Known gaps
 

@@ -1,4 +1,10 @@
-import { binToHex, hexToBin, sha256 } from '@bitauth/libauth';
+import {
+  authenticationInstructionsAreMalformed,
+  binToHex,
+  decodeAuthenticationInstructions,
+  hexToBin,
+  sha256,
+} from '@bitauth/libauth';
 import {
   AbiFunction,
   AbiInput,
@@ -10,15 +16,13 @@ import {
   calculateBytesize,
   encodeInt,
   Op,
+  OpOrData,
   Script,
   scriptToAsm,
   scriptToBytecode,
 } from '@cashscript/utils';
 import { compileString, type CompileStringOptions } from '../compiler.js';
 import { compileStringWithIR } from '../ir/compileCashIR.js';
-import { collectAllDefinedIdHexes } from '../opt/outliner.js';
-import { superoptimizeScript } from '../opt/superopt.js';
-import type { CachedProofEntry, SuperoptOptions } from '../opt/types.js';
 import { parseCode } from '../parser.js';
 
 export interface MastLeaf {
@@ -75,14 +79,6 @@ export interface CompileMastOptions extends CompileStringOptions {
    * intentionally sign against the leaf bytecode.
    */
   allowLeafSighash?: boolean;
-}
-
-export interface CompileMastAsyncOptions extends CompileMastOptions {
-  /**
-   * Optional `cashc-opt` superoptimizer options applied to each compiled MAST leaf
-   * BEFORE computing leaf hashes, Merkle root, inclusion proofs, and `mastFunctionId`.
-   */
-  superopt?: SuperoptOptions;
 }
 
 interface RawMastLeaf {
@@ -185,6 +181,37 @@ function compileRawMastLeaves(artifact: Artifact, options: CompileMastOptions): 
   return rawLeaves;
 }
 
+function pushOpToBytes(op: OpOrData): Uint8Array | undefined {
+  if (op instanceof Uint8Array) return op;
+  if (op === Op.OP_0) return new Uint8Array(0);
+  if (op === Op.OP_1NEGATE) return Uint8Array.of(0x81);
+  if (op >= Op.OP_1 && op <= Op.OP_16) return Uint8Array.of(op - Op.OP_1 + 1);
+  return undefined;
+}
+
+function collectAllDefinedIdHexes(script: Script): Set<string> {
+  const used = new Set<string>();
+  const walk = (s: Script): void => {
+    for (let i = 2; i < s.length; i += 1) {
+      if (s[i] === Op.OP_DEFINE) {
+        const idBytes = pushOpToBytes(s[i - 1]);
+        if (idBytes !== undefined) {
+          used.add(binToHex(idBytes));
+        }
+        const bodyBytes = pushOpToBytes(s[i - 2]);
+        if (bodyBytes !== undefined) {
+          const decoded = decodeAuthenticationInstructions(bodyBytes);
+          if (!authenticationInstructionsAreMalformed(decoded)) {
+            walk(bytecodeToScript(bodyBytes));
+          }
+        }
+      }
+    }
+  };
+  walk(script);
+  return used;
+}
+
 function pickFreshMastFunctionId(rawLeaves: RawMastLeaf[]): number {
   const usedIds = new Set<string>();
   for (const leaf of rawLeaves) {
@@ -205,7 +232,6 @@ function finalizeMastArtifact(artifact: Artifact, rawLeaves: RawMastLeaf[]): Mas
   const traditionalBytesize = calculateBytesize(asmToScript(artifact.bytecode));
 
   // Pick a function ID for the MAST leaf that never collides with any OP_DEFINE ID inside any leaf
-  // (including functions introduced by `--superopt-outline`)
   const mastFunctionId = pickFreshMastFunctionId(rawLeaves);
 
   // Build canonical binary SHA-256 Merkle tree over leaf bytecodes
@@ -258,38 +284,11 @@ export function compileMast(artifact: Artifact, options: CompileMastOptions = {}
 }
 
 /**
- * Async MAST compilation entry point that optionally runs `cashc-opt` (`options.superopt`) on each
- * compiled leaf BEFORE computing leaf hashes, Merkle root, inclusion proofs, and `mastFunctionId`.
- */
-export async function compileMastAsync(artifact: Artifact, options: CompileMastAsyncOptions = {}): Promise<MastArtifact> {
-  const rawLeaves = compileRawMastLeaves(artifact, options);
-  if (options.superopt) {
-    const sharedCache = options.superopt.rewriteCache ?? new Map<string, CachedProofEntry>();
-    const leafSuperoptOpts: SuperoptOptions = { ...options.superopt, rewriteCache: sharedCache };
-    for (const leaf of rawLeaves) {
-      const optRes = await superoptimizeScript(leaf.script, leafSuperoptOpts);
-      leaf.script = optRes.script;
-      leaf.bytecode = optRes.bytecode;
-    }
-  }
-  return finalizeMastArtifact(artifact, rawLeaves);
-}
-
-/**
  * Convenience entry point: compile CashScript source directly to a `MastArtifact`.
  */
 export function compileMastString(code: string, options: CompileMastOptions = {}): MastArtifact {
   const artifact = options.useIr ? compileStringWithIR(code, options).artifact : compileString(code, options);
   return compileMast(artifact, { ...options, source: code });
-}
-
-/**
- * Convenience async entry point: compile CashScript source directly to a `MastArtifact`,
- * optionally superoptimizing each leaf via `options.superopt`.
- */
-export async function compileMastStringAsync(code: string, options: CompileMastAsyncOptions = {}): Promise<MastArtifact> {
-  const artifact = options.useIr ? compileStringWithIR(code, options).artifact : compileString(code, options);
-  return compileMastAsync(artifact, { ...options, source: code });
 }
 
 /**

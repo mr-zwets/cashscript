@@ -61,10 +61,15 @@ describe.skipIf(!ENABLED)('corpus (VM ground truth)', () => {
         Object.fromEntries((item.result?.properties ?? []).map((property) => [property.id, property.status])),
       ]),
     );
-    if (process.env.UPDATE_EXPECTED === '1' || !fs.existsSync(EXPECTED)) {
+    if (process.env.UPDATE_EXPECTED === '1') {
       const previous = fs.existsSync(EXPECTED) ? JSON.parse(fs.readFileSync(EXPECTED, 'utf8')) : {};
       fs.writeFileSync(EXPECTED, `${JSON.stringify({ ...previous, ...actual }, null, 1)}\n`);
       return;
+    }
+    if (!fs.existsSync(EXPECTED)) {
+      throw new Error(
+        `Missing expected corpus baseline at ${EXPECTED}. Re-run with UPDATE_EXPECTED=1 to generate or update it.`,
+      );
     }
     const expected = JSON.parse(fs.readFileSync(EXPECTED, 'utf8')) as Record<string, unknown>;
     for (const [folder, statuses] of Object.entries(actual))

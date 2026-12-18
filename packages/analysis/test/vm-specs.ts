@@ -42,7 +42,7 @@ const chain = (n: number): string =>
 const contract = (body: string, params = ''): string => `contract T(${params}) { ${body} }`;
 const withHelpers = (helpers: string, body: string): string => `${helpers}\n${contract(body)}`;
 
-// A tree of helpers, each branching three ways into the next (as in the fourth review's R4-1)
+// A tree of helpers, each branching three ways into the next (budget exhaustion stress case)
 const helperTree = (depth: number): string =>
   Array.from({ length: depth }, (_, i) => {
     const k = i + 1;
@@ -73,7 +73,7 @@ const AGE_OPERANDS: Array<[operand: string, value: bigint]> = [
 ];
 const acceptedSequence = (n: bigint): number => (n & (1n << 31n) ? 0 : Number((n & (1n << 22n)) | (n & 0xffffn)));
 
-// The fifth review's shorthand: out[ in[ AI OL IL for the transaction fields
+// Shorthand aliases: out[ in[ AI OL IL for the transaction fields
 const X = (s: string): string =>
   s
     .replace(/\bout\[/g, 'tx.outputs[')
@@ -97,7 +97,7 @@ function deep3(int i) returns (int) { int r = i; r = r + 1; return r; }
 function chk(int i, int v) { int w = v; w = w + 0; require(tx.outputs[i].value == w); }`;
 
 export const specs: Spec[] = [
-  // ---- shapes of the earlier review
+  // ---- baseline soundness shapes
   {
     name: 'basic',
     src: contract(
@@ -541,10 +541,10 @@ export const specs: Spec[] = [
     outputs: [o(1000n)],
   },
 
-  // ---- shapes that made the summary claim too much before the fixes (the earlier review's seeded bugs)
+  // ---- regression shapes that previously caused over-claiming
   {
     name: 'forBodyInc',
-    seeded: 'B1: the body also increments the counter',
+    seeded: 'the body also increments the counter',
     src: contract(
       `function f() { for (int i = 0; i < tx.outputs.length; i = i + 1) { require(tx.outputs[i].value == 1000); i = i + 1;
         } require(tx.outputs.length > 0); }`,
@@ -555,7 +555,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'loopFixed',
-    seeded: 'B2: fixed-index checks inside a loop that runs zero times',
+    seeded: 'fixed-index checks inside a loop that runs zero times',
     src: contract(
       `function f(int n) { for (int i = 0; i < n; i = i + 1) { require(tx.outputs[0].value == 1000);
         require(tx.outputs.length == 1); require(this.activeInputIndex == 0); } require(n >= 0); }`,
@@ -567,7 +567,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'keyCollide2',
-    seeded: 'B3: conditions compared by shortened text',
+    seeded: 'conditions compared by shortened text',
     src: contract(
       `function f() { if (tx.inputs[0].nftCommitment == 0x${L1}) { require(tx.outputs[0].value == 1000); }
         if (tx.inputs[0].nftCommitment != 0x${L2}) { require(tx.outputs[0].value == 1000); }
@@ -579,7 +579,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'paramA',
-    seeded: 'B5: an argument named A read as the active input index',
+    seeded: 'an argument named A read as the active input index',
     src: contract(
       `function f(int A) { require(tx.outputs[A].value == 1000);
         require(tx.outputs[this.activeInputIndex].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode); }`,
@@ -593,7 +593,7 @@ export const specs: Spec[] = [
   // ---- shapes of the other findings
   {
     name: 'keyCollide',
-    seeded: 'B3: a branch value merged by shortened text',
+    seeded: 'a branch value merged by shortened text',
     src: contract(
       `function f(bool flag) { bytes32 expected = 0x${L1}; if (flag) { expected = 0x${L2}; }
         require(tx.outputs[0].nftCommitment == expected); }`,
@@ -606,7 +606,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'loopOtherIndex',
-    seeded: 'F1: a loop-carried index other than the counter',
+    seeded: 'a loop-carried index other than the counter',
     src: contract(
       `function f(int n) { int j = 1; for (int i = 0; i < n; i = i + 1) { require(tx.outputs[j].value == 1000); j = j + 1;
         } require(n >= 0); }`,
@@ -618,7 +618,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'loopStep2',
-    seeded: 'B1: a step other than +1',
+    seeded: 'a step other than +1',
     src: contract(
       'function f() { for (int i = 0; i < tx.outputs.length; i = i + 2) { require(tx.outputs[i].value == 1000); } }',
     ),
@@ -629,7 +629,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'loopCovered',
-    seeded: 'B6: a loop over fewer outputs than the bound',
+    seeded: 'a loop over fewer outputs than the bound',
     src: contract(
       `function f(int n) { require(tx.outputs.length <= 3); for (int i = 0; i < n; i = i + 1) {
         require(tx.outputs[i].value == 1000); } }`,
@@ -642,7 +642,7 @@ export const specs: Spec[] = [
   {
     name: 'depth12',
     scan: true,
-    seeded: 'D1: helpers nested deeper than 10',
+    seeded: 'helpers nested deeper than 10',
     src: `${chain(12)} ${contract('function f() { h1(1000); require(tx.outputs.length == 1); }')}`,
     fn: 'f',
     inputs: [S],
@@ -650,7 +650,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'countNe',
-    seeded: 'D4: a count check not folded into a bound',
+    seeded: 'a count check not folded into a bound',
     src: contract('function f() { require(tx.outputs.length != 2); require(tx.outputs[0].value == 1000); }'),
     fn: 'f',
     inputs: [S],
@@ -659,7 +659,7 @@ export const specs: Spec[] = [
   {
     name: 'doWhileHelper',
     scan: true,
-    seeded: 'D2: a helper in a do-while condition',
+    seeded: 'a helper in a do-while condition',
     src: withHelpers(
       'function chk(int i) returns (bool) { require(tx.outputs[0].value == 1000); return i < 3; }',
       'function f() { int i = 0; do { i = i + 1; } while (chk(i)); require(i > 0); }',
@@ -671,7 +671,7 @@ export const specs: Spec[] = [
   {
     name: 'forUpdateHelper',
     scan: true,
-    seeded: 'D3: a helper in a for-update',
+    seeded: 'a helper in a for-update',
     src: withHelpers(
       'function bump(int i) returns (int) { require(tx.outputs[0].value == 1000); return i + 1; }',
       'function f() { int s = 0; for (int i = 0; i < 2; i = bump(i)) { s = s + i; } require(s >= 0); }',
@@ -682,7 +682,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'lengthOfPart',
-    seeded: 'B4: the length of a split part',
+    seeded: 'the length of a split part',
     src: contract('function f() { require(tx.outputs[0].nftCommitment.split(1)[1].length == 2); }'),
     fn: 'f',
     inputs: [selfToken()],
@@ -690,7 +690,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'selfComparison',
-    seeded: 'I1: a value compared with itself',
+    seeded: 'a value compared with itself',
     src: contract(
       'function f() { require(tx.outputs[0].value == tx.outputs[0].value); require(tx.outputs[1].value == 1000); }',
     ),
@@ -700,7 +700,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'trueOr',
-    seeded: 'I4: true || X',
+    seeded: 'true || X',
     src: contract('function f() { require(true || tx.outputs[0].value == 5); require(tx.outputs[1].value == 1000); }'),
     fn: 'f',
     inputs: [S],
@@ -708,7 +708,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'accumulator',
-    seeded: 'F1: an accumulator inside a counted loop',
+    seeded: 'an accumulator inside a counted loop',
     src: contract(
       `function f() { int total = 0; for (int i = 0; i < tx.outputs.length; i = i + 1) {
         total = total + tx.outputs[i].value; require(tx.outputs[i].value == 1000); }
@@ -847,10 +847,10 @@ export const specs: Spec[] = [
     inputs: [S, { from: alice, token: nft('01') }],
     outputs: [o(1000n)],
   },
-  // ---- second review: nested loops with dependent bounds (R2-1)
+  // ---- nested loops with dependent bounds
   {
     name: 'nestedInnerBound',
-    seeded: 'R2-1: a check in an inner loop that does not run for every outer index',
+    seeded: 'a check in an inner loop that does not run for every outer index',
     src: contract(
       `function f() { for (int i = 0; i < tx.outputs.length; i++) { for (int j = 0; j < i; j++) {
         require(tx.outputs[i].value == 1000); } } }`,
@@ -861,7 +861,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'nestedInnerFrom',
-    seeded: 'R2-1: an inner loop starting at the outer counter',
+    seeded: 'an inner loop starting at the outer counter',
     src: contract(
       `function f(int n) { for (int i = 0; i < n; i++) { for (int j = i; j < tx.outputs.length; j++) {
         require(tx.outputs[j].tokenCategory == 0x); } } require(tx.outputs.length <= 3); }`,
@@ -884,10 +884,10 @@ export const specs: Spec[] = [
     outputs: [o(1000n), o(1000n)],
     variants: [{ args: [0n], inputs: [S, tokenSource], outputs: [o(5000n), o(1000n, bob, nft('aa'))] }],
   },
-  // ---- second review: casts (R2-2, R2-3)
+  // ---- casts
   {
     name: 'castBool',
-    seeded: 'R2-2: bool() of a field read as the field',
+    seeded: 'bool() of a field read as the field',
     src: contract('function f() { require(bool(tx.outputs[0].tokenAmount) == true); }'),
     fn: 'f',
     inputs: [{ self: true, token: ft(10n) }],
@@ -895,7 +895,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'castInt',
-    seeded: 'R2-2: int() of a commitment read as the commitment',
+    seeded: 'int() of a commitment read as the commitment',
     src: contract(
       'function f() { require(int(tx.outputs[0].nftCommitment) == 5); require(int(bool(tx.outputs[1].value)) == 1); }',
     ),
@@ -905,7 +905,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'castCopy',
-    seeded: 'R2-3: copiedFromInput through a many-to-one cast',
+    seeded: 'copiedFromInput through a many-to-one cast',
     src: contract(
       `function f() { require(int(tx.outputs[0].nftCommitment) == int(tx.inputs[0].nftCommitment));
         require(tx.outputs[1].nftCommitment == bytes(int(tx.inputs[0].nftCommitment))); }`,
@@ -932,7 +932,7 @@ export const specs: Spec[] = [
     inputs: [selfToken('', 'minting', 50n)],
     outputs: [o(1000n), o(2000n), o(1000n, bob, nft('0701', 'mutable')), o(1000n, bob, { ...nft('05'), amount: 50n })],
   },
-  // ---- second review: one output under two index expressions
+  // ---- one output under two index expressions
   {
     name: 'dupRows',
     src: contract(
@@ -957,7 +957,7 @@ export const specs: Spec[] = [
     outputs: [o(1000n), o(1000n)],
     variants: [{ inputs: [tokenSource, S], outputs: [o(1000n), o(1000n)] }],
   },
-  // ---- second review: a large count bound (R2-4)
+  // ---- a large count bound
   {
     name: 'largeBound',
     src: contract('function f() { require(tx.outputs.length <= 150000); require(tx.outputs[1].value == 1000); }'),
@@ -1015,10 +1015,10 @@ export const specs: Spec[] = [
     inputs: [S, tokenSource],
     outputs: [o(1000n), o(2000n, bob, nft('aa'))],
   },
-  // ---- third review: shapes the mutation run showed untested
+  // ---- mutation-coverage shapes
   {
     name: 'conditionalTimeAndSignature',
-    seeded: 'M22: conditions of time and signature checks',
+    seeded: 'conditions of time and signature checks',
     src: contract(
       `function f(sig s, bool b) { if (b) { require(tx.time >= 100); require(checkSig(s, owner)); }
         require(tx.outputs[0].value == 1000); }`,
@@ -1049,7 +1049,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'oneOfEveryAlternative',
-    seeded: 'M24: one-of with an alternative dropped',
+    seeded: 'one-of with an alternative dropped',
     src: contract(
       `function f() { require(tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(a) ||
         tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(b) ||
@@ -1067,7 +1067,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'countBoundaries',
-    seeded: 'M25: a strict count bound read as non-strict',
+    seeded: 'a strict count bound read as non-strict',
     src: contract(
       `function f() { require(tx.outputs.length < 3); require(tx.inputs.length < 3);
         require(tx.outputs[0].value == 1000); }`,
@@ -1079,7 +1079,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'conditionalRelation',
-    seeded: 'M27: a relation under a condition',
+    seeded: 'a relation under a condition',
     src: contract(
       `function f(bool b) { if (b) { require(tx.outputs[0].value + tx.outputs[1].value == tx.inputs[0].value - 1000); }
         require(tx.outputs.length == 2); }`,
@@ -1092,7 +1092,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'negatedInequality',
-    seeded: 'M30: the negation of < at its boundary',
+    seeded: 'the negation of < at its boundary',
     src: contract('function f() { require(!(tx.outputs[0].value < 5000)); require(!(tx.outputs[1].value <= 2000)); }'),
     fn: 'f',
     inputs: [S],
@@ -1101,7 +1101,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'activeLowerBound',
-    seeded: 'M36: a lower bound on the active input index read as a pin',
+    seeded: 'a lower bound on the active input index read as a pin',
     src: contract('function f() { require(this.activeInputIndex >= 0); require(tx.outputs[0].value == 1000); }'),
     fn: 'f',
     inputs: [S, { from: mallory }],
@@ -1110,7 +1110,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'inputExclusions',
-    seeded: 'M43: exclusions on input fields beyond value and tokens',
+    seeded: 'exclusions on input fields beyond value and tokens',
     src: contract(
       `function f() { require(tx.inputs[1].lockingBytecode != tx.inputs[0].lockingBytecode);
         require(tx.inputs[1].outpointIndex != 1000); require(tx.inputs[1].sequenceNumber != 5);
@@ -1181,7 +1181,7 @@ export const specs: Spec[] = [
   {
     name: 'loopScopes',
     scan: true,
-    seeded: 'R2-1, M14, M19, M20: loop scopes',
+    seeded: 'nested loop scopes',
     src: contract(
       `function f(int n) {
         for (int i = 0; i < tx.outputs.length; i++) { for (int j = 0; j < i; j++) {
@@ -1199,7 +1199,7 @@ export const specs: Spec[] = [
     variants: [{ args: [0n], inputs: [S], outputs: [o(1000n)] }],
     absent: (f) => expect(f.notAnalysed.length).toBeGreaterThan(0),
   },
-  // ---- third review: this.age (OP_CHECKSEQUENCEVERIFY)
+  // ---- this.age (OP_CHECKSEQUENCEVERIFY)
   {
     name: 'ageBlocks',
     src: contract('function f() { require(this.age >= 10); require(tx.outputs[0].value == 1000); }'),
@@ -1217,7 +1217,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'ageMasked',
-    seeded: 'R3-1: only the low 16 bits of the operand are compared',
+    seeded: 'only the low 16 bits of the operand are compared',
     src: contract('function f() { require(this.age >= 65541); require(tx.outputs[0].value == 1000); }'),
     fn: 'f',
     inputs: [{ self: true, sequence: 5 }],
@@ -1227,7 +1227,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'ageDisabled',
-    seeded: 'R3-1: bit 31 of the operand disables the check',
+    seeded: 'bit 31 of the operand disables the check',
     src: contract('function f() { require(this.age >= 2147483648); require(tx.outputs[0].value == 1000); }'),
     fn: 'f',
     inputs: [S],
@@ -1236,7 +1236,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'ageArgument',
-    seeded: 'R3-1: an operand the spender chooses',
+    seeded: 'an operand the spender chooses',
     src: contract('function f(int m) { require(this.age >= m); require(m >= 1000); require(tx.outputs[0].value == 1000); }'),
     fn: 'f',
     args: [2147484648n],
@@ -1255,7 +1255,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'crossFieldCopies',
-    seeded: 'M28: copiedFromInput for another field of an input',
+    seeded: 'copiedFromInput for another field of an input',
     src: contract(
       `function f() { require(tx.outputs[0].value == tx.inputs[1].value);
         require(tx.outputs[1].nftCommitment == tx.inputs[1].lockingBytecode);
@@ -1265,10 +1265,10 @@ export const specs: Spec[] = [
     inputs: [S, { from: alice, sats: 50000n }, tokenSource],
     outputs: [o(50000n, 'self'), o(1000n, bob, nft(`76a914${Buffer.from(alice.pkh).toString('hex')}88ac`))],
   },
-  // ---- fourth review: the budget running out inside a helper (R4-1)
+  // ---- budget exhaustion inside a helper
   {
     name: 'helperTreeValue',
-    seeded: 'R4-1: a helper tree whose value is checked',
+    seeded: 'a helper tree whose value is checked',
     scan: true,
     src: `${helperTree(3)}\ncontract T() { function f(int a) { require(tx.outputs[0].value == h1(a)); } }`,
     fn: 'f',
@@ -1280,7 +1280,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'helperTreeCondition',
-    seeded: 'R4-1: a helper tree in a branch condition',
+    seeded: 'a helper tree in a branch condition',
     scan: true,
     src: `${helperTree(3).replace(/h(\d+)/g, 'v$1')}\ncontract T() { function f(int a) {
       if (v1(a) > 1000) { require(tx.outputs[0].tokenCategory == 0x); } else { require(tx.outputs[0].value == 1000); } } }`,
@@ -1290,10 +1290,10 @@ export const specs: Spec[] = [
     outputs: [o(1000n)],
     variants: [{ args: [2000n], inputs: [S, tokenSource], outputs: [o(5000n)] }],
   },
-  // ---- fourth review: mutants that survived
+  // ---- additional mutation-coverage shapes
   {
     name: 'twoFieldsOnePosition',
-    seeded: 'N10: two fields of one position told apart in conditions',
+    seeded: 'two fields of one position told apart in conditions',
     src: contract(
       `function f() { if (tx.outputs[0].value > 5000) { require(tx.outputs[1].value == 1000); }
         if (tx.outputs[0].tokenAmount <= 5000) { require(tx.outputs[1].value == 1000); }
@@ -1309,7 +1309,7 @@ export const specs: Spec[] = [
   },
   {
     name: 'conditionalActiveSet',
-    seeded: 'N19: a one-of active input index under a condition',
+    seeded: 'a one-of active input index under a condition',
     src: contract(
       `function f(bool b) { if (b) { require(this.activeInputIndex == 0 || this.activeInputIndex == 1); }
         require(tx.outputs[0].value == 1000); }`,
@@ -1320,7 +1320,7 @@ export const specs: Spec[] = [
     outputs: [o(1000n)],
     variants: [{ args: [false], inputs: [{ from: mallory }, { from: bob }, S], outputs: [o(1000n)] }],
   },
-  // ---- the sequence-lock matrix (a subset of the fourth review's)
+  // ---- the sequence-lock matrix
   ...AGE_OPERANDS.map(([operand, value]): Spec => ({
     name: `age ${operand}`,
     src: contract(`function f() { require(this.age >= ${operand}); require(tx.outputs[0].value == 1000); }`),
@@ -1364,7 +1364,7 @@ export const specs: Spec[] = [
     locktime: 1000,
     variants: [{ args: [true], inputs: [S], outputs: [o(1000n)], locktime: 600000500 }],
   },
-  // ---- fifth review: folding decided by the operation, and helpers in conditions (ported from its e5 and t5)
+  // ---- folding decided by the operation, and helpers in conditions
   {
     name: 'E1 integer division and modulo signs',
     scan: true,
@@ -1460,7 +1460,7 @@ function five() returns (int) { int r = 2; r = r + 3; return r; }`,
   },
   {
     name: 'T1 helper in an else-if chain',
-    seeded: 'R4-1f: a condition folded past the budget makes another branch unreachable',
+    seeded: 'a condition folded past the budget makes another branch unreachable',
     scan: true,
     src: T5(
       `function f(int a) {
@@ -1485,7 +1485,7 @@ function five() returns (int) { int r = 2; r = r + 3; return r; }`,
   },
   {
     name: 'T2 helper in loop conditions',
-    seeded: 'R4-1e: a helper in a negated loop condition cut by the budget',
+    seeded: 'a helper in a negated loop condition cut by the budget',
     scan: true,
     src: T5(
       `function f() {
@@ -1546,7 +1546,7 @@ function five() returns (int) { int r = 2; r = r + 3; return r; }`,
   },
   {
     name: 'T5 recursion and a deep chain',
-    seeded: 'X16: a recursive helper used in a check',
+    seeded: 'a recursive helper used in a check',
     scan: true,
     src: T5(
       `function f(int n) {

@@ -1,14 +1,11 @@
 import {
-  AuthenticationErrorBch2025Additions,
   AuthenticationErrorCommon,
   AuthenticationInstruction,
   AuthenticationProgramCommon,
-  AuthenticationProgramStackFrame,
   AuthenticationProgramStateCommon,
   authenticationInstructionsAreMalformed,
   binToHex,
   decodeAuthenticationInstructions,
-  encodeAuthenticationInstructions,
   hexToBin,
   isHex,
 } from '@bitauth/libauth';
@@ -30,6 +27,8 @@ import {
 } from '@cashscript/utils';
 import { FunctionArgument, encodeAbiInputArgument, getCachedStructCodec } from './Argument.js';
 import SignatureTemplate from './SignatureTemplate.js';
+import { getActiveBytecode, isAuthenticationProgramStackFrame } from './debug-frame.js';
+import { isResourceLimitError, isSignatureCheckWithoutVerify } from './debugging.js';
 import { DEFAULT_VM_TARGET, VM, createVirtualMachine } from './libauth-template/virtual-machine.js';
 import { ArtifactPureFunctions, ArtifactStructs, PureFunctionsToEvalMap } from './types/type-inference.js';
 
@@ -263,7 +262,7 @@ function buildEvaluationError(
 ): PureFunctionEvaluationError {
   const error = state.error!;
   const topControlItem = state.controlStack.at(-1);
-  const isInvokeBoundaryError = state.ip === 0 && isStackFrame(topControlItem);
+  const isInvokeBoundaryError = state.ip === 0 && isAuthenticationProgramStackFrame(topControlItem);
   const failingStep = isInvokeBoundaryError ? topControlItem : state;
   const failingIp = failingStep.ip - 1;
   const failingInstruction = failingStep.instructions[failingIp];
@@ -307,7 +306,7 @@ function resolveFailingFrame(
 
   // Fallback when invokedId cannot be decoded: match the active bytecode against state.functionTable,
   // accepting only a unique match to prevent misattributing identical-body frames.
-  const activeBytecode = binToHex(encodeAuthenticationInstructions(failingStep.instructions));
+  const activeBytecode = getActiveBytecode(failingStep.instructions);
   const functionTable = state.functionTable ?? {};
   const matches = frames.filter((frame) => {
     const key = binToHex(encodeInt(BigInt(frame.id)));
@@ -328,7 +327,7 @@ function resolveFailingFrame(
 function getInvokedFunctionId(controlStack: AuthenticationProgramStateCommon['controlStack']): number | undefined {
   for (let i = controlStack.length - 1; i >= 0; i -= 1) {
     const entry = controlStack[i];
-    if (!isStackFrame(entry)) continue;
+    if (!isAuthenticationProgramStackFrame(entry)) continue;
 
     const invokeInstr = entry.instructions[entry.ip - 1];
     const idInstr = entry.instructions[entry.ip - 2];
@@ -403,19 +402,3 @@ function decodeReturnValue(
 
   throw new Error(`Unsupported pure function return type '${ret.type}'`);
 }
-
-function isStackFrame(item: unknown): item is AuthenticationProgramStackFrame {
-  return typeof item === 'object' && item !== null && 'instructions' in item && 'ip' in item;
-}
-
-const isSignatureCheckWithoutVerify = (instruction: AuthenticationInstruction): boolean =>
-  [Op.OP_CHECKSIG, Op.OP_CHECKMULTISIG, Op.OP_CHECKDATASIG].includes(instruction.opcode);
-
-const RESOURCE_LIMIT_ERRORS: string[] = [
-  AuthenticationErrorBch2025Additions.excessiveOperationCost,
-  AuthenticationErrorBch2025Additions.excessiveHashing,
-  AuthenticationErrorCommon.exceededMaximumSignatureCheckCount,
-  AuthenticationErrorCommon.exceededMaximumOperationCount,
-];
-
-const isResourceLimitError = (error: string): boolean => RESOURCE_LIMIT_ERRORS.some((limit) => error.includes(limit));

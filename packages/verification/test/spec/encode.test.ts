@@ -16,6 +16,7 @@ import {
 } from '../../src/spec/encode.js';
 import type { StateInvariant } from '../../src/spec/spec.js';
 import { makeUniverse, type SystemUniverse } from '../../src/verify/system.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 // The polarity of the encoding against the judge of the corpus (the same rule as the VM harness): for a concrete UTXO,
 // the 'under' encoding of the state invariants implies the judge's verdict "fine", which implies the 'over' encoding.
@@ -34,7 +35,7 @@ interface Concrete {
   lockedBy: string;
 }
 
-describe('encoding polarity vs the judge', () => {
+describe.skipIf(!Z3_BIN)('encoding polarity vs the judge', () => {
   it('under implies the judge, which implies over (random kinds and UTXOs)', async () => {
     const failures: string[] = [];
     let judgedBad = 0;
@@ -220,7 +221,7 @@ function judge(kinds: SystemKinds, utxo: Concrete): boolean {
 
 // The hypothesis on an input must hold of every real UTXO the judge accepts, and a violation on an output must be found
 // for every real UTXO the judge rejects: here with a two-byte prefix, which the model knows only by its first byte
-describe('hypotheses and violations on a token the model knows only partly', () => {
+describe.skipIf(!Z3_BIN)('hypotheses and violations on a token the model knows only partly', () => {
   const kinds = parseKinds(
     {
       schemaVersion: 1,
@@ -259,7 +260,7 @@ describe('hypotheses and violations on a token the model knows only partly', () 
   });
 });
 
-describe('unique, paired, consumed and derived convention encodings', () => {
+describe.skipIf(!Z3_BIN)('unique, paired, consumed and derived convention encodings', () => {
   it('unique: uses under on inputs and over on outputs (sound under 2-byte prefix approximation)', async () => {
     const kinds = parseKinds(
       {

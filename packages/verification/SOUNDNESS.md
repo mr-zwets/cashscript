@@ -138,10 +138,9 @@ In `src/engine/consensus.ts`, every UTXO slot also carries the exact BCH consens
 ## SMT-LIB2 emission & solver execution (`src/engine/smt.ts`, `src/engine/z3.ts`)
 
 All SMT expressions and `(let ...)`-shared SMT-LIB2 chunks are constructed and serialized in pure TypeScript
-(`src/engine/smt.ts`) using an iterative, stack-safe DAG serializer. When a native `z3` binary (`>= 4.12`, via `Z3_BIN`
-or `PATH`) is available, every verification query and `SmtSolver.check()` runs against native `z3` (via persistent
-`z3 -in` worker pools or one-shot processes) with **zero `z3-solver` WASM initialization**; `z3-solver` is only loaded
-lazily as a fallback if no native `z3` binary is present.
+(`src/engine/smt.ts`) using an iterative, stack-safe DAG serializer with zero WASM dependencies. Solver execution
+requires a native `z3` binary (`>= 4.12`, via `Z3_BIN` or `PATH`), invoked via persistent `z3 -in` worker pools or
+one-shot processes.
 
 ## Unbounded Lean 4 CashVM verification (`#509`)
 

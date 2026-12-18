@@ -115,8 +115,8 @@
     "edits": [
       {
         "file": "engine/script/interpreter.ts",
-        "find": "      if (i >= 0 && i < tx.inputs.length) return i;",
-        "replace": "      if (i >= 0) return Math.min(i, tx.inputs.length - 1);"
+        "find": "      if (idx >= 0 && idx < tx.inputs.length) {\n        if (economic) cons.push(tx.inputs[idx].present);\n        return idx;\n      }",
+        "replace": "      if (idx >= 0) {\n        const clamped = Math.min(idx, tx.inputs.length - 1);\n        if (economic) cons.push(tx.inputs[clamped].present);\n        return clamped;\n      }"
       }
     ]
   },
@@ -225,8 +225,18 @@
     "edits": [
       {
         "file": "engine/script/interpreter.ts",
-        "find": "      if (feasible) reads.add(i);",
-        "replace": "      if (false) reads.add(i);"
+        "find": "          if (isTokenRead) reads.add(k);",
+        "replace": "          if (false) reads.add(k);"
+      },
+      {
+        "file": "engine/script/interpreter.ts",
+        "find": "        if (isTokenRead) reads.add(known);",
+        "replace": "        if (false) reads.add(known);"
+      },
+      {
+        "file": "engine/script/interpreter.ts",
+        "find": "        if (isTokenRead) nextReads.add(k);",
+        "replace": "        if (false) nextReads.add(k);"
       }
     ]
   },

@@ -7,6 +7,7 @@ import {
 } from '../../src/engine/consensus.js';
 import { Capability, NO_CATEGORY, Script, declareTx, type SymbolicTx } from '../../src/engine/model.js';
 import { getContext, newSolver, type Z3, type Z3Solver } from '../../src/engine/z3.js';
+import { Z3_BIN } from '../support/corpus.js';
 
 // The consensus rules on hand-picked transactions (the libauth differential is in oracle-consensus.test.ts)
 const CATEGORY = 1;
@@ -22,7 +23,7 @@ function solverFor(tx: SymbolicTx): Z3Solver {
   return solver;
 }
 
-describe('consensus rules', () => {
+describe.skipIf(!Z3_BIN)('consensus rules', () => {
   it('are not vacuous: a one-input, one-output transaction without tokens is admitted', async () => {
     const tx = declareTx(z3, 2, 2);
     const solver = solverFor(tx);

@@ -1,7 +1,7 @@
 import { createVirtualMachineBch2026, sha256, type Output as LibauthOutput, type Transaction } from '@bitauth/libauth';
 import {
+  asmToBytecode,
   asmToScript,
-  calculateBytesize,
   encodeBool,
   encodeInt,
   Op,
@@ -12,16 +12,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileString } from '../../src/compiler.js';
+import { isStackOp } from '../../src/ir/CashIR.js';
+import { compileStringWithIR } from '../../src/ir/compileCashIR.js';
+import { optimizeIRContract } from '../../src/ir/OptimizeIR.js';
 import {
-  compileStringWithIR,
   extractContractArms,
   extractDefinedFunctions,
-  isStackOp,
-  optimizeIRContract,
   prependDefineOps,
   sliceArmIntoCutBlockSources,
   validateCashIRContract,
-} from '../../src/ir/index.js';
+} from '../../src/ir/validateCashIR.js';
 
 const vm = createVirtualMachineBch2026(true);
 
@@ -55,7 +55,7 @@ function metrics(bytecodeAsm: string): { bytes: number; ops: number; stackOps: n
   const script = asmToScript(bytecodeAsm);
   const stackOps = script.filter((op) => typeof op === 'number' && isStackOp(op)).length;
   return {
-    bytes: calculateBytesize(script),
+    bytes: asmToBytecode(bytecodeAsm).length,
     ops: script.length,
     stackOps,
   };
@@ -365,7 +365,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(calls).toBe(2);
   });
 
-  it('preserves whole-arm conditional verdicts, scopes VarCollector lexically, resolves imported structs, and strictly parses defines (B6)', async () => {
+  it('preserves whole-arm conditional verdicts, scopes VarCollector lexically, resolves imported structs, and strictly parses defines', async () => {
     // 1. Whole-arm `conditional` must NEVER be erased by falling through to cut-blocks!
     const condSrc = `
       pragma cashscript ^0.14.0;
@@ -1409,7 +1409,7 @@ describe('CashIR v2 optimising backend', () => {
   });
 
   it('preserves pendingSizeChecks, altstack integrity, and -0 canonicalization across emitBinaryNode fast paths and NUM2BIN folding', () => {
-    // 1. Blocker 1a: Commutative zero-op fast path MUST NOT bypass pendingSizeChecks on bytes4 parameters
+    // 1. Commutative zero-op fast path MUST NOT bypass pendingSizeChecks on bytes4 parameters
     const eqSizeSrc = `
       pragma cashscript ^0.14.0;
       contract EqSizeCheck() {
@@ -1426,7 +1426,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(eqSizeStock.bytecode, [Uint8Array.of(0x01), Uint8Array.of(0x01)])).toBe(false);
     expect(evalContract(eqSizeIr.bytecode, [Uint8Array.of(0x01), Uint8Array.of(0x01)])).toBe(false);
 
-    // 2. Blocker 1b: Altstack-park fast path MUST NOT bypass pendingSizeChecks on right-hand `c`
+    // 2. Altstack-park fast path MUST NOT bypass pendingSizeChecks on right-hand `c`
     const catSizeSrc = `
       pragma cashscript ^0.14.0;
       contract CatSizeCheck() {
@@ -1459,7 +1459,7 @@ describe('CashIR v2 optimising backend', () => {
       evalContract(catSizeIr.bytecode, [new Uint8Array(7).fill(0xaa), new Uint8Array(2).fill(0xbb), Uint8Array.of(0xcc)]),
     ).toBe(false);
 
-    // 3. Blocker 2: Altstack-park fast path MUST NOT corrupt or alias values already parked on altStack
+    // 3. Altstack-park fast path MUST NOT corrupt or alias values already parked on altStack
     const altAliasSrc = `
       pragma cashscript ^0.14.0;
       contract AltAliasSafe() {
@@ -1483,7 +1483,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(altStock.bytecode, altFailArgs)).toBe(false);
     expect(evalContract(altIr.bytecode, altFailArgs)).toBe(false);
 
-    // 4. Blocker 3: `toPaddedBytes(int(toPaddedBytes(int(x), 4)), 4)` canonicalizes `-0` (`0x80`) to `0x00000000`
+    // 4. `toPaddedBytes(int(toPaddedBytes(int(x), 4)), 4)` canonicalizes `-0` (`0x80`) to `0x00000000`
     //    AND `int(bool)` / non-canonical `int` parameter is NOT mistakenly treated as canonical VM number!
     const negZeroSrc = `
       pragma cashscript ^0.14.0;
@@ -1804,9 +1804,7 @@ describe('CashIR v2 optimising backend', () => {
     `;
     const nestedStock = compileString(nestedSrc);
     const nestedIr = compileStringWithIR(nestedSrc).artifact;
-    expect(scriptToBytecode(asmToScript(nestedIr.bytecode)).length).toBeLessThan(
-      scriptToBytecode(asmToScript(nestedStock.bytecode)).length,
-    );
+    expect(asmToBytecode(nestedIr.bytecode).length).toBeLessThan(asmToBytecode(nestedStock.bytecode).length);
     const validRaw = new Uint8Array([0x01, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x00, 0xff]);
     const expB = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
     expect(evalContract(nestedIr.bytecode, [validRaw, expB])).toBe(true);
@@ -1875,5 +1873,755 @@ describe('CashIR v2 optimising backend', () => {
     const small4 = new Uint8Array([0x2a, 0x00, 0x00, 0x00]);
     expect(evalContract(stock.bytecode, [small4])).toBe(true);
     expect(evalContract(ir.bytecode, [small4])).toBe(true);
+  });
+});
+
+interface DifferentialTxSpec {
+  inputValue?: bigint;
+  inputToken?: LibauthOutput['token'];
+  extraInputs?: Array<{ valueSatoshis: bigint; lockingBytecode?: Uint8Array; token?: LibauthOutput['token'] }>;
+  outputs?: Array<{ valueSatoshis: bigint; lockingBytecode?: Uint8Array | 'self'; token?: LibauthOutput['token'] }>;
+  locktime?: number;
+}
+
+interface DifferentialVector {
+  label: string;
+  fnIndex?: number;
+  args: Uint8Array[];
+  ctorArgs?: Uint8Array[];
+  tx?: DifferentialTxSpec;
+  expectedPass: boolean;
+  checkNonIncreasingOpCost?: boolean;
+}
+
+function evalContractDetailed(
+  bytecodeAsm: string,
+  args: Uint8Array[],
+  ctorArgs: Uint8Array[] = [],
+  fnIndex?: number,
+  txSpec?: DifferentialTxSpec,
+): { ok: boolean; opCost: number; error?: string } {
+  const redeemScript = scriptToBytecode([...[...ctorArgs].reverse(), ...asmToScript(bytecodeAsm)]);
+  const lockingBytecode = scriptToBytecode([Op.OP_HASH256, sha256.hash(sha256.hash(redeemScript)), Op.OP_EQUAL]);
+  const unlockPushes: Uint8Array[] = [...[...args].reverse()];
+  if (fnIndex !== undefined) {
+    unlockPushes.push(encodeInt(BigInt(fnIndex)));
+  }
+  unlockPushes.push(redeemScript);
+  const unlockingBytecode = scriptToBytecode(unlockPushes);
+
+  const sourceOutputs: LibauthOutput[] = [
+    {
+      lockingBytecode,
+      valueSatoshis: txSpec?.inputValue ?? 100_000n,
+      ...(txSpec?.inputToken ? { token: txSpec.inputToken } : {}),
+    },
+    ...(txSpec?.extraInputs ?? []).map((inp) => ({
+      lockingBytecode: inp.lockingBytecode ?? lockingBytecode,
+      valueSatoshis: inp.valueSatoshis,
+      ...(inp.token ? { token: inp.token } : {}),
+    })),
+  ];
+
+  const outputs: LibauthOutput[] = txSpec?.outputs
+    ? txSpec.outputs.map((out) => ({
+        lockingBytecode:
+          out.lockingBytecode === 'self' || out.lockingBytecode === undefined ? lockingBytecode : out.lockingBytecode,
+        valueSatoshis: out.valueSatoshis,
+        ...(out.token ? { token: out.token } : {}),
+      }))
+    : [{ lockingBytecode, valueSatoshis: 99_000n }];
+
+  const transaction: Transaction = {
+    version: 2,
+    locktime: txSpec?.locktime ?? 0,
+    inputs: sourceOutputs.map((_, idx) => ({
+      outpointIndex: idx,
+      outpointTransactionHash: new Uint8Array(32).fill(0x22 + idx),
+      sequenceNumber: 0xffffffff,
+      unlockingBytecode: idx === 0 ? unlockingBytecode : new Uint8Array(),
+    })),
+    outputs,
+  };
+
+  const state = vm.evaluate({ inputIndex: 0, sourceOutputs, transaction });
+  const success = vm.stateSuccess(state);
+  return {
+    ok: success === true,
+    opCost: state.metrics.operationCost,
+    ...(typeof success === 'string' ? { error: success } : {}),
+  };
+}
+
+function fixedLeInt(value: bigint, width: number): Uint8Array {
+  const out = new Uint8Array(width);
+  const enc = encodeInt(value);
+  if (enc.length > width) {
+    throw new Error(`Value ${value} does not fit in ${width} bytes`);
+  }
+  out.set(enc, 0);
+  if (value < 0n && enc.length < width) {
+    out[enc.length - 1] &= 0x7f;
+    out[width - 1] |= 0x80;
+  }
+  return out;
+}
+
+function fixedUintLe(value: bigint, width: number): Uint8Array {
+  const out = new Uint8Array(width);
+  let v = value;
+  for (let i = 0; i < width; i += 1) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+describe('Stock vs CashIR v2 differential BCH-2026 VM behavior', () => {
+  const catA = new Uint8Array(32).fill(0xaa);
+  const catB = new Uint8Array(32).fill(0xbb);
+  const otherLock = Uint8Array.of(0x76, 0xa9, 0x14, ...new Uint8Array(20).fill(0x33), 0x88, 0xac);
+
+  const cases: Array<{ name: string; source: string; vectors: DifferentialVector[] }> = [
+    {
+      name: 'multi-function contract with constructor params and dead-param pruning',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract MultiArmDiff(int floorVal, int ceilVal, bytes4 magic) {
+          function checkRange(int x) {
+            require(x >= floorVal);
+            require(x <= ceilVal);
+          }
+          function checkMagic(bytes4 tag, int delta) {
+            require(tag == magic);
+            require(floorVal + delta <= ceilVal);
+          }
+          function checkPair(int a, int b) {
+            require(a + b == floorVal + ceilVal);
+            require(a != b);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'arm 0 in range',
+          fnIndex: 0,
+          args: [encodeInt(50n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: true,
+        },
+        {
+          label: 'arm 0 below floor fails',
+          fnIndex: 0,
+          args: [encodeInt(9n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: false,
+        },
+        {
+          label: 'arm 0 above ceil fails',
+          fnIndex: 0,
+          args: [encodeInt(101n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: false,
+        },
+        {
+          label: 'arm 1 matching magic passes',
+          fnIndex: 1,
+          args: [Uint8Array.of(1, 2, 3, 4), encodeInt(40n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: true,
+        },
+        {
+          label: 'arm 1 wrong magic fails',
+          fnIndex: 1,
+          args: [Uint8Array.of(1, 2, 3, 5), encodeInt(40n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: false,
+        },
+        {
+          label: 'arm 1 wrong-length bytes4 fails',
+          fnIndex: 1,
+          args: [Uint8Array.of(1, 2, 3), encodeInt(40n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: false,
+        },
+        {
+          label: 'arm 2 valid pair passes',
+          fnIndex: 2,
+          args: [encodeInt(30n), encodeInt(80n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: true,
+        },
+        {
+          label: 'arm 2 equal pair fails',
+          fnIndex: 2,
+          args: [encodeInt(55n), encodeInt(55n)],
+          ctorArgs: [encodeInt(10n), encodeInt(100n), Uint8Array.of(1, 2, 3, 4)],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'loops (for, while, do..while) with LICM and accumulators',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract LoopsDiff(int weight, int bias) {
+          function run(int n, int expected) {
+            int acc = 0;
+            for (int i = 0; i < n; i = i + 1) {
+              int step = weight * 2 + bias;
+              acc = acc + step + i;
+            }
+            int j = 0;
+            while (j < n) {
+              acc = acc + j * weight;
+              j = j + 1;
+            }
+            int k = 0;
+            do {
+              acc = acc + 1;
+              k = k + 1;
+            } while (k < n);
+            require(acc == expected);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'n=0 (0 for/while iterations, 1 do..while)',
+          args: [encodeInt(0n), encodeInt(1n)],
+          ctorArgs: [encodeInt(3n), encodeInt(5n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'n=4 passes with non-increasing opCost',
+          args: [encodeInt(4n), encodeInt(72n)],
+          ctorArgs: [encodeInt(3n), encodeInt(5n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'n=7 passes with non-increasing opCost',
+          args: [encodeInt(7n), encodeInt(168n)],
+          ctorArgs: [encodeInt(3n), encodeInt(5n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'n=4 wrong expected fails',
+          args: [encodeInt(4n), encodeInt(71n)],
+          ctorArgs: [encodeInt(3n), encodeInt(5n)],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'branches and nested SSA phi-node reassignments',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract BranchPhiDiff(int base) {
+          function evalBranch(int mode, int x, bool boost, int expected) {
+            int out = base;
+            int mult = 1;
+            if (mode == 0) {
+              out = out + x;
+              if (boost) {
+                mult = 3;
+              }
+            } else if (mode == 1) {
+              out = out - x;
+              mult = 2;
+            } else {
+              out = x * 2;
+              if (!boost) {
+                out = out + 1;
+              }
+            }
+            require(out * mult == expected);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'mode=0 boost=true',
+          args: [encodeInt(0n), encodeInt(5n), encodeBool(true), encodeInt(45n)],
+          ctorArgs: [encodeInt(10n)],
+          expectedPass: true,
+        },
+        {
+          label: 'mode=0 boost=false',
+          args: [encodeInt(0n), encodeInt(5n), encodeBool(false), encodeInt(15n)],
+          ctorArgs: [encodeInt(10n)],
+          expectedPass: true,
+        },
+        {
+          label: 'mode=1',
+          args: [encodeInt(1n), encodeInt(4n), encodeBool(false), encodeInt(12n)],
+          ctorArgs: [encodeInt(10n)],
+          expectedPass: true,
+        },
+        {
+          label: 'mode=2 boost=false',
+          args: [encodeInt(2n), encodeInt(7n), encodeBool(false), encodeInt(15n)],
+          ctorArgs: [encodeInt(10n)],
+          expectedPass: true,
+        },
+        {
+          label: 'mode=2 boost=true wrong expected fails',
+          args: [encodeInt(2n), encodeInt(7n), encodeBool(true), encodeInt(15n)],
+          ctorArgs: [encodeInt(10n)],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'structs (check, unsafe, destructuring, .with(), dynamic tail)',
+      source: `
+        pragma cashscript ^0.14.0;
+        struct Header {
+          byte version;
+          bytes4 nonce;
+          bytes4 amount;
+        }
+        struct Envelope {
+          Header hdr;
+          bytes payload;
+        }
+        contract StructDiff() {
+          function update(bytes raw, int delta, bytes expectedHdr, int minPayloadLen) {
+            Envelope env = Envelope.check(raw);
+            require(env.hdr.version == 0x01);
+            require(env.payload.length >= minPayloadLen);
+            Header { version, nonce, amount } = env.hdr;
+            int nextAmt = int(amount) + delta;
+            Header updated = env.hdr.with({ amount: toPaddedBytes(nextAmt, 4) });
+            require(updated == version + nonce + toPaddedBytes(nextAmt, 4));
+            require(updated == expectedHdr);
+          }
+        }
+      `,
+      vectors: (() => {
+        const hdr = new Uint8Array([0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x00, 0x00, 0x00]);
+        const raw = new Uint8Array([...hdr, 0xde, 0xad, 0xbe, 0xef]);
+        const expected = new Uint8Array([0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0x15, 0x00, 0x00, 0x00]);
+        return [
+          {
+            label: 'valid envelope update passes',
+            args: [raw, encodeInt(5n), expected, encodeInt(4n)],
+            expectedPass: true,
+          },
+          {
+            label: 'empty payload with minPayloadLen=0 passes',
+            args: [hdr, encodeInt(5n), expected, encodeInt(0n)],
+            expectedPass: true,
+          },
+          {
+            label: 'too-short raw (< 9 bytes) rejected by Struct.check',
+            args: [hdr.slice(0, 8), encodeInt(5n), expected, encodeInt(0n)],
+            expectedPass: false,
+          },
+          {
+            label: 'wrong version rejected',
+            args: [new Uint8Array([0x02, ...raw.slice(1)]), encodeInt(5n), expected, encodeInt(4n)],
+            expectedPass: false,
+          },
+          {
+            label: 'mismatched expectedHdr rejected',
+            args: [raw, encodeInt(6n), expected, encodeInt(4n)],
+            expectedPass: false,
+          },
+        ];
+      })(),
+    },
+    {
+      name: 'intN / uintN bit-width struct fields, passthrough, and -0 edge cases',
+      source: `
+        pragma cashscript ^0.14.0;
+        struct Metrics {
+          uint8 flags;
+          int16 temp;
+          uint32 ts;
+          int64 balance;
+        }
+        contract WidthDiff() {
+          function process(Metrics m, int delta, bytes15 expected) {
+            require(m.flags == 255);
+            require(m.temp >= 0);
+            require(m.ts >= 2147483648);
+            Metrics next = m.with({ balance: m.balance + delta });
+            require(next == expected);
+          }
+        }
+      `,
+      vectors: (() => {
+        const makeMetrics = (flags: bigint, temp: Uint8Array, ts: bigint, bal: bigint): Uint8Array =>
+          new Uint8Array([...fixedUintLe(flags, 1), ...temp, ...fixedUintLe(ts, 4), ...fixedLeInt(bal, 8)]);
+        const posTemp = fixedLeInt(12n, 2);
+        const negZeroTemp = Uint8Array.of(0x00, 0x80);
+        const y2038 = 0x80000000n;
+        const u32Max = 0xffffffffn;
+        return [
+          {
+            label: 'valid uint32 Y2038 and positive int64 update',
+            args: [
+              makeMetrics(255n, posTemp, y2038, 1_000_000n),
+              encodeInt(-250_000n),
+              makeMetrics(255n, posTemp, y2038, 750_000n),
+            ],
+            expectedPass: true,
+          },
+          {
+            label: 'signed -0 in int16 satisfies >= 0 and preserves raw bytes on unchanged field',
+            args: [
+              makeMetrics(255n, negZeroTemp, u32Max, 500n),
+              encodeInt(500n),
+              makeMetrics(255n, negZeroTemp, u32Max, 1000n),
+            ],
+            expectedPass: true,
+          },
+          {
+            label: 'uint32 below threshold fails',
+            args: [
+              makeMetrics(255n, posTemp, 0x7fffffffn, 100n),
+              encodeInt(1n),
+              makeMetrics(255n, posTemp, 0x7fffffffn, 101n),
+            ],
+            expectedPass: false,
+          },
+          {
+            label: 'negative int16 fails temp >= 0',
+            args: [
+              makeMetrics(255n, fixedLeInt(-1n, 2), u32Max, 100n),
+              encodeInt(1n),
+              makeMetrics(255n, fixedLeInt(-1n, 2), u32Max, 101n),
+            ],
+            expectedPass: false,
+          },
+        ];
+      })(),
+    },
+    {
+      name: 'OP_SPLIT / OP_CAT / slice / reverse / zero-padding',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract BytesOpsDiff() {
+          function transform(bytes raw, bytes expected) {
+            bytes4 head = raw.slice(0, 4);
+            bytes4 mid = raw.slice(4, 8);
+            bytes tail = raw.split(8)[1];
+            bytes built = head.reverse() + mid + toPaddedBytes(0, 4) + tail;
+            require(built == expected);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'valid 10-byte transform passes',
+          args: [
+            new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            new Uint8Array([4, 3, 2, 1, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10]),
+          ],
+          expectedPass: true,
+        },
+        {
+          label: 'valid 8-byte (empty tail) transform passes',
+          args: [new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), new Uint8Array([4, 3, 2, 1, 5, 6, 7, 8, 0, 0, 0, 0])],
+          expectedPass: true,
+        },
+        {
+          label: 'too-short 7-byte input traps identically',
+          args: [new Uint8Array([1, 2, 3, 4, 5, 6, 7]), new Uint8Array(12)],
+          expectedPass: false,
+        },
+        {
+          label: 'mismatched expected fails',
+          args: [new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0])],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'nested global helpers (OP_DEFINE/OP_INVOKE, multi-return, void, shared constants)',
+      source: `
+        pragma cashscript ^0.14.0;
+        int constant SCALE = 1000;
+        function feeOf(int amount, int bps) returns (int) {
+          return (amount * bps) / SCALE;
+        }
+        function splitPayout(int amount, int bps) returns (int, int) {
+          int fee = feeOf(amount, bps);
+          return amount - fee, fee;
+        }
+        function assertPositive(int v) {
+          require(v > 0);
+        }
+        contract NestedGlobalsDiff(int bps) {
+          function armA(int amt, int expectedNet, int expectedFee) {
+            assertPositive(amt);
+            (int net, int fee) = splitPayout(amt, bps);
+            assertPositive(net);
+            require(net == expectedNet && fee == expectedFee);
+          }
+          function armB(int amt, int minFee) {
+            assertPositive(amt);
+            (int unused net, int fee) = splitPayout(amt, bps);
+            require(fee >= minFee);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'armA exact payout passes',
+          fnIndex: 0,
+          args: [encodeInt(10_000n), encodeInt(9_750n), encodeInt(250n)],
+          ctorArgs: [encodeInt(25n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'armA zero amount fails assertPositive',
+          fnIndex: 0,
+          args: [encodeInt(0n), encodeInt(0n), encodeInt(0n)],
+          ctorArgs: [encodeInt(25n)],
+          expectedPass: false,
+        },
+        {
+          label: 'armB fee threshold passes',
+          fnIndex: 1,
+          args: [encodeInt(4_000n), encodeInt(100n)],
+          ctorArgs: [encodeInt(25n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'armB fee below min fails',
+          fnIndex: 1,
+          args: [encodeInt(3_000n), encodeInt(100n)],
+          ctorArgs: [encodeInt(25n)],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'introspection and CashTokens covenant checks',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract CovenantDiff(bytes32 expectedCat, int minFee) {
+          function roll(int payout) {
+            require(this.activeInputIndex == 0);
+            require(tx.inputs[0].tokenCategory == expectedCat);
+            require(tx.outputs[0].tokenCategory == expectedCat);
+            require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
+            require(tx.outputs[0].nftCommitment == tx.inputs[0].nftCommitment);
+            require(tx.outputs[0].tokenAmount == tx.inputs[0].tokenAmount - payout);
+            require(tx.outputs[1].value >= minFee);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'valid covenant continuation passes',
+          args: [encodeInt(400n)],
+          ctorArgs: [catA],
+          tx: {
+            inputValue: 50_000n,
+            inputToken: { category: catA, amount: 1_000n },
+            outputs: [
+              { valueSatoshis: 45_000n, lockingBytecode: 'self', token: { category: catA, amount: 600n } },
+              { valueSatoshis: 2_000n, lockingBytecode: otherLock },
+            ],
+          },
+          expectedPass: true,
+        },
+        {
+          label: 'wrong token category rejected',
+          args: [encodeInt(400n)],
+          ctorArgs: [catA],
+          tx: {
+            inputValue: 50_000n,
+            inputToken: { category: catB, amount: 1_000n },
+            outputs: [
+              { valueSatoshis: 45_000n, lockingBytecode: 'self', token: { category: catB, amount: 600n } },
+              { valueSatoshis: 2_000n, lockingBytecode: otherLock },
+            ],
+          },
+          expectedPass: false,
+        },
+        {
+          label: 'missing second output traps identically',
+          args: [encodeInt(400n)],
+          ctorArgs: [catA],
+          tx: {
+            inputValue: 50_000n,
+            inputToken: { category: catA, amount: 1_000n },
+            outputs: [{ valueSatoshis: 45_000n, lockingBytecode: 'self', token: { category: catA, amount: 600n } }],
+          },
+          expectedPass: false,
+        },
+        {
+          label: 'wrong output lockingBytecode rejected',
+          args: [encodeInt(400n)],
+          ctorArgs: [catA],
+          tx: {
+            inputValue: 50_000n,
+            inputToken: { category: catA, amount: 1_000n },
+            outputs: [
+              { valueSatoshis: 45_000n, lockingBytecode: otherLock, token: { category: catA, amount: 600n } },
+              { valueSatoshis: 2_000n, lockingBytecode: otherLock },
+            ],
+          },
+          expectedPass: false,
+        },
+      ].map((v) => ({ ...v, ctorArgs: [catA, encodeInt(1_000n)] })),
+    },
+    {
+      name: 'pro-rata and bounded arithmetic with non-increasing opCost',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract ProRataMathDiff(int feeBps) {
+          function settle(bytes8 rawPrincipal, int rate, int denom, int expectedNet) {
+            int principal = int(rawPrincipal);
+            require(denom > 0);
+            int gross = (principal * rate) / denom;
+            int fee = (gross * feeBps) / 10000;
+            int net = gross - fee;
+            require(net == expectedNet);
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'standard pro-rata settlement passes with <= opCost',
+          args: [fixedLeInt(100_000n, 8), encodeInt(105n), encodeInt(100n), encodeInt(103_950n)],
+          ctorArgs: [encodeInt(100n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'large 64-bit principal settlement passes with <= opCost',
+          args: [fixedLeInt(1_000_000_000_000n, 8), encodeInt(3n), encodeInt(2n), encodeInt(1_492_500_000_000n)],
+          ctorArgs: [encodeInt(50n)],
+          expectedPass: true,
+          checkNonIncreasingOpCost: true,
+        },
+        {
+          label: 'zero denominator fails cleanly',
+          args: [fixedLeInt(100_000n, 8), encodeInt(105n), encodeInt(0n), encodeInt(0n)],
+          ctorArgs: [encodeInt(100n)],
+          expectedPass: false,
+        },
+        {
+          label: 'mismatched expectedNet fails',
+          args: [fixedLeInt(100_000n, 8), encodeInt(105n), encodeInt(100n), encodeInt(103_951n)],
+          ctorArgs: [encodeInt(100n)],
+          expectedPass: false,
+        },
+      ],
+    },
+    {
+      name: 'math, division/modulo traps, >64-bit bigints, console.log, and custom error requires',
+      source: `
+        pragma cashscript ^0.14.0;
+        contract MathAndLogsDiff() {
+          function compute(int a, int b, int expectedQ, int expectedR) {
+            console.log("inputs:", a, b);
+            require(b != 0, "zero divisor");
+            int q = a / b;
+            int r = a % b;
+            int big = (a * 1000000000000) / 1000000000000;
+            console.log("result:", q, r, big);
+            require(q == expectedQ, "quotient mismatch");
+            require(r == expectedR, "remainder mismatch");
+            require(big == a, "bigint mismatch");
+          }
+        }
+      `,
+      vectors: [
+        {
+          label: 'positive division and modulo passes',
+          args: [encodeInt(123_456n), encodeInt(97n), encodeInt(1272n), encodeInt(72n)],
+          expectedPass: true,
+        },
+        {
+          label: 'negative dividend follows CashVM truncation-toward-zero semantics',
+          args: [encodeInt(-17n), encodeInt(5n), encodeInt(-3n), encodeInt(-2n)],
+          expectedPass: true,
+        },
+        {
+          label: '>64-bit bigint arithmetic passes identically',
+          args: [
+            encodeInt((1n << 80n) + 7n),
+            encodeInt(10n),
+            encodeInt(((1n << 80n) + 7n) / 10n),
+            encodeInt(((1n << 80n) + 7n) % 10n),
+          ],
+          expectedPass: true,
+        },
+        {
+          label: 'zero divisor fails cleanly',
+          args: [encodeInt(10n), encodeInt(0n), encodeInt(0n), encodeInt(0n)],
+          expectedPass: false,
+        },
+        {
+          label: 'quotient mismatch fails',
+          args: [encodeInt(17n), encodeInt(5n), encodeInt(4n), encodeInt(2n)],
+          expectedPass: false,
+        },
+        {
+          label: '10KB VM integer overflow traps identically on both compilers',
+          args: [
+            (() => {
+              const huge = new Uint8Array(9_999).fill(0xff);
+              huge[9_998] = 0x7f;
+              return huge;
+            })(),
+            encodeInt(1n),
+            encodeInt(0n),
+            encodeInt(0n),
+          ],
+          expectedPass: false,
+        },
+      ],
+    },
+  ];
+
+  it('matches Stock cashc on every passing and failing BCH-2026 VM vector with <= byte size and non-increasing loop/math opCost', () => {
+    let totalStockBytes = 0;
+    let totalIrBytes = 0;
+    let totalVectors = 0;
+
+    for (const c of cases) {
+      const stock = compileString(c.source);
+      const ir = compileStringWithIR(c.source).artifact;
+
+      const stockBytes = asmToBytecode(stock.bytecode).length;
+      const irBytes = asmToBytecode(ir.bytecode).length;
+      totalStockBytes += stockBytes;
+      totalIrBytes += irBytes;
+
+      expect(irBytes, `${c.name}: CashIR byte size (${irBytes}) should be <= Stock (${stockBytes})`).toBeLessThanOrEqual(
+        stockBytes,
+      );
+
+      for (const v of c.vectors) {
+        totalVectors += 1;
+        const stockRes = evalContractDetailed(stock.bytecode, v.args, v.ctorArgs, v.fnIndex, v.tx);
+        const irRes = evalContractDetailed(ir.bytecode, v.args, v.ctorArgs, v.fnIndex, v.tx);
+
+        expect(stockRes.ok, `[Stock] ${c.name} :: ${v.label} (error=${stockRes.error ?? 'none'})`).toBe(v.expectedPass);
+        expect(irRes.ok, `[CashIR] ${c.name} :: ${v.label} (error=${irRes.error ?? 'none'})`).toBe(stockRes.ok);
+
+        if (v.checkNonIncreasingOpCost && v.expectedPass) {
+          expect(
+            irRes.opCost,
+            `${c.name} :: ${v.label}: CashIR opCost (${irRes.opCost}) should be <= Stock (${stockRes.opCost})`,
+          ).toBeLessThanOrEqual(stockRes.opCost);
+        }
+      }
+    }
+
+    expect(totalVectors).toBeGreaterThanOrEqual(40);
+    expect(totalIrBytes).toBeLessThan(totalStockBytes);
   });
 });

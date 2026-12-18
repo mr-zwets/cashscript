@@ -34,6 +34,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install
 
+      - name: Install native Z3
+        run: |
+          Z3_VERSION="5.1.0"
+          Z3_ASSET="z3-${Z3_VERSION}-x64-glibc-2.39"
+          Z3_DIR="${RUNNER_TEMP}/z3"
+          mkdir -p "${Z3_DIR}"
+          curl -fsSL -o "${Z3_DIR}/${Z3_ASSET}.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/${Z3_ASSET}.zip"
+          unzip -q "${Z3_DIR}/${Z3_ASSET}.zip" -d "${Z3_DIR}"
+          Z3_BIN_PATH="${Z3_DIR}/${Z3_ASSET}/bin/z3"
+          chmod +x "${Z3_BIN_PATH}"
+          "${Z3_BIN_PATH}" -version
+          echo "Z3_BIN=${Z3_BIN_PATH}" >> "${GITHUB_ENV}"
+
       - name: Run tests
         run: pnpm test --coverage --coverage.provider=v8
 
