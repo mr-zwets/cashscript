@@ -2,14 +2,22 @@ import { binToHex, hexToBin } from '@bitauth/libauth';
 import {
   AbiFunction,
   Artifact,
+  StructCodec,
   asmToScript,
   calculateBytesize,
   countOpcodes,
+  createStructCodec,
   generateContractBytecodeScript,
   hash256,
   scriptToBytecode,
 } from '@cashscript/utils';
-import { ConstructorArgument, encodeFunctionArgument, encodeConstructorArguments, FunctionArgument } from './Argument.js';
+import {
+  ConstructorArgument,
+  encodeConstructorArguments,
+  encodeFunctionArguments,
+  FunctionArgument,
+  isStructInputRecord,
+} from './Argument.js';
 import {
   Unlocker,
   ContractOptions,
@@ -21,17 +29,29 @@ import {
 import NetworkProvider from './network/NetworkProvider.js';
 import { addressToLockScript, createUnlockingBytecode, createSighashPreimage, scriptToAddress } from './utils.js';
 import SignatureTemplate from './SignatureTemplate.js';
-import { ParamsToTuple, AbiToFunctionMap } from './types/type-inference.js';
+import {
+  AbiToFunctionMap,
+  ArtifactPureFunctions,
+  ArtifactStructs,
+  ParamsToTuple,
+  PureFunctionsToEvalMap,
+  StructsToCodecMap,
+} from './types/type-inference.js';
+import { createPureEvaluator } from './pure-eval.js';
 import semver from 'semver';
 
 type ResolvedConstraint = {
   constructorInputs: ConstructorArgument[];
   unlock: Record<string, any>;
+  structs: Record<string, any>;
+  eval: Record<string, any>;
 };
 
 type DefaultResolved<TArtifact extends Artifact> = {
-  constructorInputs: ParamsToTuple<TArtifact['constructorInputs']>;
-  unlock: AbiToFunctionMap<TArtifact['abi'], Unlocker>;
+  constructorInputs: ParamsToTuple<TArtifact['constructorInputs'], ArtifactStructs<TArtifact>>;
+  unlock: AbiToFunctionMap<TArtifact['abi'], Unlocker, ArtifactStructs<TArtifact>>;
+  structs: StructsToCodecMap<ArtifactStructs<TArtifact>>;
+  eval: PureFunctionsToEvalMap<ArtifactPureFunctions<TArtifact>, ArtifactStructs<TArtifact>>;
 };
 
 // Non-generic base class holding the public API whose types do not depend on the Contract's
@@ -111,6 +131,18 @@ class ContractInternal<
   unlock: TResolved['unlock'];
 
   /**
+   * Binary codecs for every packed struct declared in `artifact.structs`. Use as
+   * `contract.structs.<StructName>.encode(...)` / `.decode(...)` / `.encodeHex(...)`.
+   */
+  structs: TResolved['structs'];
+
+  /**
+   * Local CashVM evaluators for pure functions exported in `artifact.pureFunctions`. Use as
+   * `contract.eval.<functionName>(...args)` to run pure contract math/state transitions off-chain.
+   */
+  eval: TResolved['eval'];
+
+  /**
    * Instantiate a contract from a compiled CashScript artifact.
    *
    * @param artifact - The compiled contract artifact produced by `cashc`.
@@ -164,6 +196,13 @@ class ContractInternal<
       });
     }
 
+    const structsMap: Record<string, StructCodec> = Object.create(null);
+    for (const schema of artifact.structs ?? []) {
+      structsMap[schema.name] = createStructCodec(schema);
+    }
+    this.structs = structsMap as TResolved['structs'];
+    this.eval = createPureEvaluator(artifact) as TResolved['eval'];
+
     const contractBytecodeScript = generateContractBytecodeScript(
       asmToScript(this.artifact.bytecode),
       this.encodedConstructorArgs,
@@ -189,7 +228,8 @@ class ContractInternal<
         );
       }
 
-      const encodedArgs = args.map((arg, i) => encodeFunctionArgument(arg, abiFunction.inputs[i].type));
+      const encodedArgs = encodeFunctionArguments(abiFunction, args, this.artifact.structs);
+      const normalizedParams = args.map((arg, i) => (isStructInputRecord(arg) ? encodedArgs[i] : arg));
 
       const generateUnlockingBytecode = ({
         transaction,
@@ -213,7 +253,7 @@ class ContractInternal<
         return unlockingBytecode;
       };
 
-      return { generateUnlockingBytecode, contract: this, params: args, abiFunction };
+      return { generateUnlockingBytecode, contract: this, params: normalizedParams, abiFunction };
     };
   }
 }

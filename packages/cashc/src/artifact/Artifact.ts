@@ -1,4 +1,12 @@
-import { Artifact, ArtifactStruct, CompilerOptions, DebugInformation, Script, scriptToAsm } from '@cashscript/utils';
+import {
+  Artifact,
+  ArtifactPureFunction,
+  ArtifactStruct,
+  CompilerOptions,
+  DebugInformation,
+  Script,
+  scriptToAsm,
+} from '@cashscript/utils';
 import { version } from '../index.js';
 import { Ast } from '../ast/AST.js';
 
@@ -9,6 +17,7 @@ export function generateArtifact(
   debug: DebugInformation,
   compilerOptions: CompilerOptions,
   fingerprint: string,
+  pureFunctions?: ArtifactPureFunction[],
 ): Artifact {
   const { contract } = ast;
   if (!contract) throw new Error('Internal error: cannot generate an artifact for a source file with no contract');
@@ -16,6 +25,7 @@ export function generateArtifact(
   const constructorInputs = contract.parameters.map((parameter) => ({
     name: parameter.name,
     type: parameter.type.toString(),
+    ...(parameter.structName ? { struct: parameter.structName } : {}),
   }));
 
   const abi = contract.functions.map((func) => ({
@@ -23,6 +33,7 @@ export function generateArtifact(
     inputs: func.parameters.map((parameter) => ({
       name: parameter.name,
       type: parameter.type.toString(),
+      ...(parameter.structName ? { struct: parameter.structName } : {}),
     })),
   }));
 
@@ -34,6 +45,7 @@ export function generateArtifact(
     constructorInputs,
     abi,
     ...(structs ? { structs } : {}),
+    ...(pureFunctions && pureFunctions.length > 0 ? { pureFunctions } : {}),
     bytecode,
     source,
     fingerprint,
@@ -47,7 +59,7 @@ export function generateArtifact(
   };
 }
 
-function buildArtifactStructs(ast: Ast): ArtifactStruct[] | undefined {
+export function buildArtifactStructs(ast: Ast): ArtifactStruct[] | undefined {
   const includedStructs = ast.structs.filter(
     (struct) => struct.sourceFile === undefined || (struct.symbol?.references.length ?? 0) > 0,
   );

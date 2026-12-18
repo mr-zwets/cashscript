@@ -13,7 +13,7 @@ import {
   WalletTemplateScriptUnlocking,
   WalletTemplateVariable,
 } from '@bitauth/libauth';
-import { AbiFunction, AbiInput, Artifact } from '@cashscript/utils';
+import { AbiFunction, AbiInput, Artifact, ArtifactStruct } from '@cashscript/utils';
 import {
   EncodedConstructorArgument,
   EncodedFunctionArgument,
@@ -97,6 +97,7 @@ const resolveAllEncodedFunctionArgs = (
       input.unlocker.params ?? [],
       libauthTransaction.inputs[inputIndex],
       includePrivateKeys,
+      input.unlocker.contract.artifact.structs,
     );
   });
 };
@@ -573,8 +574,9 @@ const resolveEncodedFunctionArgs = (
   params: FunctionArgument[],
   libauthInput: Input,
   includePrivateKeys: boolean,
+  structs?: readonly ArtifactStruct[],
 ): EncodedFunctionArgument[] => {
-  const encodedArgs = encodeFunctionArguments(abiFunction, params);
+  const encodedArgs = encodeFunctionArguments(abiFunction, params, structs);
   if (includePrivateKeys || !encodedArgs.some((arg) => arg instanceof SignatureTemplate)) {
     return encodedArgs;
   }

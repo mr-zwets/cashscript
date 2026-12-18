@@ -8,7 +8,23 @@ export {
   type EncodedFunctionArgument,
   encodeFunctionArgument,
 } from './Argument.js';
-export type { Artifact, AbiFunction, AbiInput } from '@cashscript/utils';
+export { evalPureFunction, createPureEvaluator, PureFunctionEvaluationError, type PureFunctionSource } from './pure-eval.js';
+export {
+  createStructCodec,
+  type Artifact,
+  type AbiFunction,
+  type AbiInput,
+  type ArtifactStruct,
+  type ArtifactStructField,
+  type ArtifactPureFunction,
+  type PureFunctionReturn,
+  type PureFunctionFrame,
+  type StructCodec,
+  type StructFieldInput,
+  type StructFieldOutput,
+  type StructInputRecord,
+  type StructOutputRecord,
+} from '@cashscript/utils';
 export * as utils from '@cashscript/utils';
 export * from './interfaces.js';
 export * from './Errors.js';

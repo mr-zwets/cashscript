@@ -1,6 +1,7 @@
 #! /usr/bin/env node
 import { binToHex } from '@bitauth/libauth';
 import {
+  Artifact,
   asmToScript,
   calculateBytesize,
   CompilerOptions,
@@ -17,6 +18,7 @@ import {
   compileFileWithIR,
   compileMast,
   compileMastAsync,
+  compilePureLibraryFile,
   superoptimizeArtifact,
   superoptimizeAsm,
   version,
@@ -35,6 +37,8 @@ program
   .option('-s, --size', 'Display the size in bytes of the compiled bytecode.')
   .option('-S, --skip-enforce-function-parameter-types', 'Do not enforce function parameter types.')
   .option('-L, --skip-enforce-locktime-guard', 'Do not inject a tx.time guard when tx.locktime is used.')
+  .option('--export-pure', 'Export context-free pure global functions as executable bytecode in the artifact.')
+  .option('--pure-library', 'Compile a standalone contract-less .cash library file to a pure-function library artifact.')
   .option('-m, --mast', 'Compile multi-arm contract into a May 2026 CashVM MAST artifact.')
   .option('--ir', 'Compile using the CashIR v2 SSA backend.')
   .option('--superopt', 'Run the verified CashVM superoptimizer (cashc-opt).')
@@ -94,9 +98,38 @@ async function run(): Promise<void> {
   const compilerOptions: CompilerOptions = {
     enforceFunctionParameterTypes: !opts.skipEnforceFunctionParameterTypes,
     enforceLocktimeGuard: !opts.skipEnforceLocktimeGuard,
+    ...(opts.exportPure ? { exportPureFunctions: true } : {}),
   };
 
   try {
+    if (opts.pureLibrary) {
+      ensure(
+        !(
+          opts.mast ||
+          opts.ir ||
+          opts.superopt ||
+          opts.superoptOutline ||
+          opts.asm ||
+          opts.hex ||
+          opts.opcount ||
+          opts.size
+        ),
+        'Flag --pure-library cannot be combined with --mast, --ir, --superopt, --superopt-outline, --asm, --hex, --opcount, or --size',
+      );
+      const libraryArtifact = compilePureLibraryFile(sourceFile, compilerOptions);
+      const formattedLibrary = formatArtifact(libraryArtifact as unknown as Artifact, opts.format);
+      if (outputFile) {
+        const outputDir = path.dirname(outputFile);
+        if (!fs.existsSync(outputDir)) {
+          fs.mkdirSync(outputDir, { recursive: true });
+        }
+        fs.writeFileSync(outputFile, formattedLibrary);
+      } else {
+        console.log(formattedLibrary);
+      }
+      return;
+    }
+
     let artifact = opts.ir
       ? compileFileWithIR(sourceFile, compilerOptions).artifact
       : compileFile(sourceFile, compilerOptions);

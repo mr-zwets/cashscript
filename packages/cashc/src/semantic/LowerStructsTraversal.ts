@@ -69,9 +69,18 @@ export class LowerStructsTraversal extends AstTraversal {
 
     node.functions.forEach((func) => {
       func.parameters.forEach((parameter) => {
+        if (parameter.type instanceof StructType) {
+          parameter.structName = parameter.type.name;
+        }
         parameter.type = lowerType(parameter.type);
       });
       if (func.returnTypes) {
+        const returnStructNames = func.returnTypes.map((returnType) =>
+          returnType instanceof StructType ? returnType.name : undefined,
+        );
+        if (returnStructNames.some((name) => name !== undefined)) {
+          func.returnStructNames = returnStructNames;
+        }
         func.returnTypes = func.returnTypes.map(lowerType);
       }
 
@@ -129,6 +138,9 @@ export class LowerStructsTraversal extends AstTraversal {
   }
 
   visitParameter(node: ParameterNode): Node {
+    if (node.type instanceof StructType) {
+      node.structName = node.type.name;
+    }
     node.type = lowerType(node.type);
     if (node.symbol) {
       node.symbol.type = lowerType(node.symbol.type);

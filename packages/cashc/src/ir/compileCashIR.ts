@@ -18,6 +18,7 @@ import { CompileOptions, CompileStringOptions, DEFAULT_COMPILER_OPTIONS } from '
 import { createDiskResolver, createMemoryResolver, ImportResolver, resolveDependencies } from '../dependency-resolution.js';
 import { MissingContractError } from '../Errors.js';
 import { parseCode, parsePragmas } from '../parser.js';
+import { compilePureFunctions } from '../pure/compilePureFunctions.js';
 import DeadCodeEliminationTraversal from '../semantic/DeadCodeEliminationTraversal.js';
 import EnsureFinalRequireTraversal from '../semantic/EnsureFinalRequireTraversal.js';
 import EnsureFunctionsSafeTraversal from '../semantic/EnsureFunctionsSafeTraversal.js';
@@ -57,6 +58,7 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
     enforceFunctionParameterTypes:
       compilerOptions.enforceFunctionParameterTypes ?? DEFAULT_COMPILER_OPTIONS.enforceFunctionParameterTypes,
     enforceLocktimeGuard: compilerOptions.enforceLocktimeGuard ?? DEFAULT_COMPILER_OPTIONS.enforceLocktimeGuard,
+    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: true } : {}),
   };
 
   checkVersionConstraints(parsePragmas(code));
@@ -79,6 +81,9 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
   }
   ast = ast.accept(new LowerStructsTraversal(mergedOptions.enforceFunctionParameterTypes)) as Ast;
   ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
+
+  const pureFunctions = mergedOptions.exportPureFunctions ? compilePureFunctions(ast, mergedOptions) : undefined;
+
   ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
 
   // CashIR pipeline: AST -> SSA IR -> IR Optimisations -> Stack+Altstack Scheduler -> Peephole
@@ -98,7 +103,7 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
   };
 
   const fingerprint = computeBytecodeFingerprintWithConstructorArgs(scheduled.optimisedScript, constructorParamLength);
-  const artifact = generateArtifact(ast, scheduled.optimisedScript, code, debug, mergedOptions, fingerprint);
+  const artifact = generateArtifact(ast, scheduled.optimisedScript, code, debug, mergedOptions, fingerprint, pureFunctions);
 
   return {
     artifact,

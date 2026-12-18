@@ -2,7 +2,15 @@ export * from './Errors.js';
 export { AsmStackError } from './asm/verifyAsmStack.js';
 export * from './Warnings.js';
 export * as utils from '@cashscript/utils';
-export { compileFile, compileString, type CompileOptions, type CompileStringOptions } from './compiler.js';
+export {
+  compileFile,
+  compilePureLibraryFile,
+  compilePureLibraryString,
+  compileString,
+  type CompileOptions,
+  type CompileStringOptions,
+} from './compiler.js';
+export { compilePureFunctions, isContextFreePureFunction, type PureLibraryArtifact } from './pure/compilePureFunctions.js';
 export {
   compileMast,
   compileMastAsync,

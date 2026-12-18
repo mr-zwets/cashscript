@@ -341,4 +341,161 @@ describe('Packed Commitment Structs (e2e)', () => {
     expect(() => validTx.debug()).not.toThrow();
     await expect(validTx.send()).resolves.toBeDefined();
   });
+
+  it('encodes and decodes commitments with contract.structs and accepts typed struct arguments (#544)', async () => {
+    const artifact = compileString(loanVaultSource);
+    const provider = new MockNetworkProvider();
+
+    // Pass a typed struct object directly to the constructor (using artifact.constructorInputs[0].struct)
+    const contract = new Contract(artifact, [{ id: '01', debt: '000000000000', redeemed: '00' }], { provider });
+
+    const tokenCategory = randomToken().category;
+    const inputCommitment = contract.structs.LoanState.encodeHex({
+      id: '01',
+      debt: 'e80300000000',
+      redeemed: '00',
+    });
+    const decodedInput = contract.structs.LoanState.decode(inputCommitment);
+    expect(decodedInput).toEqual({
+      id: hexToBin('01'),
+      debt: hexToBin('e80300000000'),
+      redeemed: hexToBin('00'),
+    });
+
+    const expectedOutputCommitment = contract.structs.LoanState.encodeHex({
+      ...decodedInput,
+      debt: '580200000000',
+    });
+
+    const utxo = randomUtxo({
+      satoshis: 100_000n,
+      token: {
+        category: tokenCategory,
+        amount: 0n,
+        nft: { capability: 'mutable', commitment: inputCommitment },
+      },
+    });
+    provider.addUtxo(contract.tokenAddress, utxo);
+    const [contractUtxo] = await contract.getUtxos();
+
+    const validTx = new TransactionBuilder({ provider })
+      .addInput(contractUtxo, contract.unlock.repayWithUpdate(400n))
+      .addOutput({
+        to: contract.tokenAddress,
+        amount: 99_000n,
+        token: {
+          category: tokenCategory,
+          amount: 0n,
+          nft: { capability: 'mutable', commitment: expectedOutputCommitment },
+        },
+      });
+
+    expect(() => validTx.debug()).not.toThrow();
+    await expect(validTx.send()).resolves.toBeDefined();
+  });
+
+  it('accepts typed struct objects in contract.unlock for dynamic-tail structs and rejects invalid objects (#544)', async () => {
+    const artifact = compileString(`
+      struct MemoPacket {
+        byte tag;
+        bytes2 nonce;
+        bytes memo;
+      }
+
+      contract MemoVault() {
+        function bumpNonce(MemoPacket expected) {
+          MemoPacket current = MemoPacket(tx.inputs[this.activeInputIndex].nftCommitment);
+          require(current.tag == 0xaa, "Wrong tag");
+          MemoPacket next = current.with({ nonce: toPaddedBytes(int(current.nonce) + 1, 2) });
+          require(next == expected, "Expected mismatch");
+          require(tx.outputs[0].nftCommitment == next, "Output mismatch");
+        }
+      }
+    `);
+
+    const provider = new MockNetworkProvider();
+    const contract = new Contract(artifact, [], { provider });
+
+    const tokenCategory = randomToken().category;
+    const inputCommitment = contract.structs.MemoPacket.encodeHex({
+      tag: 'aa',
+      nonce: '0500',
+      memo: '1122334455667788',
+    });
+    const expectedNext = {
+      tag: 'aa',
+      nonce: '0600',
+      memo: '1122334455667788',
+    };
+    const expectedNextHex = contract.structs.MemoPacket.encodeHex(expectedNext);
+
+    const utxo = randomUtxo({
+      satoshis: 100_000n,
+      token: {
+        category: tokenCategory,
+        amount: 0n,
+        nft: { capability: 'mutable', commitment: inputCommitment },
+      },
+    });
+    provider.addUtxo(contract.tokenAddress, utxo);
+    const [contractUtxo] = await contract.getUtxos();
+
+    // Passing a typed struct object to contract.unlock.bumpNonce succeeds
+    const validTx = new TransactionBuilder({ provider })
+      .addInput(contractUtxo, contract.unlock.bumpNonce(expectedNext))
+      .addOutput({
+        to: contract.tokenAddress,
+        amount: 99_000n,
+        token: {
+          category: tokenCategory,
+          amount: 0n,
+          nft: { capability: 'mutable', commitment: expectedNextHex },
+        },
+      });
+
+    expect(() => validTx.debug()).not.toThrow();
+    await expect(validTx.send()).resolves.toBeDefined();
+
+    // Failing tx using a typed struct object still debugs and produces Bitauth URI cleanly
+    const utxo2 = randomUtxo({
+      satoshis: 100_000n,
+      token: {
+        category: tokenCategory,
+        amount: 0n,
+        nft: { capability: 'mutable', commitment: inputCommitment },
+      },
+    });
+    provider.addUtxo(contract.tokenAddress, utxo2);
+    const [contractUtxo2] = (await contract.getUtxos()).filter((u) => u.txid === utxo2.txid);
+
+    const mismatchTx = new TransactionBuilder({ provider })
+      .addInput(contractUtxo2, contract.unlock.bumpNonce({ tag: 'aa', nonce: '0700', memo: '1122334455667788' }))
+      .addOutput({
+        to: contract.tokenAddress,
+        amount: 99_000n,
+        token: {
+          category: tokenCategory,
+          amount: 0n,
+          nft: { capability: 'mutable', commitment: expectedNextHex },
+        },
+      });
+    expect(mismatchTx).toFailRequireWith('Expected mismatch');
+
+    // Invalid struct object field typo / wrong size throws immediately
+    expect(() => contract.unlock.bumpNonce({ tag: 'aa', noncee: '0600', nonce: '0600', memo: '' })).toThrow(
+      /Unexpected field 'noncee'/,
+    );
+    expect(() => contract.unlock.bumpNonce({ tag: 'aabb', nonce: '0600', memo: '' })).toThrow(/requires exactly 1 bytes/);
+
+    // Passing a plain object to a non-struct parameter throws clearly
+    const nonStructArtifact = compileString(`
+      contract Plain() {
+        function check(bytes8 raw) {
+          require(raw.length == 8);
+        }
+      }
+    `);
+    const plainContract = new Contract(nonStructArtifact, [], { provider });
+    expect(() => plainContract.unlock.check({ raw: '0000000000000000' })).toThrow(/not a struct/);
+  });
 });

@@ -1,11 +1,35 @@
 export interface CompilerOptions {
   enforceFunctionParameterTypes?: boolean;
   enforceLocktimeGuard?: boolean;
+  exportPureFunctions?: boolean;
 }
 
 export interface AbiInput {
   name: string;
   type: string;
+  struct?: string;
+}
+
+export interface PureFunctionReturn {
+  type: string;
+  struct?: string;
+}
+
+export interface PureFunctionFrame {
+  id: number;
+  name: string;
+  sourceFile?: string;
+  requires: readonly RequireStatement[];
+}
+
+export interface ArtifactPureFunction {
+  name: string;
+  inputs: readonly AbiInput[];
+  returns: readonly PureFunctionReturn[];
+  /** Self-contained executable CashVM bytecode (hex-encoded binary): dependency OP_DEFINE closure + target OP_INVOKE. */
+  bytecode: string;
+  /** Optional frame-local require statements for surfacing require() error messages on VM failure. */
+  frames?: readonly PureFunctionFrame[];
 }
 
 export interface AbiFunction {
@@ -93,6 +117,7 @@ export interface Artifact {
   constructorInputs: readonly AbiInput[];
   abi: readonly AbiFunction[];
   structs?: readonly ArtifactStruct[];
+  pureFunctions?: readonly ArtifactPureFunction[];
   bytecode: string;
   source: string;
   debug?: DebugInformation;

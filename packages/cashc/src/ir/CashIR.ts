@@ -1,4 +1,5 @@
 import {
+  AbiInput,
   BytesType,
   encodeBool,
   encodeInt,
@@ -251,7 +252,7 @@ export interface IRFunction {
   sourceFile?: string;
   location?: SingleLocationData;
   endLocation?: SingleLocationData;
-  parameters?: Array<{ name: string; type: string }>;
+  parameters?: AbiInput[];
   // Entry stack top-to-bottom (index 0 is top of VM stack on function entry)
   entryStack: ValueId[];
   contractParams: ValueId[];

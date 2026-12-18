@@ -135,6 +135,9 @@ export class FunctionDefinitionNode extends Node implements Named {
   // Raw CashAssembly body for typed `asm function` declarations (#157 / #214).
   asmBody?: Script;
 
+  // Original struct type names for each return type, preserved before LowerStructsTraversal lowers `returnTypes`.
+  returnStructNames?: (string | undefined)[];
+
   constructor(
     public kind: FunctionKind,
     public name: string,
@@ -152,6 +155,9 @@ export class FunctionDefinitionNode extends Node implements Named {
 
 export class ParameterNode extends Node implements Named, Typed {
   symbol?: Symbol;
+
+  // Original struct type name preserved before LowerStructsTraversal lowers `type` to `bytesN` / `bytes`.
+  structName?: string;
 
   constructor(
     public type: Type,

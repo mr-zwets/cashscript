@@ -3,6 +3,8 @@ import {
   AbiFunction,
   AbiInput,
   Artifact,
+  ArtifactPureFunction,
+  ArtifactStruct,
   asmToScript,
   bytecodeToScript,
   calculateBytesize,
@@ -41,6 +43,8 @@ export interface MastArtifact {
   contractName: string;
   constructorInputs: readonly AbiInput[];
   abi: readonly AbiFunction[];
+  structs?: readonly ArtifactStruct[];
+  pureFunctions?: readonly ArtifactPureFunction[];
   /** Compact witness-supplied MAST dispatcher script in ASM format (without constructor arg pushes). */
   dispatcherAsm: string;
   /** Compact witness-supplied MAST dispatcher bytecode as hex. */
@@ -179,6 +183,8 @@ function finalizeMastArtifact(artifact: Artifact, rawLeaves: RawMastLeaf[]): Mas
     contractName: artifact.contractName,
     constructorInputs: artifact.constructorInputs,
     abi: artifact.abi,
+    ...(artifact.structs ? { structs: artifact.structs } : {}),
+    ...(artifact.pureFunctions ? { pureFunctions: artifact.pureFunctions } : {}),
     dispatcherAsm: scriptToAsm(dispatcherScript),
     dispatcherBytecodeHex: binToHex(dispatcherBytecode),
     dispatcherBytesize: dispatcherBytecode.length,

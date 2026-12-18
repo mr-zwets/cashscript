@@ -1,5 +1,12 @@
 /* eslint-disable */
-import { Artifact, Contract, MockNetworkProvider, SignatureTemplate } from 'cashscript';
+import {
+  Artifact,
+  Contract,
+  MockNetworkProvider,
+  SignatureTemplate,
+  createPureEvaluator,
+  evalPureFunction,
+} from 'cashscript';
 import p2pkhArtifact from '../fixture/p2pkh.artifact';
 import p2pkhArtifactJsonNotConst from '../fixture/p2pkh.json' with { type: 'json' };
 import announcementArtifact from '../fixture/announcement.artifact';
@@ -296,4 +303,154 @@ const provider = new MockNetworkProvider();
     // @ts-expect-error
     console.log(contract.contractType == 'p2s');
   }
+}
+
+// describe('Structs (#544) and Pure Function Evaluation (#546) type inference')
+{
+  const structAndPureArtifact = {
+    contractName: 'TypedLoanVault',
+    constructorInputs: [{ name: 'initial', type: 'bytes8', struct: 'LoanState' }],
+    abi: [
+      {
+        name: 'update',
+        inputs: [
+          { name: 'next', type: 'bytes8', struct: 'LoanState' },
+          { name: 'payment', type: 'int' },
+        ],
+      },
+    ],
+    structs: [
+      {
+        name: 'LoanState',
+        fields: [
+          { name: 'id', type: 'byte', size: 1, offset: 0 },
+          { name: 'debt', type: 'bytes6', size: 6, offset: 1 },
+          { name: 'redeemed', type: 'byte', size: 1, offset: 7 },
+        ],
+        fixedSize: 8,
+        hasDynamicTail: false,
+      },
+    ],
+    pureFunctions: [
+      {
+        name: 'calcDebt',
+        inputs: [
+          { name: 'loan', type: 'bytes8', struct: 'LoanState' },
+          { name: 'payment', type: 'int' },
+        ],
+        returns: [{ type: 'bytes8', struct: 'LoanState' }],
+        bytecode: '',
+      },
+      {
+        name: 'divmod',
+        inputs: [
+          { name: 'a', type: 'int' },
+          { name: 'b', type: 'int' },
+        ],
+        returns: [{ type: 'int' }, { type: 'int' }],
+        bytecode: '',
+      },
+      {
+        name: 'checkNonZero',
+        inputs: [{ name: 'x', type: 'int' }],
+        returns: [],
+        bytecode: '',
+      },
+      {
+        name: 'zeroArgConst',
+        inputs: [],
+        returns: [{ type: 'int' }],
+        bytecode: '',
+      },
+    ],
+    bytecode: 'OP_1',
+    source: '',
+    compiler: { name: 'cashc', version: '0.14.0' },
+    updatedAt: '2026-12-18T00:00:00.000Z',
+  } as const;
+
+  // Constructor accepts both typed struct objects and raw bytes/hex
+  const contract = new Contract(structAndPureArtifact, [{ id: '01', debt: '000000000000', redeemed: '00' }], { provider });
+  new Contract(structAndPureArtifact, ['0100000000000000'], { provider });
+  new Contract(structAndPureArtifact, [new Uint8Array(8)], { provider });
+
+  // @ts-expect-error missing struct field in constructor arg
+  new Contract(structAndPureArtifact, [{ id: '01', debt: '000000000000' }], { provider });
+  // @ts-expect-error unknown struct field in constructor arg
+  new Contract(structAndPureArtifact, [{ id: '01', debtt: '000000000000', redeemed: '00' }], { provider });
+  // @ts-expect-error wrong primitive type for struct constructor arg
+  new Contract(structAndPureArtifact, [123n], { provider });
+
+  // contract.structs codecs are strongly typed
+  const encodedLoan: Uint8Array = contract.structs.LoanState.encode({ id: '01', debt: '000000000000', redeemed: '00' });
+  const encodedLoanHex: string = contract.structs.LoanState.encodeHex({ id: '01', debt: '000000000000', redeemed: '00' });
+  const decodedLoan = contract.structs.LoanState.decode(encodedLoan);
+  const decodedId: Uint8Array = decodedLoan.id;
+  const decodedDebt: Uint8Array = decodedLoan.debt;
+  console.log(encodedLoanHex, decodedId, decodedDebt);
+
+  // @ts-expect-error unknown struct name on contract.structs
+  contract.structs.UnknownStruct;
+  // @ts-expect-error wrong field value type in codec.encode
+  contract.structs.LoanState.encode({ id: 1n, debt: '000000000000', redeemed: '00' });
+  // @ts-expect-error unknown property on decoded struct
+  decodedLoan.nonExistent;
+
+  // contract.unlock accepts both struct objects and raw bytes
+  contract.unlock.update({ id: '01', debt: '000000000000', redeemed: '01' }, 100n);
+  contract.unlock.update('0100000000000001', 100n);
+  // @ts-expect-error missing field in struct unlock arg
+  contract.unlock.update({ id: '01', debt: '000000000000' }, 100n);
+
+  // contract.eval strongly infers parameter types and return types (struct, tuple, void, 0-arg)
+  const nextLoan: { id: Uint8Array; debt: Uint8Array; redeemed: Uint8Array } = contract.eval.calcDebt(
+    { id: '01', debt: 'e80300000000', redeemed: '00' },
+    400n,
+  );
+  const nextLoanFromHex: { id: Uint8Array; debt: Uint8Array; redeemed: Uint8Array } = contract.eval.calcDebt(
+    '01e8030000000000',
+    400n,
+  );
+  const [quotient, remainder]: [bigint, bigint] = contract.eval.divmod(17n, 5n);
+  const voidRes: void = contract.eval.checkNonZero(1n);
+  const answer: bigint = contract.eval.zeroArgConst();
+  console.log(nextLoan, nextLoanFromHex, quotient, remainder, voidRes, answer);
+
+  // @ts-expect-error unknown pure function name on contract.eval
+  contract.eval.unknownFn();
+  // @ts-expect-error wrong arg type on contract.eval
+  contract.eval.divmod(17n, '5');
+  // @ts-expect-error wrong return type assignment from contract.eval
+  const badReturn: string = contract.eval.zeroArgConst();
+  console.log(badReturn);
+
+  // Standalone createPureEvaluator & evalPureFunction typing + required-args soundness
+  const standalone = createPureEvaluator(structAndPureArtifact);
+  const standaloneDiff: [bigint, bigint] = standalone.divmod(10n, 3n);
+  const evalDirect: [bigint, bigint] = evalPureFunction(structAndPureArtifact, 'divmod', [10n, 3n]);
+  const evalZeroArgOmitted: bigint = evalPureFunction(structAndPureArtifact, 'zeroArgConst');
+  const evalZeroArgEmpty: bigint = evalPureFunction(structAndPureArtifact, 'zeroArgConst', []);
+  console.log(standaloneDiff, evalDirect, evalZeroArgOmitted, evalZeroArgEmpty);
+
+  // @ts-expect-error omitting required args on non-nullary pure function
+  evalPureFunction(structAndPureArtifact, 'divmod');
+  // @ts-expect-error wrong tuple arg types on evalPureFunction
+  evalPureFunction(structAndPureArtifact, 'divmod', [10n, '3']);
+  // @ts-expect-error unknown function name on evalPureFunction
+  evalPureFunction(structAndPureArtifact, 'notDefined', []);
+
+  // Artifacts without structs / pureFunctions have empty structs & eval maps
+  const p2pkhContract = new Contract(p2pkhArtifact, [alicePkh], { provider });
+  // @ts-expect-error p2pkhArtifact has no structs
+  p2pkhContract.structs.LoanState;
+  // @ts-expect-error p2pkhArtifact has no pureFunctions
+  p2pkhContract.eval.anything();
+
+  // Widened Artifact allows dynamic access to structs, eval, and evalPureFunction
+  const widenedArtifact = structAndPureArtifact as unknown as Artifact;
+  const widenedContract = new Contract(widenedArtifact, ['0100000000000000'], { provider });
+  widenedContract.structs.LoanState.encode({ id: '01', debt: '000000000000', redeemed: '00' });
+  widenedContract.eval.divmod(10n, 3n);
+  evalPureFunction(widenedArtifact, 'divmod', [10n, 3n]);
+  evalPureFunction(widenedArtifact, 'zeroArgConst');
 }

@@ -1,8 +1,13 @@
 import { hexToBin, isHex } from '@bitauth/libauth';
 import {
   AbiFunction,
+  AbiInput,
   Artifact,
+  ArtifactStruct,
   BytesType,
+  StructCodec,
+  StructInputRecord,
+  createStructCodec,
   encodeBool,
   encodeInt,
   encodeString,
@@ -12,7 +17,7 @@ import {
 import { TypeError } from './Errors.js';
 import SignatureTemplate from './SignatureTemplate.js';
 
-export type ConstructorArgument = bigint | boolean | string | Uint8Array;
+export type ConstructorArgument = bigint | boolean | string | Uint8Array | StructInputRecord;
 export type FunctionArgument = ConstructorArgument | SignatureTemplate;
 
 export type EncodedConstructorArgument = Uint8Array;
@@ -109,6 +114,48 @@ export function encodeFunctionArgument(argument: FunctionArgument, typeStr: stri
   return argument;
 }
 
+const structCodecCache = new WeakMap<ArtifactStruct, StructCodec>();
+
+export const getCachedStructCodec = (schema: ArtifactStruct): StructCodec => {
+  let codec = structCodecCache.get(schema);
+  if (!codec) {
+    codec = createStructCodec(schema);
+    structCodecCache.set(schema, codec);
+  }
+  return codec;
+};
+
+export const isStructInputRecord = (arg: unknown): arg is StructInputRecord => {
+  if (typeof arg !== 'object' || arg === null) return false;
+  const proto = Object.getPrototypeOf(arg);
+  return proto === Object.prototype || proto === null;
+};
+
+export const encodeAbiInputArgument = (
+  argument: FunctionArgument,
+  input: AbiInput,
+  structs?: readonly ArtifactStruct[],
+  encodeFunction: EncodeFunction = encodeFunctionArgument,
+): EncodedFunctionArgument => {
+  if (!isStructInputRecord(argument)) {
+    return encodeFunction(argument, input.type);
+  }
+
+  if (!input.struct) {
+    throw new Error(
+      `Parameter '${input.name}' of type '${input.type}' is not a struct and cannot accept an object argument`,
+    );
+  }
+
+  const schema = structs?.find((struct) => struct.name === input.struct);
+  if (!schema) {
+    throw new Error(`Struct schema '${input.struct}' for parameter '${input.name}' was not found in artifact.structs`);
+  }
+
+  const encodedStruct = getCachedStructCodec(schema).encode(argument);
+  return encodeFunction(encodedStruct, input.type);
+};
+
 export const encodeConstructorArguments = (
   artifact: Artifact,
   constructorArgs: ConstructorArgument[],
@@ -119,7 +166,9 @@ export const encodeConstructorArguments = (
     throw new Error('Cannot use signatures in constructor');
   }
 
-  const encodedArgs = constructorArgs.map((arg, i) => encodeFunction(arg, artifact.constructorInputs[i].type));
+  const encodedArgs = constructorArgs.map((arg, i) =>
+    encodeAbiInputArgument(arg, artifact.constructorInputs[i], artifact.structs, encodeFunction),
+  );
 
   return encodedArgs as Uint8Array[];
 };
@@ -127,9 +176,12 @@ export const encodeConstructorArguments = (
 export const encodeFunctionArguments = (
   abiFunction: AbiFunction,
   functionArgs: FunctionArgument[],
+  structs?: readonly ArtifactStruct[],
   encodeFunction: EncodeFunction = encodeFunctionArgument,
 ): EncodedFunctionArgument[] => {
-  const encodedArgs = functionArgs.map((arg, i) => encodeFunction(arg, abiFunction.inputs[i].type));
+  const encodedArgs = functionArgs.map((arg, i) =>
+    encodeAbiInputArgument(arg, abiFunction.inputs[i], structs, encodeFunction),
+  );
 
   return encodedArgs;
 };
