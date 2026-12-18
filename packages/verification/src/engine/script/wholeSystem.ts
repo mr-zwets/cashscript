@@ -73,10 +73,18 @@ export interface BuildConfig {
   nOutputs: number;
   /** Category ids the consensus tally is enforced over. */
   categories: number[];
+  /** Category ids marked adversarial (untrusted): omitted from consensus tallies while keeping distinct category ids. */
+  adversarialCategories?: number[];
   contracts: SystemContract[];
   /** Track which inputs' tokens each function reads (needed by single-use properties). */
   trackReads?: boolean;
   maxPathsPerFunction?: number;
+  /** Per-loop iteration limit passed to the symbolic interpreter. */
+  maxLoopIterations?: number;
+  /** Free-slot guard: throws `RangeError` if `nOutputs <= walksOutputs.from`. */
+  walksOutputs?: { from: number };
+  /** Contracts whose bytecode constraints are replaced with unconstrained acceptance (for load-bearing ablation). */
+  unconstrainedContracts?: string[];
   /** How immutable-commitment matching is encoded in `base` consensus rules (default: `'full'`). */
   matchMode?: MatchMode;
 }
@@ -99,12 +107,23 @@ export interface FunctionSite {
   readLits: Map<number, Bool>;
 }
 
-/** A site where the capacity, not the contract, pruned a path: it read an index the bound does not carry. */
+export type CutReason = 'capacity' | 'loop-budget' | 'path-budget';
+
+/** A site where a verification bound (capacity, loop iterations, or path budget) cut symbolic exploration. */
 export interface CutSite {
+  /** Canonical identifier `${contract}.${fn}@${index}`. */
+  id: string;
+  contract: string;
+  fn: string;
+  /** `${contract}.${fn}`. */
   name: string;
   index: number;
-  /** The reads that pruned it, as `in9` / `out11`. */
+  /** Why exploration was cut at this site. */
+  reason: CutReason;
+  /** The reads that pruned it when `reason === 'capacity'`, as `in9` / `out11`. */
   reads: string[];
+  /** Human-readable detail when `reason` is `'loop-budget'` or `'path-budget'`. */
+  detail?: string;
 }
 
 export interface BuildStats {
@@ -163,16 +182,22 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   const contractImplications = new Map<number, Bool[]>();
   const liveInputsByScript = new Map<number, Set<number>>();
   const readers = new Map<number, { scriptId: number; index: number; exact: Bool; over: Bool }[]>();
+  const unconstrainedSet = new Set(config.unconstrainedContracts ?? []);
+  const adversarialSet = new Set(config.adversarialCategories ?? []);
+  const talliedCategories = config.categories.filter((c) => !adversarialSet.has(c));
   let maxOutputIndex = -1;
   let totalPaths = 0;
 
   for (const contract of config.contracts) {
+    const isUnconstrained = unconstrainedSet.has(contract.name);
     let code: ScriptOps | undefined;
     let inlineError: string | undefined;
-    try {
-      code = inlineFunctions(asmToScript(contract.artifact.bytecode));
-    } catch (error) {
-      inlineError = (error as Error).message;
+    if (!isUnconstrained) {
+      try {
+        code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+      } catch (error) {
+        inlineError = (error as Error).message;
+      }
     }
     const seededContract = attachOpaqueIntSeedVals(z3, tx, contract);
     const cDefs: Bool[] = [];
@@ -185,9 +210,9 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
     for (let index = 0; index < config.nInputs; index += 1) {
       const builtSites: SiteBuild[] = [];
       for (const abiIndex of seededContract.abiIndices) {
-        const site = buildSite(z3, tx, config, seededContract, code, inlineError, abiIndex, index);
+        const site = buildSite(z3, tx, config, seededContract, code, inlineError, abiIndex, index, isUnconstrained);
         maxOutputIndex = Math.max(maxOutputIndex, site.maxOutputIndex);
-        if (site.cut) cutSites.push(site.cut);
+        cutSites.push(...site.cuts);
         sites.push(site.site);
         totalPaths += site.site.paths;
         builtSites.push(site);
@@ -253,9 +278,9 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   };
   return {
     tx,
-    categories: config.categories.slice(),
+    categories: talliedCategories,
     matchMode,
-    base: [...consensusRules(z3, tx, config.categories, { matchMode }), ...noBurnInputs],
+    base: [...consensusRules(z3, tx, talliedCategories, { matchMode }), ...noBurnInputs],
     definitions,
     implications,
     deadExclusions,
@@ -285,9 +310,25 @@ function validateBuildConfig(config: BuildConfig): void {
   if (!Number.isInteger(config.nOutputs) || config.nOutputs < 1) {
     throw new RangeError(`nOutputs must be a positive integer, got ${config.nOutputs}`);
   }
+  if (config.walksOutputs !== undefined) {
+    const { from } = config.walksOutputs;
+    if (!Number.isInteger(from) || from < 0) {
+      throw new RangeError(`walksOutputs.from must be a non-negative integer, got ${from}`);
+    }
+    if (config.nOutputs <= from) {
+      throw new RangeError(
+        `nOutputs (${config.nOutputs}) must be greater than walksOutputs.from (${from}) to leave at least one free output slot`,
+      );
+    }
+  }
   for (const category of config.categories) {
     if (!Number.isInteger(category) || category < 1 || category >= GENESIS_BASE) {
       throw new RangeError(`declared category id ${category} must be in 1..${GENESIS_BASE - 1}`);
+    }
+  }
+  for (const category of config.adversarialCategories ?? []) {
+    if (!Number.isInteger(category) || category < 1 || category >= GENESIS_BASE) {
+      throw new RangeError(`adversarial category id ${category} must be in 1..${GENESIS_BASE - 1}`);
     }
   }
   const seenScripts = new Set<number>();
@@ -312,7 +353,7 @@ interface SiteBuild {
   site: FunctionSite;
   definitions: Bool[];
   commonConstraints: Bool[];
-  cut?: CutSite;
+  cuts: CutSite[];
   maxOutputIndex: number;
 }
 
@@ -325,6 +366,7 @@ function buildSite(
   inlineError: string | undefined,
   abiIndex: number,
   index: number,
+  isUnconstrained = false,
 ): SiteBuild {
   const fn = contract.artifact.abi[abiIndex];
   const name = `${contract.name}.${fn.name}`;
@@ -344,7 +386,9 @@ function buildSite(
   const stats: InterpretStats = { maxOutputIndex: -1 };
   let paths: Path[];
   let havoc: string | undefined;
-  if (code === undefined) {
+  if (isUnconstrained) {
+    paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
+  } else if (code === undefined) {
     havoc = inlineError ?? 'failed to inline contract functions';
     paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
   } else {
@@ -355,10 +399,44 @@ function buildSite(
       paths = [{ constraints: [], reads: config.trackReads ? tx.inputs.map((_utxo, k) => k) : [] }];
     }
   }
-  const cut =
-    stats.beyondCapacity === undefined
-      ? undefined
-      : { name, index, reads: stats.beyondCapacity.map((read) => `${read.side}${read.index}`).sort() };
+  const cuts: CutSite[] = [];
+  const siteId = `${name}@${index}`;
+  if (stats.beyondCapacity !== undefined && stats.beyondCapacity.length > 0) {
+    cuts.push({
+      id: siteId,
+      contract: contract.name,
+      fn: fn.name,
+      name,
+      index,
+      reason: 'capacity',
+      reads: stats.beyondCapacity.map((read) => `${read.side}${read.index}`).sort(),
+    });
+  }
+  if (havoc !== undefined) {
+    if (/loop fuel exhausted/.test(havoc)) {
+      cuts.push({
+        id: siteId,
+        contract: contract.name,
+        fn: fn.name,
+        name,
+        index,
+        reason: 'loop-budget',
+        reads: [],
+        detail: havoc,
+      });
+    } else if (/path explosion|branch explosion/.test(havoc)) {
+      cuts.push({
+        id: siteId,
+        contract: contract.name,
+        fn: fn.name,
+        name,
+        index,
+        reason: 'path-budget',
+        reads: [],
+        detail: havoc,
+      });
+    }
+  }
 
   // Factor constraints shared by EVERY path of this site so the solver propagates common invariants (e.g.
   // same-slot token/script preservation) without opening path disjunctions.
@@ -417,7 +495,7 @@ function buildSite(
     },
     definitions,
     commonConstraints: common,
-    cut,
+    cuts,
     maxOutputIndex: stats.maxOutputIndex,
   };
 }
@@ -495,6 +573,7 @@ function interpretSite(
     trackReads: config.trackReads === true,
     ...(contract.literals ? { literals: contract.literals } : {}),
     maxPaths: contract.maxPaths ?? config.maxPathsPerFunction ?? 4096,
+    ...(config.maxLoopIterations === undefined ? {} : { maxLoopIterations: config.maxLoopIterations }),
   });
   // Run once per count the capacity allows (inputs: the active index needs at least index + 1): exact, as the counts
   // are exclusive and exhaustive. Tried in order, each only when the plainer run cannot resolve an index or loop bound.
@@ -534,7 +613,10 @@ function interpretSite(
     return list;
   };
   const strategies = [...buildStrategies(false), ...buildStrategies(true)];
+  const isBudgetError = (err: unknown): boolean =>
+    /loop fuel exhausted|path explosion|branch explosion/.test((err as Error).message);
   let failure: unknown;
+  let budgetFailure: unknown;
   for (const strategy of strategies) {
     const attemptStats: InterpretStats = { maxOutputIndex: -1 };
     try {
@@ -544,6 +626,7 @@ function interpretSite(
       if (attemptStats.beyondCapacity !== undefined) stats.beyondCapacity = attemptStats.beyondCapacity;
       return result;
     } catch (error) {
+      if (isBudgetError(error)) budgetFailure ??= error;
       failure ??= error;
       if (
         !/cannot resolve index from |symbolic index|loop fuel exhausted|path explosion|branch explosion/.test(
@@ -554,7 +637,7 @@ function interpretSite(
       }
     }
   }
-  throw failure;
+  throw budgetFailure ?? failure;
 }
 
 // Attach a shared symbolic integer value to each opaque `int` constructor argument of a contract so linear

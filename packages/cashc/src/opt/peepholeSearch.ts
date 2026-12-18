@@ -1,6 +1,7 @@
 import { flattenBinArray } from '@bitauth/libauth';
 import { Op, type OpOrData, type Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
 import { decodeSmallNonNegInt, encodeSmallNonNegIntOp } from './stackSynth.js';
+import type { ScriptSplice } from './types.js';
 import { fingerprintFragment, matchesFingerprint, type VerificationGate } from './verifyGate.js';
 
 const BLOCK_BARRIERS = new Set<number>([
@@ -546,6 +547,7 @@ export interface PeepholePassResult {
     costMinDelta?: number;
     costMaxDelta?: number;
   }>;
+  splices: ScriptSplice[];
 }
 
 /**
@@ -569,6 +571,7 @@ export async function runPeepholeSearchPass(
 
   const outScript: Script = [...script];
   const applied: PeepholePassResult['rewrites'] = [];
+  const splices: ScriptSplice[] = [];
   let changed = false;
 
   const blocks = splitBasicBlocks(outScript);
@@ -648,6 +651,14 @@ export async function runPeepholeSearchPass(
             if (proof.accepted) {
               const deltaOps = att.repl.length - (att.e - att.s);
               outScript.splice(att.s, att.e - att.s, ...att.repl);
+              splices.push({
+                scope: { kind: 'main' },
+                start: att.s,
+                deleteCount: att.e - att.s,
+                insertCount: att.repl.length,
+                beforeOps: beforeSlice,
+                afterOps: [...att.repl],
+              });
               blockEnd += deltaOps;
               applied.push({
                 beforeAsm,
@@ -672,5 +683,5 @@ export async function runPeepholeSearchPass(
     }
   }
 
-  return { script: outScript, changed, rewrites: applied };
+  return { script: outScript, changed, rewrites: applied, splices };
 }

@@ -21,6 +21,17 @@ export interface CommitmentShape {
   length?: number;
   // at least this many bytes (verification extension)
   minLength?: number;
+  // disjunction of allowed exact byte lengths, e.g. [24, 36] (verification extension)
+  lengths?: number[];
+}
+
+export interface CompanionSpec {
+  contract: string;
+  offset: 1 | -1;
+  // companion UTXO commitment carries a 32-byte token/category ID (nft ∧ commitmentLength >= 32)
+  holdsTokenId?: boolean;
+  // allowed exact byte lengths for the companion UTXO commitment
+  commitmentLengths?: number[];
 }
 
 export interface TokenShape {
@@ -50,7 +61,9 @@ export interface ContractKind {
   holds: TokenShape[];
   // a UTXO of this contract holding one of its tokens is created with this contract's UTXO at the next output index
   // (extension)
-  companion?: { contract: string; offset: 1 | -1 };
+  companion?: CompanionSpec;
+  // allowed exact commitment byte lengths for UTXOs of this contract (first-class inductive obligation)
+  stateLengths?: number[];
   // functions trusted never to run, with the reason (extension)
   excludeFunctions: Record<string, string>;
 }
@@ -67,6 +80,8 @@ export interface CategoryFacts {
   fungibleSupply: boolean;
   // every NFT of the category is one of the declared kinds or user tokens
   closed: boolean;
+  // attacker is assumed to hold all capabilities/NFTs of this category on arbitrary scripts and commitments
+  adversarial: boolean;
   // the category id as the sources write it (a literal, in VM byte order), when they hard-code it
   id?: string;
 }
@@ -117,15 +132,21 @@ export function parseKinds(json: unknown, file: string): SystemKinds {
   const userTokens = parseUserTokens(root.userTokens ?? {}, categories);
   checkReferences(contracts, userTokens);
   checkCategoryIds(categories);
-  checkUserAuthority(contracts, userTokens);
+  checkUserAuthority(categories, contracts, userTokens);
   return { file, directory: path.dirname(file), categories, contracts, userTokens };
 }
 
 // A user holding a mutable or minting NFT of a category can create NFTs of that category anywhere, so no placement of
-// the category's contract tokens can be guaranteed: such a kinds file is rejected
-function checkUserAuthority(contracts: Map<string, ContractKind>, userTokens: Map<string, UserToken>): void {
+// the category's contract tokens can be guaranteed: such a kinds file is rejected (unless the category is declared
+// adversarial, where the attacker is already assumed to hold full authority over it)
+function checkUserAuthority(
+  categories: Map<string, CategoryFacts>,
+  contracts: Map<string, ContractKind>,
+  userTokens: Map<string, UserToken>,
+): void {
   for (const user of userTokens.values()) {
     if (user.token.capability !== 'mutable' && user.token.capability !== 'minting') continue;
+    if (categories.get(user.token.category)?.adversarial === true) continue;
     const holder = [...contracts.values()].find((kind) =>
       kind.holds.some((token) => token.category === user.token.category),
     );
@@ -155,14 +176,29 @@ function parseCategories(value: unknown): Map<string, CategoryFacts> {
     checkIdentifier(name, 'categories');
     const where = `categories.${name}`;
     const entry = expectObject(raw, where);
-    expectKeys(entry, ['fungibleSupply', 'closed', 'id'], where);
+    expectKeys(entry, ['fungibleSupply', 'closed', 'adversarial', 'untrusted', 'id'], where);
     const id = entry.id === undefined ? undefined : expectHex(entry.id, `${where}.id`);
     if (id !== undefined && id.length !== 64) throw new KindsError(`${where}.id: expected 32 bytes`);
+    const closed = optionalBoolean(entry.closed, `${where}.closed`) ?? false;
+    const fungibleSupply = optionalBoolean(entry.fungibleSupply, `${where}.fungibleSupply`) ?? true;
+    const advFlag = optionalBoolean(entry.adversarial, `${where}.adversarial`);
+    const untrustedFlag = optionalBoolean(entry.untrusted, `${where}.untrusted`);
+    if (advFlag !== undefined && untrustedFlag !== undefined && advFlag !== untrustedFlag) {
+      throw new KindsError(`${where}: adversarial and untrusted disagree`);
+    }
+    const adversarial = advFlag ?? untrustedFlag ?? false;
+    if (closed && adversarial) {
+      throw new KindsError(`${where}: a category cannot be both closed and adversarial`);
+    }
+    if (adversarial && !fungibleSupply) {
+      throw new KindsError(`${where}: an adversarial category cannot declare fungibleSupply: false`);
+    }
     result.set(name, {
       name,
       id,
-      fungibleSupply: optionalBoolean(entry.fungibleSupply, `${where}.fungibleSupply`) ?? true,
-      closed: optionalBoolean(entry.closed, `${where}.closed`) ?? false,
+      fungibleSupply,
+      closed,
+      adversarial,
     });
   }
   return result;
@@ -175,11 +211,29 @@ function parseContracts(value: unknown, categories: Map<string, CategoryFacts>):
     checkIdentifier(name, 'contracts');
     const where = `contracts.${name}`;
     const entry = expectObject(raw, where);
-    expectKeys(entry, ['source', 'artifact', 'parameters', 'arguments', 'holds', 'companion', 'excludeFunctions'], where);
+    expectKeys(
+      entry,
+      [
+        'source',
+        'artifact',
+        'parameters',
+        'arguments',
+        'holds',
+        'companion',
+        'companionHoldsTokenId',
+        'companionCommitmentLengths',
+        'stateLengths',
+        'excludeFunctions',
+      ],
+      where,
+    );
     if ((entry.source === undefined) === (entry.artifact === undefined)) {
       throw new KindsError(`${where}: give exactly one of source and artifact`);
     }
     const holdsRaw = entry.holds === undefined ? [] : Array.isArray(entry.holds) ? entry.holds : [entry.holds];
+    const companion = parseContractCompanion(entry, where);
+    const stateLengths =
+      entry.stateLengths === undefined ? undefined : parseLengthList(entry.stateLengths, `${where}.stateLengths`);
     result.set(name, {
       name,
       ...(entry.source === undefined ? {} : { source: expectString(entry.source, `${where}.source`) }),
@@ -187,7 +241,8 @@ function parseContracts(value: unknown, categories: Map<string, CategoryFacts>):
       parameters: parseParameters(entry.parameters ?? {}, `${where}.parameters`, categories),
       arguments: parseArguments(entry.arguments ?? {}, `${where}.arguments`),
       holds: holdsRaw.map((token, index) => parseToken(token, `${where}.holds[${index}]`, categories)),
-      ...(entry.companion === undefined ? {} : { companion: parseCompanion(entry.companion, `${where}.companion`) }),
+      ...(companion === undefined ? {} : { companion }),
+      ...(stateLengths === undefined ? {} : { stateLengths }),
       excludeFunctions: parseReasons(entry.excludeFunctions ?? {}, `${where}.excludeFunctions`),
     });
   }
@@ -218,13 +273,81 @@ function parseArguments(value: unknown, where: string): Record<string, ArgumentV
   return result;
 }
 
-// `"Contract"` (created at the next output index) or `{ "contract": "Contract", "offset": 1 | -1 }`
-function parseCompanion(value: unknown, where: string): { contract: string; offset: 1 | -1 } {
+function parseContractCompanion(entry: Record<string, unknown>, where: string): CompanionSpec | undefined {
+  const topTokenId = optionalBoolean(entry.companionHoldsTokenId, `${where}.companionHoldsTokenId`);
+  const topLengths =
+    entry.companionCommitmentLengths === undefined
+      ? undefined
+      : parseLengthList(entry.companionCommitmentLengths, `${where}.companionCommitmentLengths`);
+  if (entry.companion === undefined) {
+    if (topTokenId !== undefined || topLengths !== undefined) {
+      throw new KindsError(`${where}: companionHoldsTokenId/companionCommitmentLengths require companion to be declared`);
+    }
+    return undefined;
+  }
+  const base = parseCompanion(entry.companion, `${where}.companion`);
+  if (topTokenId !== undefined && base.holdsTokenId !== undefined && topTokenId !== base.holdsTokenId) {
+    throw new KindsError(`${where}: companion.holdsTokenId and companionHoldsTokenId disagree`);
+  }
+  if (topLengths !== undefined && base.commitmentLengths !== undefined) {
+    throw new KindsError(`${where}: specify companion commitment lengths in one place`);
+  }
+  const holdsTokenId = base.holdsTokenId ?? topTokenId;
+  const commitmentLengths = base.commitmentLengths ?? topLengths;
+  return {
+    contract: base.contract,
+    offset: base.offset,
+    ...(holdsTokenId === true ? { holdsTokenId: true } : {}),
+    ...(commitmentLengths === undefined ? {} : { commitmentLengths }),
+  };
+}
+
+// `"Contract"` (created at the next output index) or
+// `{ "contract": "Contract", "offset"?: 1 | -1, "holdsTokenId"?: boolean, "commitmentLengths"?: number[] }`
+function parseCompanion(
+  value: unknown,
+  where: string,
+): { contract: string; offset: 1 | -1; holdsTokenId?: boolean; commitmentLengths?: number[] } {
   if (typeof value === 'string') return { contract: expectString(value, where), offset: 1 };
   const entry = expectObject(value, where);
-  expectKeys(entry, ['contract', 'offset'], where);
-  if (entry.offset !== 1 && entry.offset !== -1) throw new KindsError(`${where}.offset: expected 1 or -1`);
-  return { contract: expectString(entry.contract, `${where}.contract`), offset: entry.offset };
+  expectKeys(
+    entry,
+    ['contract', 'offset', 'holdsTokenId', 'companionHoldsTokenId', 'commitmentLengths', 'companionCommitmentLengths'],
+    where,
+  );
+  const offset = entry.offset === undefined ? 1 : entry.offset;
+  if (offset !== 1 && offset !== -1) throw new KindsError(`${where}.offset: expected 1 or -1`);
+  const h1 = optionalBoolean(entry.holdsTokenId, `${where}.holdsTokenId`);
+  const h2 = optionalBoolean(entry.companionHoldsTokenId, `${where}.companionHoldsTokenId`);
+  if (h1 !== undefined && h2 !== undefined && h1 !== h2) {
+    throw new KindsError(`${where}: holdsTokenId and companionHoldsTokenId disagree`);
+  }
+  const holdsTokenId = h1 ?? h2;
+  if (entry.commitmentLengths !== undefined && entry.companionCommitmentLengths !== undefined) {
+    throw new KindsError(`${where}: give one of commitmentLengths and companionCommitmentLengths`);
+  }
+  const rawLengths = entry.commitmentLengths ?? entry.companionCommitmentLengths;
+  const commitmentLengths = rawLengths === undefined ? undefined : parseLengthList(rawLengths, `${where}.commitmentLengths`);
+  return {
+    contract: expectString(entry.contract, `${where}.contract`),
+    offset,
+    ...(holdsTokenId === undefined ? {} : { holdsTokenId }),
+    ...(commitmentLengths === undefined ? {} : { commitmentLengths }),
+  };
+}
+
+export function parseLengthList(value: unknown, where: string): number[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new KindsError(`${where}: expected a non-empty array of integers from 0 to 128`);
+  }
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item < 0 || item > 128) {
+      throw new KindsError(`${where}: expected an integer from 0 to 128`);
+    }
+    seen.add(item);
+  }
+  return [...seen].sort((a, b) => a - b);
 }
 
 function parseReasons(value: unknown, where: string): Record<string, string> {
@@ -263,6 +386,7 @@ function parseToken(value: unknown, where: string, categories: Map<string, Categ
       'commitmentPrefix',
       'commitmentLength',
       'commitmentMinLength',
+      'commitmentLengths',
       'unique',
       'singleUse',
     ],
@@ -274,12 +398,17 @@ function parseToken(value: unknown, where: string, categories: Map<string, Categ
   if (!['none', 'mutable', 'minting', 'fungible'].includes(capability)) {
     throw new KindsError(`${where}.capability: expected none, mutable, minting or fungible`);
   }
+  const unique = optionalBoolean(entry.unique, `${where}.unique`) ?? false;
+  const singleUse = optionalBoolean(entry.singleUse, `${where}.singleUse`) ?? false;
+  if (categories.get(category)?.adversarial === true && (unique || singleUse)) {
+    throw new KindsError(`${where}: cannot declare unique or singleUse on adversarial category "${category}"`);
+  }
   return {
     category,
     capability: capability as Capability,
     commitment: parseCommitment(entry, where, capability as Capability),
-    unique: optionalBoolean(entry.unique, `${where}.unique`) ?? false,
-    singleUse: optionalBoolean(entry.singleUse, `${where}.singleUse`) ?? false,
+    unique,
+    singleUse,
   };
 }
 
@@ -288,12 +417,14 @@ function parseCommitment(
   where: string,
   capability: Capability,
 ): CommitmentShape | undefined {
-  const given = ['commitment', 'commitmentPrefix', 'commitmentLength', 'commitmentMinLength'].filter(
+  const given = ['commitment', 'commitmentPrefix', 'commitmentLength', 'commitmentMinLength', 'commitmentLengths'].filter(
     (key) => entry[key] !== undefined,
   );
   if (given.length === 0) return undefined;
   if (given.length > 1) {
-    throw new KindsError(`${where}: give one of commitment, commitmentPrefix, commitmentLength, commitmentMinLength`);
+    throw new KindsError(
+      `${where}: give one of commitment, commitmentPrefix, commitmentLength, commitmentMinLength, commitmentLengths`,
+    );
   }
   if (capability === 'fungible') throw new KindsError(`${where}: a fungible-only token has no commitment`);
   if (entry.commitment !== undefined) return { exact: expectHex(entry.commitment, `${where}.commitment`) };
@@ -301,6 +432,9 @@ function parseCommitment(
     const prefix = expectHex(entry.commitmentPrefix, `${where}.commitmentPrefix`);
     if (prefix === '') throw new KindsError(`${where}.commitmentPrefix: empty prefix; leave the commitment out instead`);
     return { prefix };
+  }
+  if (entry.commitmentLengths !== undefined) {
+    return { lengths: parseLengthList(entry.commitmentLengths, `${where}.commitmentLengths`) };
   }
   const key = entry.commitmentLength !== undefined ? 'commitmentLength' : 'commitmentMinLength';
   const length = entry[key];
@@ -322,6 +456,9 @@ function parseUserTokens(value: unknown, categories: Map<string, CategoryFacts>)
       throw new KindsError(`${where}: a user token says single use with "use", not "singleUse"`);
     const tokenFields = Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'use'));
     const token = parseToken(tokenFields, where, categories);
+    if (use === 'singleUse' && categories.get(token.category)?.adversarial === true) {
+      throw new KindsError(`${where}: cannot declare singleUse on adversarial category "${token.category}"`);
+    }
     result.set(name, { name, token: { ...token, singleUse: use === 'singleUse' }, use });
   }
   return result;

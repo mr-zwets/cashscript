@@ -7,6 +7,7 @@ import {
   encodeBool,
   encodeInt,
   encodeNullDataPushOpcode,
+  encodeNullDataScript,
   FullLocationData,
   generateInlineRanges,
   generateSourceMap,
@@ -33,6 +34,7 @@ import {
 import { Class, GlobalFunction } from '../ast/Globals.js';
 import { compileBinaryOp, compileCast, compileNullaryOp, compileTimeOp, compileUnaryOp } from '../generation/utils.js';
 import {
+  computeUseCounts,
   ConstValue,
   encodeConstValue,
   estimateReemitCost,
@@ -464,6 +466,7 @@ class FunctionScheduler {
   private readonly lastStackSnapshot = new Map<ValueId, StackItem>();
 
   private readonly matSet: Set<ValueId>;
+  private readonly valueUseCounts: Map<ValueId, number>;
   private readonly splitParts = new Map<ValueId, { part0?: ValueId; part1?: ValueId }>();
   private readonly callParts = new Map<ValueId, Map<number, ValueId>>();
   // Maps a SplitPart (part 1 = top of stack!) to a downstream Split that consumes it directly
@@ -480,6 +483,7 @@ class FunctionScheduler {
     this.mainStack = [...initialStack];
     this.currentLoc = fn.location ?? DEFAULT_LOC;
     this.matSet = new Set<ValueId>(fn.materializedHints);
+    this.valueUseCounts = computeUseCounts(fn);
     for (const id of initialStack) {
       this.matSet.add(id);
     }
@@ -724,6 +728,8 @@ class FunctionScheduler {
             addPreMatDeps(splitNode.input, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
             addPreMatDeps(splitNode.index, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
           }
+          // Split-chain affinity inside `splitNode.input` may already have scheduled this Split!
+          if (avail.has(id)) return;
           target.push(id);
           avail.add(id);
           if (siblingNeeded && sibling !== undefined) {
@@ -745,8 +751,14 @@ class FunctionScheduler {
               const chainSplitNode = this.fn.values.get(chainSplitId);
               const idxConst =
                 chainSplitNode?.kind === 'Split' && this.fn.values.get(chainSplitNode.index)?.kind === 'Const';
-              if (idxConst && c0Needed && c1Needed && (stmtExprCounts.get(part1Id) ?? 0) <= 1) {
-                addPreMatDeps(c0!, target, futureRefs, futureUncondRefs, stmtExprCounts, true, visited);
+              const exclusiveChainUse = (this.valueUseCounts.get(part1Id) ?? 0) <= 1;
+              if (
+                idxConst &&
+                (stmtExprCounts.get(part1Id) ?? 0) <= 1 &&
+                ((c0Needed && c1Needed) || (exclusiveChainUse && (c0Needed || c1Needed)))
+              ) {
+                const chainTarget = c0Needed ? c0! : c1!;
+                addPreMatDeps(chainTarget, target, futureRefs, futureUncondRefs, stmtExprCounts, true, visited);
               }
             }
           }
@@ -907,9 +919,14 @@ class FunctionScheduler {
     }
 
     // Backward liveness pass knowing exact `availableBefore[i]` AND `preMat[i]`!
+    // Resolve `liveOut` against end-of-block `avail` so values already materialized inside the block
+    // do not force their consumed operands (like old loop phis) to stay artificially live!
     const liveAfter: Set<ValueId>[] = new Array(n);
     const liveBefore: Set<ValueId>[] = new Array(n);
-    let live = new Set<ValueId>(liveOut);
+    let live = new Set<ValueId>();
+    for (const id of liveOut) {
+      this.collectExprExternalRefs(id, avail, live);
+    }
 
     for (let i = n - 1; i >= 0; i -= 1) {
       liveAfter[i] = new Set(live);
@@ -1159,7 +1176,12 @@ class FunctionScheduler {
         this.dropAllDead(new Set());
         this.pushOp(Op.OP_1, ANON);
       } else {
-        this.dropAllDead(liveOut);
+        const availNow = this.currentAvailableSet();
+        const resolvedLiveOut = new Set<ValueId>();
+        for (const id of liveOut) {
+          this.collectExprExternalRefs(id, availNow, resolvedLiveOut);
+        }
+        this.dropAllDead(resolvedLiveOut);
       }
       return;
     }
@@ -1344,7 +1366,12 @@ class FunctionScheduler {
     if (!isTail) {
       this.restoreAltToBase();
       if (!this.fn.isGlobal || (this.fn.returnCount ?? 0) === 0 || liveOut.size > 0) {
-        this.dropAllDead(liveOut);
+        const availNow = this.currentAvailableSet();
+        const resolvedLiveOut = new Set<ValueId>();
+        for (const id of liveOut) {
+          this.collectExprExternalRefs(id, availNow, resolvedLiveOut);
+        }
+        this.dropAllDead(resolvedLiveOut);
       }
     }
   }
@@ -1512,10 +1539,8 @@ class FunctionScheduler {
       }
 
       const thenLiveOut = new Set<ValueId>(targetThenValues.filter((v) => v !== ANON));
-      const availInThen = this.currentAvailableSet();
       for (const phi of livePhis) {
         thenLiveOut.add(phi.thenVal);
-        this.collectExprExternalRefs(phi.thenVal, availInThen, thenLiveOut);
       }
 
       this.controlFlowDepth += 1;
@@ -1595,7 +1620,6 @@ class FunctionScheduler {
       const thenLiveOut = new Set<ValueId>(survivingOuter);
       for (const phi of livePhis) {
         thenLiveOut.add(phi.thenVal);
-        this.collectExprExternalRefs(phi.thenVal, this.currentAvailableSet(), thenLiveOut);
       }
       this.scheduleBlock(stmt.thenBlock, thenLiveOut, false);
       this.restoreAltToBase();
@@ -1608,7 +1632,6 @@ class FunctionScheduler {
       const elseLiveOut = new Set<ValueId>(survivingOuter);
       for (const phi of livePhis) {
         elseLiveOut.add(phi.elseVal);
-        this.collectExprExternalRefs(phi.elseVal, this.currentAvailableSet(), elseLiveOut);
       }
       this.scheduleBlock(stmt.elseBlock!, elseLiveOut, false);
       this.restoreAltToBase();
@@ -1692,10 +1715,8 @@ class FunctionScheduler {
 
         // Schedule loop body
         const bodyLiveOut = new Set<ValueId>(outerLive);
-        const availInBody = this.currentAvailableSet();
         for (const p of orderedPhis) {
           bodyLiveOut.add(p.nextVal);
-          this.collectExprExternalRefs(p.nextVal, availInBody, bodyLiveOut);
         }
         this.scheduleBlock(stmt.body, bodyLiveOut, false);
         this.restoreAltToBase();
@@ -1718,12 +1739,9 @@ class FunctionScheduler {
       } else {
         // do..while loop: body runs first, updates phi slots to nextVal, then condition runs!
         const bodyLiveOut = new Set<ValueId>(outerLive);
-        const availInBody = this.currentAvailableSet();
         for (const p of orderedPhis) {
           bodyLiveOut.add(p.nextVal);
-          this.collectExprExternalRefs(p.nextVal, availInBody, bodyLiveOut);
         }
-        this.collectExprExternalRefs(stmt.condition, availInBody, bodyLiveOut);
         this.scheduleBlock(stmt.body, bodyLiveOut, false);
         this.restoreAltToBase();
 
@@ -1871,18 +1889,50 @@ class FunctionScheduler {
     const prefixLen = m - bottomMatch;
     if (prefixLen === 2 && this.mainStack[0] === targetValues[1] && this.mainStack[1] === targetValues[0]) {
       this.emitSwap();
-    } else if (prefixLen > 1) {
-      // Bring targetValues[prefixLen - 1] down to targetValues[0] to top in reverse order
-      for (let i = prefixLen - 1; i >= 0; i -= 1) {
-        const want = targetValues[i];
-        // Search only within active prefix [0 .. prefixLen - 1] so bottom suffix is untouched!
-        // Search from index (prefixLen - 1) down or 0 up: searching within [prefixLen - 1 - i .. prefixLen - 1]
-        // Wait: after placing elements (prefixLen - 1) .. (i + 1) at the top, those (prefixLen - 1 - i) items
-        // sit at indices 0 .. (prefixLen - 2 - i), and remaining unplaced items sit at indices (prefixLen - 1 - i) .. (prefixLen - 1)!
-        const placedCount = prefixLen - 1 - i;
+    } else if (prefixLen === 3) {
+      const [s0, s1, s2] = this.mainStack;
+      const [t0, t1, t2] = targetValues;
+      if (s1 === t0 && s0 === t1 && s2 === t2) {
+        this.emitSwap();
+      } else if (s2 === t0 && s0 === t1 && s1 === t2) {
+        this.rollIndex(2);
+      } else if (s0 === t0 && s2 === t1 && s1 === t2) {
+        this.rollIndex(2);
+        this.emitSwap();
+      } else if (s2 === t0 && s1 === t1 && s0 === t2) {
+        this.emitSwap();
+        this.rollIndex(2);
+      } else if (s1 === t0 && s2 === t1 && s0 === t2) {
+        this.rollIndex(2);
+        this.rollIndex(2);
+      }
+    } else if (prefixLen > 3) {
+      // Minimal-roll permutation: pin the longest suffix of `targetValues[0..prefixLen-1]`
+      // that already appears as a subsequence of `mainStack[0..prefixLen-1]`, and only roll
+      // the remaining elements to the top in reverse target order!
+      const pinned = new Array<boolean>(prefixLen).fill(false);
+      let stackCursor = prefixLen - 1;
+      let suffixStart = prefixLen;
+      for (let ti = prefixLen - 1; ti >= 0; ti -= 1) {
+        const want = targetValues[ti];
+        let matchIdx = -1;
+        for (let si = stackCursor; si >= 0; si -= 1) {
+          if (this.mainStack[si] === want) {
+            matchIdx = si;
+            break;
+          }
+        }
+        if (matchIdx === -1) break;
+        pinned[matchIdx] = true;
+        stackCursor = matchIdx - 1;
+        suffixStart = ti;
+      }
+
+      for (let ti = suffixStart - 1; ti >= 0; ti -= 1) {
+        const want = targetValues[ti];
         let foundIdx = -1;
-        for (let k = placedCount; k < prefixLen; k += 1) {
-          if (this.mainStack[k] === want) {
+        for (let k = 0; k < prefixLen; k += 1) {
+          if (!pinned[k] && this.mainStack[k] === want) {
             foundIdx = k;
             break;
           }
@@ -1890,7 +1940,13 @@ class FunctionScheduler {
         if (foundIdx === -1) {
           throw new Error(`CashIR internal error: value ${want} missing during stack normalization`);
         }
-        if (foundIdx > 0) this.rollIndex(foundIdx);
+        if (foundIdx > 0) {
+          this.rollIndex(foundIdx);
+          pinned.splice(foundIdx, 1);
+          pinned.unshift(true);
+        } else {
+          pinned[0] = true;
+        }
       }
     }
 
@@ -2627,10 +2683,47 @@ class FunctionScheduler {
     }
 
     if (node.className === Class.LOCKING_BYTECODE_NULLDATA && node.chunks !== undefined) {
-      this.pushOp(hexToBin('6a'), ANON);
-      for (const chunkId of node.chunks) {
+      // Fuse leading compile-time constant chunks (< 256 bytes each, total fused script <= 10,000 bytes)
+      // right into the initial OP_RETURN (0x6a) push; >= 256-byte chunks fall through to the runtime check.
+      const leadingConsts: Uint8Array[] = [];
+      let leadingBytes = 1; // 0x6a OP_RETURN byte
+      let startIdx = 0;
+      while (startIdx < node.chunks.length) {
+        const chunkNode = this.fn.values.get(node.chunks[startIdx]);
+        if (chunkNode?.kind === 'Const') {
+          const raw = encodeConstValue(chunkNode.value);
+          if (raw.byteLength < 256) {
+            const encodedLen = encodeNullDataScript([raw]).byteLength;
+            if (leadingBytes + encodedLen <= 10_000) {
+              leadingConsts.push(raw);
+              leadingBytes += encodedLen;
+              startIdx += 1;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      if (leadingConsts.length > 0) {
+        this.pushOp(encodeNullDataScript([0x6a, ...leadingConsts]), ANON);
+      } else {
+        this.pushOp(hexToBin('6a'), ANON);
+      }
+
+      for (let idx = startIdx; idx < node.chunks.length; idx += 1) {
+        const chunkId = node.chunks[idx];
         const chunkNode = this.fn.values.get(chunkId);
-        if (chunkNode && chunkNode.type instanceof BytesType && chunkNode.type.bound !== undefined) {
+        const constBytes = chunkNode?.kind === 'Const' ? encodeConstValue(chunkNode.value) : undefined;
+        if (constBytes !== undefined && constBytes.byteLength < 256) {
+          const encoded = encodeNullDataScript([constBytes]);
+          this.pushOp(encoded, ANON);
+          this.emitOp(Op.OP_CAT, 2, 1);
+        } else if (
+          chunkNode &&
+          chunkNode.type instanceof BytesType &&
+          chunkNode.type.bound !== undefined &&
+          chunkNode.type.bound < 256
+        ) {
           this.pushOp(encodeNullDataPushOpcode(chunkNode.type.bound), ANON);
           this.evalValue(chunkId, stmtReads, liveAfterStmt);
           this.emitOp(Op.OP_CAT, 2, 1);

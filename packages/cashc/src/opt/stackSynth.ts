@@ -1,4 +1,5 @@
 import { Op, type OpOrData, type Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
+import type { ScriptSplice } from './types.js';
 import type { VerificationGate } from './verifyGate.js';
 
 export type StackOpName =
@@ -1151,6 +1152,7 @@ export interface StackSynthPassResult {
     costMinDelta?: number;
     costMaxDelta?: number;
   }>;
+  splices: ScriptSplice[];
 }
 
 /**
@@ -1171,11 +1173,12 @@ export async function runStackSynthPass(
   const maxWindowOps = options.maxStackWindowOps ?? 10;
   const windows = extractStackWindows(script);
   if (windows.length === 0) {
-    return { script, changed: false, rewrites: [] };
+    return { script, changed: false, rewrites: [], splices: [] };
   }
 
   const outScript: Script = [...script];
   const applied: StackSynthPassResult['rewrites'] = [];
+  const splices: ScriptSplice[] = [];
   let changed = false;
 
   // Process windows right-to-left so earlier script offsets stay valid when splicing
@@ -1204,7 +1207,16 @@ export async function runStackSynthPass(
         'both',
       );
       if (accepted) {
+        const beforeOps = outScript.slice(accepted.start, accepted.end);
         outScript.splice(accepted.start, accepted.end - accepted.start, ...accepted.replScript);
+        splices.push({
+          scope: { kind: 'main' },
+          start: accepted.start,
+          deleteCount: accepted.end - accepted.start,
+          insertCount: accepted.replScript.length,
+          beforeOps,
+          afterOps: [...accepted.replScript],
+        });
         applied.push(accepted.record);
         changed = true;
         windowModified = true;
@@ -1253,7 +1265,16 @@ export async function runStackSynthPass(
           cand.exactDepthAndPeak ? 'exact-only' : 'anchored-only',
         );
         if (accepted) {
+          const beforeOps = outScript.slice(accepted.start, accepted.end);
           outScript.splice(accepted.start, accepted.end - accepted.start, ...accepted.replScript);
+          splices.push({
+            scope: { kind: 'main' },
+            start: accepted.start,
+            deleteCount: accepted.end - accepted.start,
+            insertCount: accepted.replScript.length,
+            beforeOps,
+            afterOps: [...accepted.replScript],
+          });
           applied.push(accepted.record);
           changed = true;
           windowModified = true;
@@ -1264,7 +1285,7 @@ export async function runStackSynthPass(
     }
   }
 
-  return { script: outScript, changed, rewrites: applied };
+  return { script: outScript, changed, rewrites: applied, splices };
 }
 
 async function tryVerifyWithAnchors(

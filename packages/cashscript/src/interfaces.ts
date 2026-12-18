@@ -61,7 +61,16 @@ export interface P2PKHUnlocker extends Unlocker {
 
 export type StandardUnlocker = ContractUnlocker | P2PKHUnlocker;
 
-export type PlaceholderP2PKHUnlocker = Unlocker & { placeholder: true; lockingBytecode: string };
+export type PlaceholderUnlocker = Unlocker & {
+  placeholder: true;
+  lockingBytecode: string;
+  unlockingBytecodeSize?: number;
+};
+
+export type PlaceholderP2PKHUnlocker = PlaceholderUnlocker & {
+  address: string;
+  unlockingBytecodeSize: number;
+};
 
 export type ContractFunctionUnlocker = (...args: FunctionArgument[]) => ContractUnlocker;
 
@@ -77,7 +86,7 @@ export function isStandardUnlocker(unlocker: Unlocker): unlocker is StandardUnlo
   return isContractUnlocker(unlocker) || isP2PKHUnlocker(unlocker);
 }
 
-export function isPlaceholderUnlocker(unlocker: Unlocker): unlocker is PlaceholderP2PKHUnlocker {
+export function isPlaceholderUnlocker(unlocker: Unlocker): unlocker is PlaceholderUnlocker {
   return 'placeholder' in unlocker;
 }
 

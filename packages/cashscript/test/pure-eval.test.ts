@@ -1,5 +1,5 @@
 import { binToHex, hexToBin, secp256k1, sha256 } from '@bitauth/libauth';
-import { Op, Script, encodeInt, scriptToBytecode } from '@cashscript/utils';
+import { ArtifactStruct, Op, Script, encodeInt, scriptToBytecode } from '@cashscript/utils';
 import { compilePureLibraryString, compileString, compileStringWithIR, superoptimizeArtifact } from 'cashc';
 import {
   Contract,
@@ -10,6 +10,7 @@ import {
   TransactionBuilder,
   TypeError as CashScriptTypeError,
   createPureEvaluator,
+  createStructCodecs,
   evalPureFunction,
   randomUtxo,
 } from '../src/index.js';
@@ -567,8 +568,8 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
   `;
 
   it('compiles with both stock cashc and CashIR v2, evaluates pure helpers + structs off-chain, and spends via MockNetworkProvider', async () => {
-    const stockArtifact = compileString(protocolSource, { exportPureFunctions: true });
-    const irArtifact = compileStringWithIR(protocolSource, { exportPureFunctions: true }).artifact;
+    const stockArtifact = compileString(protocolSource, { exportPureFunctions: 'all' });
+    const irArtifact = compileStringWithIR(protocolSource, { exportPureFunctions: 'all' }).artifact;
     const superoptArtifact = (await superoptimizeArtifact(irArtifact)).artifact;
     const strippedArtifact = { ...stockArtifact, debug: undefined };
 
@@ -598,7 +599,7 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
       // Round-trip via contract.structs codec
       const packed = contract.structs.LoanState.encode(updated);
       expect(packed.length).toBe(8);
-      expect(binToHex(contract.structs.LoanState.decode(packed).debt)).toBe('102700000000');
+      expect(binToHex(contract.structs.LoanState.decode(packed).debt as Uint8Array)).toBe('102700000000');
 
       // 3. checkDataSig pure oracle helper
       const msg = new TextEncoder().encode('price=100');
@@ -666,5 +667,230 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
     expect(binToHex(rate.flag)).toBe('00');
 
     expect(evaluator.falsyValues()).toEqual([0n, false, '']);
+  });
+
+  it('infers bigint for int1..int8 struct fields and evaluates intN + nested structs + unsafe_StructName end-to-end', async () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+
+      struct RateCfg {
+        int2 minRate;
+        int2 maxRate;
+      }
+
+      struct AccountState {
+        RateCfg cfg;
+        int6 balance;
+        int1 delta;
+      }
+
+      function applyStep(AccountState state, int step) returns (AccountState, int) {
+        int nextBal = state.balance + step + state.delta;
+        AccountState updated = state.with({
+          cfg: state.cfg.with({ minRate: state.cfg.minRate + 1 }),
+          balance: nextBal,
+        });
+        return updated, nextBal;
+      }
+
+      function unusedHelper(int x) returns (int) {
+        return x * 9;
+      }
+
+      contract AccountVault(AccountState initial) {
+        function step(int amount) {
+          AccountState current = unsafe_AccountState(tx.inputs[this.activeInputIndex].nftCommitment);
+          require(current.cfg == initial.cfg);
+          AccountState next, int nextBal = applyStep(current, amount);
+          require(nextBal >= -1000);
+          require(tx.outputs[0].nftCommitment == next);
+        }
+      }
+    `;
+
+    // Default exportPureFunctions: true only exports reachable `applyStep` (omitting `unusedHelper`)
+    const artifact = compileString(source, { exportPureFunctions: true });
+    expect(artifact.pureFunctions?.map((f) => f.name)).toEqual(['applyStep']);
+
+    const provider = new MockNetworkProvider();
+    const standaloneCodecs = createStructCodecs(artifact);
+    expect(Object.getPrototypeOf(standaloneCodecs)).toBeNull();
+
+    const initialObj = { cfg: { minRate: 5n, maxRate: 100n }, balance: -500n, delta: -2n };
+    const cfgBytes = standaloneCodecs.RateCfg.encode({ minRate: 5n, maxRate: 100n });
+    expect(standaloneCodecs.AccountState.encode(initialObj)).toEqual(
+      standaloneCodecs.AccountState.encode({ cfg: cfgBytes, balance: -500n, delta: -2n }),
+    );
+
+    const contract = new Contract(artifact, [initialObj], { provider });
+
+    // Evaluate pure function off-chain with int1..int8 bigint fields and nested struct input/output
+    const [nextState, nextBal] = contract.eval.applyStep(initialObj, 150n) as [
+      { cfg: { minRate: bigint; maxRate: bigint }; balance: bigint; delta: bigint },
+      bigint,
+    ];
+    expect(nextBal).toBe(-352n);
+    expect(nextState).toEqual({
+      cfg: { minRate: 6n, maxRate: 100n },
+      balance: -352n,
+      delta: -2n,
+    });
+
+    // Also accepts raw bytes for the nested struct field
+    const [nextStateFromRaw, nextBalFromRaw] = contract.eval.applyStep(
+      { cfg: cfgBytes, balance: -500n, delta: -2n },
+      150n,
+    ) as [{ cfg: { minRate: bigint; maxRate: bigint }; balance: bigint; delta: bigint }, bigint];
+    expect(nextBalFromRaw).toBe(-352n);
+    expect(nextStateFromRaw).toEqual(nextState);
+
+    // Spend live via MockNetworkProvider using encoded commitment (both contract.structs and standaloneCodecs)
+    const inputCommitment = contract.structs.AccountState.encodeHex(initialObj);
+    const outputCommitment = contract.structs.AccountState.encodeHex(nextState);
+    expect(standaloneCodecs.AccountState.decode(outputCommitment)).toEqual(nextState);
+    const category = '11'.repeat(32);
+
+    provider.addUtxo(
+      contract.tokenAddress,
+      randomUtxo({
+        satoshis: 100_000n,
+        token: { category, amount: 0n, nft: { capability: 'mutable', commitment: inputCommitment } },
+      }),
+    );
+    const [utxo] = await contract.getUtxos();
+
+    const tx = await new TransactionBuilder({ provider })
+      .addInput(utxo, contract.unlock.step(150n))
+      .addOutput({
+        to: contract.tokenAddress,
+        amount: 99_000n,
+        token: { category, amount: 0n, nft: { capability: 'mutable', commitment: outputCommitment } },
+      })
+      .send();
+    expect(tx.txid).toHaveLength(64);
+
+    // Static type inference check for int1..int8 fields on const artifacts
+    const constIntArtifact = {
+      contractName: 'TypedIntStruct',
+      constructorInputs: [{ name: 's', type: 'bytes7', struct: 'SignedBox' }],
+      abi: [{ name: 'noop', inputs: [] }],
+      structs: [
+        {
+          name: 'SignedBox',
+          fields: [
+            { name: 'flag', type: 'bytes1', size: 1, offset: 0 },
+            { name: 'amount', type: 'int6', size: 6, offset: 1 },
+          ],
+          fixedSize: 7,
+          hasDynamicTail: false,
+        },
+      ],
+      pureFunctions: [],
+      bytecode: 'OP_1',
+      source: '',
+      compiler: { name: 'cashc', version: '0.14.0' },
+      updatedAt: '2026-12-18T00:00:00.000Z',
+    } as const;
+
+    const typedContract = new Contract(constIntArtifact, [{ flag: '01', amount: -42n }], { provider });
+    const encodedBox = typedContract.structs.SignedBox.encode({ flag: '01', amount: -42n });
+    const decodedBox = typedContract.structs.SignedBox.decode(encodedBox);
+    const typedFlag: Uint8Array = decodedBox.flag;
+    const typedAmount: bigint = decodedBox.amount;
+    expect(binToHex(typedFlag)).toBe('01');
+    expect(typedAmount).toBe(-42n);
+
+    if (false as boolean) {
+      // @ts-expect-error int6 field must be bigint, not hex string
+      typedContract.structs.SignedBox.encode({ flag: '01', amount: '000000000000' });
+    }
+  });
+
+  it('memoizes decoded pure-function instructions per ArtifactPureFunction and invalidates when bytecode is mutated', () => {
+    const addBytecode = buildDefinedProgram([{ id: 0, body: [Op.OP_ADD] }], 0);
+    const subBytecode = buildDefinedProgram([{ id: 0, body: [Op.OP_SUB] }], 0);
+
+    const mutableFn = {
+      name: 'op',
+      inputs: [
+        { name: 'a', type: 'int' },
+        { name: 'b', type: 'int' },
+      ],
+      returns: [{ type: 'int' }],
+      bytecode: addBytecode,
+    };
+
+    const source: PureFunctionSource = { pureFunctions: [mutableFn] };
+    const evaluator = createPureEvaluator(source);
+
+    // Repeated calls hit the WeakMap cache and return consistent results
+    expect(evaluator.op(10n, 3n)).toBe(13n);
+    expect(evaluator.op(20n, 5n)).toBe(25n);
+    expect(evalPureFunction(source, 'op', [7n, 2n])).toBe(9n);
+
+    // Mutating bytecode in place invalidates the cache and re-decodes new bytecode
+    mutableFn.bytecode = subBytecode;
+    expect(evaluator.op(10n, 3n)).toBe(7n);
+    expect(evaluator.op(20n, 5n)).toBe(15n);
+
+    // Mutating bytecode to invalid hex invalidates the cache and throws cleanly
+    mutableFn.bytecode = 'zzzz';
+    expect(() => evaluator.op(10n, 3n)).toThrow(PureFunctionEvaluationError);
+
+    // Restoring valid bytecode works again
+    mutableFn.bytecode = addBytecode;
+    expect(evaluator.op(4n, 6n)).toBe(10n);
+  });
+
+  it('createStructCodecs creates null-prototype standalone codec maps including empty/missing structs', () => {
+    const emptyCodecs = createStructCodecs({});
+    expect(Object.getPrototypeOf(emptyCodecs)).toBeNull();
+    expect(Object.keys(emptyCodecs)).toEqual([]);
+
+    const codecs = createStructCodecs(mathAndStructLibrary);
+    expect(Object.getPrototypeOf(codecs)).toBeNull();
+    expect(Object.keys(codecs)).toEqual(['LoanState']);
+    const hex = codecs.LoanState.encodeHex({ id: '01', debt: 'e80300000000', redeemed: '00' });
+    expect(hex).toBe('01e8030000000000');
+    expect(codecs.LoanState.decode(hex)).toEqual({
+      id: hexToBin('01'),
+      debt: hexToBin('e80300000000'),
+      redeemed: hexToBin('00'),
+    });
+  });
+
+  it('invalidates cached struct codecs if a caller mutates source.structs in place', () => {
+    const inner = {
+      name: 'Inner',
+      fields: [{ name: 'val', type: 'int2', size: 2, offset: 0 }],
+      fixedSize: 2,
+      hasDynamicTail: false,
+    };
+    const outer = {
+      name: 'Outer',
+      fields: [{ name: 'inner', type: 'bytes2', struct: 'Inner', size: 2, offset: 0 }],
+      fixedSize: 2,
+      hasDynamicTail: false,
+    };
+
+    const structs: ArtifactStruct[] = [outer];
+    const source: PureFunctionSource = {
+      structs,
+      pureFunctions: [
+        {
+          name: 'echoOuter',
+          inputs: [{ name: 'o', type: 'bytes2', struct: 'Outer' }],
+          returns: [{ type: 'bytes2', struct: 'Outer' }],
+          bytecode: buildDefinedProgram([{ id: 0, body: [Op.OP_NOP] }], 0),
+        },
+      ],
+    };
+
+    // Initially Inner is absent from structs -> decoded inner field stays raw Uint8Array
+    expect(evalPureFunction(source, 'echoOuter', [{ inner: '0500' }])).toEqual({ inner: hexToBin('0500') });
+
+    // Mutate structs array in place to add Inner -> snapshot detects mutation and rebuilds recursive codec
+    structs.push(inner);
+    expect(evalPureFunction(source, 'echoOuter', [{ inner: { val: 5n } }])).toEqual({ inner: { val: 5n } });
   });
 });

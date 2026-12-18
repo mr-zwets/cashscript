@@ -11,12 +11,13 @@
 /** An NFT capability; `none` is an immutable NFT. */
 export type NftCapability = 'none' | 'mutable' | 'minting';
 
-/** The commitment part of a token shape: exact bytes, a prefix, or a length (hex, lowercase, no 0x). */
+/** The commitment part of a token shape: exact bytes, a prefix, a length, a minimum length, or allowed lengths. */
 export interface CommitmentPattern {
   exact?: string;
   prefix?: string;
   length?: number;
   minLength?: number;
+  lengths?: number[];
 }
 
 /** A token shape: an NFT of this category and capability whose commitment fits the pattern. */
@@ -44,6 +45,10 @@ export type UtxoPredicate =
   | { op: 'on'; contract: string }
   // a provably unspendable OP_RETURN output
   | { op: 'burned' }
+  // commitment byte length belongs to the allowed exact lengths set
+  | { op: 'commitmentLength'; lengths: number[] }
+  // commitment byte length is at least minLength
+  | { op: 'commitmentMinLength'; minLength: number }
   | { op: 'not'; arg: UtxoPredicate }
   | { op: 'and'; args: UtxoPredicate[] }
   | { op: 'or'; args: UtxoPredicate[] };
@@ -58,7 +63,7 @@ interface Statement {
 
 /** Every present UTXO satisfies `holds`. */
 export interface StateInvariant extends Statement {
-  kind: 'placement' | 'closure' | 'holder-shape' | 'identity';
+  kind: 'placement' | 'closure' | 'holder-shape' | 'identity' | 'state-lengths';
   /**
    * `declared`: a property of the declarations, reported. `derived`: implied by declared invariants, so its base case
    * is theirs; a helper hypothesis, still discharged like the others.
@@ -77,6 +82,10 @@ export interface PairedInvariant extends Statement {
   holder: UtxoPredicate;
   companion: UtxoPredicate;
   offset: 1 | -1;
+  /** Companion UTXO commitment carries a 32-byte token/category ID (`nft ∧ commitmentLength >= 32`). */
+  companionHoldsTokenId?: boolean;
+  /** Allowed exact byte lengths for the companion UTXO commitment. */
+  companionCommitmentLengths?: number[];
 }
 
 /**
@@ -147,3 +156,5 @@ export const token = (pattern: TokenPattern): UtxoPredicate => ({ op: 'token', p
 export const on = (contract: string): UtxoPredicate => ({ op: 'on', contract });
 export const category = (name: string): UtxoPredicate => ({ op: 'category', category: name });
 export const implies = (a: UtxoPredicate, b: UtxoPredicate): UtxoPredicate => or(not(a), b);
+export const commitmentLength = (...lengths: number[]): UtxoPredicate => ({ op: 'commitmentLength', lengths });
+export const commitmentMinLength = (minLength: number): UtxoPredicate => ({ op: 'commitmentMinLength', minLength });

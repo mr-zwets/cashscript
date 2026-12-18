@@ -184,12 +184,28 @@ export function isContextFreePureFunction(fn: FunctionDefinitionNode): boolean {
 }
 
 /**
+ * Returns the deduplicated transitive dependency closure of all eligible context-free pure
+ * global functions in `ast`. Used by artifact generation to ensure every struct referenced by
+ * an exported pure function (or its helpers) is included in `artifact.structs`.
+ */
+export function collectExportedPureClosure(ast: Ast): FunctionDefinitionNode[] {
+  const closure = new Set<FunctionDefinitionNode>();
+  for (const fn of ast.functions) {
+    if (fn.kind === FunctionKind.GLOBAL && fn.constant === undefined && isContextFreePureFunction(fn)) {
+      for (const dep of collectDependencyClosure(fn)) {
+        closure.add(dep);
+      }
+    }
+  }
+  return [...closure];
+}
+
+/**
  * Compiles every eligible context-free pure top-level global function in `ast` into a
  * self-contained executable CashVM bytecode closure (`OP_DEFINE` dependency table + target `OP_INVOKE`).
  *
- * Must be called AFTER `LowerStructsTraversal` and `LowerGlobalConstantsTraversal`, and BEFORE
- * `DeadCodeEliminationTraversal` drops unreachable global functions. Leaves `ast` and `ast.symbolTable`
- * completely untouched after returning.
+ * Must be called AFTER `LowerStructsTraversal` and `LowerGlobalConstantsTraversal`. Leaves `ast`
+ * and `ast.symbolTable` completely untouched after returning.
  */
 export function compilePureFunctions(ast: Ast, compilerOptions: InternalCompilerOptions = {}): ArtifactPureFunction[] {
   const eligibleFunctions = ast.functions.filter(

@@ -264,9 +264,27 @@ export default class TypeCheckTraversal extends AstTraversal {
     const { symbol, type } = node.identifier;
     if (!symbol) return node; // already checked in symbol table
 
-    // Explicit struct cast: StructName(bytesExpr)
+    // Explicit struct cast: StructName(bytesExpr) or unsafe_StructName(bytesExpr)
     if (symbol.symbolType === SymbolType.STRUCT) {
       const structType = symbol.type as StructType;
+      if (node.isUnsafeStructCast) {
+        if (node.parameters.length !== 1) {
+          throw new InvalidStructOperationError(
+            node,
+            `Unsafe struct cast 'unsafe_${structType.name}(...)' expects 1 bytes argument`,
+          );
+        }
+
+        if (!implicitlyCastable(node.parameters[0].type, new BytesType())) {
+          const syntheticCast = new CastNode(structType, node.parameters[0], true);
+          syntheticCast.location = node.location;
+          throw new CastTypeError(syntheticCast);
+        }
+
+        node.type = structType;
+        return node;
+      }
+
       if (node.parameters.length !== 1) {
         throw new InvalidStructOperationError(
           node,

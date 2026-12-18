@@ -108,6 +108,7 @@ export class ImportNode extends Node {
 
 export class ContractNode extends Node implements Named {
   symbolTable?: SymbolTable;
+  referencedStructs?: Set<string>;
 
   constructor(
     public name: string,
@@ -137,6 +138,9 @@ export class FunctionDefinitionNode extends Node implements Named {
 
   // Original struct type names for each return type, preserved before LowerStructsTraversal lowers `returnTypes`.
   returnStructNames?: (string | undefined)[];
+
+  // Names of structs referenced by this global function (signature or body), used for post-DCE artifact filtering.
+  referencedStructs?: Set<string>;
 
   constructor(
     public kind: FunctionKind,
@@ -403,6 +407,9 @@ export class CastNode extends ExpressionNode implements Typed {
 }
 
 export class FunctionCallNode extends ExpressionNode {
+  // Set when this call is an `unsafe_<StructName>(expr)` escape-hatch cast resolved in SymbolTableTraversal.
+  isUnsafeStructCast?: boolean;
+
   constructor(
     public identifier: IdentifierNode,
     public parameters: ExpressionNode[],

@@ -9,6 +9,7 @@ import {
   encodeIntAsFixedBytes,
   encodeString,
   placeholder,
+  reverseHex,
 } from '../src/index.js';
 
 describe('data utils', () => {
@@ -109,6 +110,28 @@ describe('data utils', () => {
     it('should create a placeholder Uint8Array', () => {
       expect(placeholder(0)).toEqual(hexToBin(''));
       expect(placeholder(10)).toEqual(hexToBin('00000000000000000000'));
+    });
+  });
+
+  describe('reverseHex()', () => {
+    it('should reverse byte order of valid even-length hex strings', () => {
+      expect(reverseHex('')).toBe('');
+      expect(reverseHex('aa')).toBe('aa');
+      expect(reverseHex('01020304')).toBe('04030201');
+      expect(reverseHex('AABBccDd')).toBe('ddccbbaa');
+
+      const txid = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const reversed = reverseHex(txid);
+      expect(reversed).toBe('efcdab8967452301efcdab8967452301efcdab8967452301efcdab8967452301');
+      expect(reverseHex(reversed)).toBe(txid);
+    });
+
+    it('should throw on invalid, odd-length, 0x-prefixed, or non-string inputs', () => {
+      expect(() => reverseHex('0')).toThrow(/Invalid hex string/);
+      expect(() => reverseHex('010')).toThrow(/Invalid hex string/);
+      expect(() => reverseHex('zzzz')).toThrow(/Invalid hex string/);
+      expect(() => reverseHex('0x0102')).toThrow(/Invalid hex string/);
+      expect(() => reverseHex(1234 as unknown as string)).toThrow(/Invalid hex string/);
     });
   });
 });

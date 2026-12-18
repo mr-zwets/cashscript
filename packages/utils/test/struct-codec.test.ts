@@ -68,9 +68,9 @@ describe('createStructCodec', () => {
       const decoded = codec.decode(raw);
 
       raw[0] = 0xff;
-      decoded.debt[0] = 0xaa;
+      (decoded.debt as Uint8Array)[0] = 0xaa;
 
-      expect(binToHex(decoded.id)).toBe('01');
+      expect(binToHex(decoded.id as Uint8Array)).toBe('01');
       expect(raw[1]).toBe(0xe8);
     });
 
@@ -291,6 +291,336 @@ describe('createStructCodec', () => {
           hasDynamicTail: false,
         }),
       ).toThrow(/duplicate field 'a'/);
+    });
+  });
+
+  describe('fixed-width signed integer fields (int1..int8)', () => {
+    const intWidthsSchema: ArtifactStruct = {
+      name: 'SignedRecord',
+      fields: [
+        { name: 'tag', type: 'bytes1', size: 1, offset: 0 },
+        { name: 'i1', type: 'int1', size: 1, offset: 1 },
+        { name: 'i2', type: 'int2', size: 2, offset: 2 },
+        { name: 'i4', type: 'int4', size: 4, offset: 4 },
+        { name: 'i6', type: 'int6', size: 6, offset: 8 },
+        { name: 'i8', type: 'int8', size: 8, offset: 14 },
+      ],
+      fixedSize: 22,
+      hasDynamicTail: false,
+    };
+
+    const codec = createStructCodec(intWidthsSchema);
+
+    it('round-trips zero, positive, negative, and boundary CashVM sign-magnitude values', () => {
+      const max8 = (1n << 63n) - 1n;
+      const min8 = -max8;
+
+      const packed = codec.encode({
+        tag: '01',
+        i1: -127n,
+        i2: 32767n,
+        i4: 0n,
+        i6: -1000n,
+        i8: max8,
+      });
+
+      expect(packed).toHaveLength(22);
+      // i1 = -127 -> ff; i2 = 32767 -> ff7f; i4 = 0 -> 00000000; i6 = -1000 -> e80300000080; i8 = 2^63-1 -> ffffffffffffff7f
+      expect(binToHex(packed)).toBe('01ffff7f00000000e80300000080ffffffffffffff7f');
+      expect(codec.decode(packed)).toEqual({
+        tag: hexToBin('01'),
+        i1: -127n,
+        i2: 32767n,
+        i4: 0n,
+        i6: -1000n,
+        i8: max8,
+      });
+
+      const packedMin = codec.encode({
+        tag: '02',
+        i1: 127n,
+        i2: -32767n,
+        i4: -1n,
+        i6: 1000n,
+        i8: min8,
+      });
+      expect(codec.decode(packedMin)).toEqual({
+        tag: hexToBin('02'),
+        i1: 127n,
+        i2: -32767n,
+        i4: -1n,
+        i6: 1000n,
+        i8: min8,
+      });
+
+      // Negative zero (int1: 0x80, int4: 0x00000080) decodes cleanly to 0n (matching OP_BIN2NUM)
+      const negZeroPacked = hexToBin('01800000000000800000000000000000000000000000');
+      const decodedNegZero = codec.decode(negZeroPacked);
+      expect(decodedNegZero.i1).toBe(0n);
+      expect(decodedNegZero.i4).toBe(0n);
+    });
+
+    it('rejects overflow values and non-bigint inputs clearly', () => {
+      const base = { tag: '01', i1: 0n, i2: 0n, i4: 0n, i6: 0n, i8: 0n };
+      expect(() => codec.encode({ ...base, i1: 128n })).toThrow(/overflows 'int1'/);
+      expect(() => codec.encode({ ...base, i1: -128n })).toThrow(/overflows 'int1'/);
+      expect(() => codec.encode({ ...base, i2: 32768n })).toThrow(/overflows 'int2'/);
+      expect(() => codec.encode({ ...base, i8: 1n << 63n })).toThrow(/overflows 'int8'/);
+      expect(() => codec.encode({ ...base, i8: -(1n << 63n) })).toThrow(/overflows 'int8'/);
+      expect(() => codec.encode({ ...base, i4: '00000000' })).toThrow(/expected bigint for 'int4'/);
+    });
+
+    it('validates intN schema size matches type width', () => {
+      expect(() =>
+        createStructCodec({
+          name: 'BadIntWidth',
+          fields: [{ name: 'n', type: 'int4', size: 8, offset: 0 }],
+          fixedSize: 8,
+          hasDynamicTail: false,
+        }),
+      ).toThrow(/type 'int4' must have size 4, got 8/);
+    });
+  });
+
+  describe('nested struct fields', () => {
+    const innerSchema: ArtifactStruct = {
+      name: 'RateCfg',
+      fields: [
+        { name: 'minRate', type: 'int2', size: 2, offset: 0 },
+        { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+        { name: 'flag', type: 'bytes1', size: 1, offset: 4 },
+      ],
+      fixedSize: 5,
+      hasDynamicTail: false,
+    };
+
+    const outerSchema: ArtifactStruct = {
+      name: 'VaultHeader',
+      fields: [
+        { name: 'cfg', type: 'bytes5', struct: 'RateCfg', size: 5, offset: 0 },
+        { name: 'debt', type: 'int6', size: 6, offset: 5 },
+      ],
+      fixedSize: 11,
+      hasDynamicTail: false,
+    };
+
+    const dynamicInnerSchema: ArtifactStruct = {
+      name: 'TaggedBody',
+      fields: [
+        { name: 'kind', type: 'bytes1', size: 1, offset: 0 },
+        { name: 'payload', type: 'bytes', offset: 1 },
+      ],
+      fixedSize: 1,
+      hasDynamicTail: true,
+    };
+
+    const dynamicOuterSchema: ArtifactStruct = {
+      name: 'Envelope',
+      fields: [
+        { name: 'seq', type: 'int4', size: 4, offset: 0 },
+        { name: 'body', type: 'bytes', struct: 'TaggedBody', offset: 4 },
+      ],
+      fixedSize: 5,
+      hasDynamicTail: true,
+    };
+
+    it('supports standalone createStructCodec(schema) with raw bytes for nested struct fields', () => {
+      const standalone = createStructCodec(outerSchema);
+      const packed = standalone.encode({ cfg: '05000a0001', debt: 500n });
+      expect(binToHex(packed)).toBe('05000a0001f40100000000');
+      expect(standalone.decode(packed)).toEqual({
+        cfg: hexToBin('05000a0001'),
+        debt: 500n,
+      });
+
+      expect(() => standalone.encode({ cfg: { minRate: 5n, maxRate: 10n, flag: '01' }, debt: 500n })).toThrow(
+        /supply 'structs' schemas/,
+      );
+    });
+
+    it('recursively encodes and decodes nested structs when structs schemas are supplied', () => {
+      const structs = [innerSchema, outerSchema];
+      const codec = createStructCodec(outerSchema, structs);
+
+      const packedFromObj = codec.encode({
+        cfg: { minRate: 5n, maxRate: 10n, flag: '01' },
+        debt: 500n,
+      });
+      const packedFromRaw = codec.encode({
+        cfg: '05000a0001',
+        debt: 500n,
+      });
+      expect(packedFromObj).toEqual(packedFromRaw);
+      expect(codec.decode(packedFromObj)).toEqual({
+        cfg: { minRate: 5n, maxRate: 10n, flag: hexToBin('01') },
+        debt: 500n,
+      });
+    });
+
+    it('handles dynamic-tail nested struct fields in both standalone and recursive modes', () => {
+      const standalone = createStructCodec(dynamicOuterSchema);
+      const packedRaw = standalone.encode({ seq: 7n, body: 'aa112233' });
+      expect(binToHex(packedRaw)).toBe('07000000aa112233');
+      expect(standalone.decode(packedRaw)).toEqual({ seq: 7n, body: hexToBin('aa112233') });
+      expect(() => standalone.encode({ seq: 7n, body: '' })).toThrow(/requires at least 1 bytes/);
+      expect(() => standalone.decode('07000000')).toThrow(/requires at least 5 bytes/);
+
+      const recursive = createStructCodec(dynamicOuterSchema, [dynamicInnerSchema, dynamicOuterSchema]);
+      const packedNested = recursive.encode({ seq: 7n, body: { kind: 'aa', payload: '112233' } });
+      expect(packedNested).toEqual(packedRaw);
+      expect(recursive.decode(packedNested)).toEqual({
+        seq: 7n,
+        body: { kind: hexToBin('aa'), payload: hexToBin('112233') },
+      });
+    });
+
+    it('rejects circular nested struct schemas', () => {
+      const cycA: ArtifactStruct = {
+        name: 'CycA',
+        fields: [{ name: 'b', type: 'bytes1', struct: 'CycB', size: 1, offset: 0 }],
+        fixedSize: 1,
+        hasDynamicTail: false,
+      };
+      const cycB: ArtifactStruct = {
+        name: 'CycB',
+        fields: [{ name: 'a', type: 'bytes1', struct: 'CycA', size: 1, offset: 0 }],
+        fixedSize: 1,
+        hasDynamicTail: false,
+      };
+
+      expect(() => createStructCodec(cycA, [cycA, cycB])).toThrow(/circular struct reference/);
+    });
+
+    it('rejects dynamic tail referencing fixed-size inner struct and fixed field referencing dynamic inner struct', () => {
+      const dynamicTailFixedInner: ArtifactStruct = {
+        name: 'BadDynamicTail',
+        fields: [
+          { name: 'seq', type: 'int4', size: 4, offset: 0 },
+          { name: 'cfg', type: 'bytes', struct: 'RateCfg', offset: 4 },
+        ],
+        fixedSize: 9,
+        hasDynamicTail: true,
+      };
+      expect(() => createStructCodec(dynamicTailFixedInner, [innerSchema, dynamicTailFixedInner])).toThrow(
+        /dynamic tail field 'cfg' references fixed-size struct 'RateCfg' and must specify size 5/,
+      );
+
+      const fixedFieldDynamicInner: ArtifactStruct = {
+        name: 'BadFixedField',
+        fields: [
+          { name: 'body', type: 'bytes1', struct: 'TaggedBody', size: 1, offset: 0 },
+          { name: 'seq', type: 'int4', size: 4, offset: 1 },
+        ],
+        fixedSize: 5,
+        hasDynamicTail: false,
+      };
+      expect(() => createStructCodec(fixedFieldDynamicInner, [dynamicInnerSchema, fixedFieldDynamicInner])).toThrow(
+        /fixed-size field 'body' cannot reference dynamic-tail struct 'TaggedBody' with size 1/,
+      );
+    });
+  });
+
+  describe('const-inferred static typing', () => {
+    it('infers exact field names and value types for as-const flat, non-const array, widened, and optional schemas', () => {
+      const rateSchema = {
+        name: 'RateCfg',
+        fields: [
+          { name: 'minRate', type: 'int2', size: 2, offset: 0 },
+          { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+          { name: 'flag', type: 'bytes1', size: 1, offset: 4 },
+        ],
+        fixedSize: 5,
+        hasDynamicTail: false,
+      } as const;
+
+      const vaultSchema = {
+        name: 'VaultHeader',
+        fields: [
+          { name: 'cfg', type: 'bytes5', struct: 'RateCfg', size: 5, offset: 0 },
+          { name: 'debt', type: 'int6', size: 6, offset: 5 },
+        ],
+        fixedSize: 11,
+        hasDynamicTail: false,
+      } as const;
+
+      const rateCodec = createStructCodec(rateSchema);
+      const encodedRate = rateCodec.encode({ minRate: 5n, maxRate: 10n, flag: '01' });
+      const decodedRate = rateCodec.decode(encodedRate);
+      const minRate: bigint = decodedRate.minRate;
+      const flag: Uint8Array = decodedRate.flag;
+      expect(minRate).toBe(5n);
+      expect(binToHex(flag)).toBe('01');
+
+      // as-const tuple structs array
+      const schemas = [rateSchema, vaultSchema] as const;
+      const vaultCodec = createStructCodec(vaultSchema, schemas);
+      const encodedVault = vaultCodec.encode({ cfg: { minRate: 5n, maxRate: 10n, flag: '01' }, debt: 500n });
+      const encodedVaultRaw = vaultCodec.encode({ cfg: encodedRate, debt: 500n });
+      expect(encodedVault).toEqual(encodedVaultRaw);
+
+      const decodedVault = vaultCodec.decode(encodedVault);
+      const nestedMinRate: bigint = decodedVault.cfg.minRate;
+      const nestedFlag: Uint8Array = decodedVault.cfg.flag;
+      const debt: bigint = decodedVault.debt;
+      expect(nestedMinRate).toBe(5n);
+      expect(binToHex(nestedFlag)).toBe('01');
+      expect(debt).toBe(500n);
+
+      // Non-const array literal `[rateSchema, vaultSchema]` also infers exact nested types
+      const nonConstArrayCodec = createStructCodec(vaultSchema, [rateSchema, vaultSchema]);
+      const encodedFromNonConst = nonConstArrayCodec.encode({
+        cfg: { minRate: 7n, maxRate: 12n, flag: '02' },
+        debt: 600n,
+      });
+      const decodedFromNonConst = nonConstArrayCodec.decode(encodedFromNonConst);
+      const nonConstMinRate: bigint = decodedFromNonConst.cfg.minRate;
+      expect(nonConstMinRate).toBe(7n);
+      expect(decodedFromNonConst.debt).toBe(600n);
+
+      // Widened `readonly ArtifactStruct[]` soundly widens nested field input/output (never mis-infers Uint8Array)
+      const widenedStructs: readonly ArtifactStruct[] = [rateSchema, vaultSchema];
+      const widenedVaultCodec = createStructCodec(vaultSchema, widenedStructs);
+      const encodedWidened = widenedVaultCodec.encode({
+        cfg: { minRate: 5n, maxRate: 10n, flag: '01' },
+        debt: 500n,
+      });
+      const decodedWidened = widenedVaultCodec.decode(encodedWidened);
+      expect(decodedWidened.debt).toBe(500n);
+      expect(decodedWidened.cfg).toEqual({ minRate: 5n, maxRate: 10n, flag: hexToBin('01') });
+
+      // Optional `typeof schemas | undefined` soundly unions nested output with Uint8Array
+      const optionalStructs = schemas as typeof schemas | undefined;
+      const optionalVaultCodec = createStructCodec(vaultSchema, optionalStructs);
+      const decodedOptional = optionalVaultCodec.decode(encodedVault);
+      expect(decodedOptional.cfg).toEqual({ minRate: 5n, maxRate: 10n, flag: hexToBin('01') });
+
+      // Explicit generic parameters remain supported on widened ArtifactStruct schemas
+      type CustomInput = { id: Uint8Array | string; debt: Uint8Array | string; redeemed: Uint8Array | string };
+      type CustomOutput = { id: Uint8Array; debt: Uint8Array; redeemed: Uint8Array };
+      const explicitCodec = createStructCodec<CustomInput, CustomOutput>(loanStateSchema);
+      const decodedExplicit = explicitCodec.decode(explicitCodec.encode({ id: '01', debt: '000000000000', redeemed: '00' }));
+      const explicitId: Uint8Array = decodedExplicit.id;
+      expect(binToHex(explicitId)).toBe('01');
+
+      if (false as boolean) {
+        // @ts-expect-error int2 field requires bigint, not string
+        rateCodec.encode({ minRate: '0500', maxRate: 10n, flag: '01' });
+        // @ts-expect-error missing required field
+        rateCodec.encode({ minRate: 5n, maxRate: 10n });
+        // @ts-expect-error unknown property on decoded struct
+        void decodedRate.nonExistent;
+        // @ts-expect-error wrong nested field type
+        vaultCodec.encode({ cfg: { minRate: '0500', maxRate: 10n, flag: '01' }, debt: 500n });
+        // @ts-expect-error unknown property on decoded nested struct
+        void decodedVault.cfg.nonExistent;
+        // @ts-expect-error wrong nested field type with non-const array literal
+        nonConstArrayCodec.encode({ cfg: { minRate: '0700', maxRate: 12n, flag: '02' }, debt: 600n });
+        // @ts-expect-error widened structs output may be StructOutputRecord, not narrowed Uint8Array
+        const badWidenedBytes: Uint8Array = decodedWidened.cfg;
+        void badWidenedBytes;
+        // @ts-expect-error optional structs output may be Uint8Array, not guaranteed decoded object
+        void decodedOptional.cfg.minRate;
+      }
     });
   });
 });

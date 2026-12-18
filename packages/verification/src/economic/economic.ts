@@ -10,17 +10,26 @@
 //      - `SAT` => `COUNTEREXAMPLE` with concrete numeric values for inputs, outputs, struct fields, params, and args.
 
 import { consensusRules } from '../engine/consensus.js';
-import { Script, commitmentSliceAxioms, declareTx, getCommitmentSlice, type SymbolicTx } from '../engine/model.js';
+import {
+  Script,
+  commitmentSliceAxioms,
+  declareTx,
+  getCommitmentSlice,
+  maxScriptNumMagnitude,
+  type SymbolicTx,
+} from '../engine/model.js';
 import {
   ARG,
   argOfLength,
   interpret,
+  MAX_SCRIPT_ELEMENT_SIZE,
   seedInt,
   seedOpaque,
   seedSelector,
   type InterpretOptions,
   type InterpretStats,
   type Path,
+  type RecordedNum2BinSite,
   type SVal,
 } from '../engine/script/interpreter.js';
 import { Op, asmToScript, bytesToBigNum, inlineFunctions, type Script as ScriptOps } from '../engine/script/script.js';
@@ -101,7 +110,69 @@ export interface EconomicVerificationReport {
   system: string;
   bound: { inputs: number; outputs: number };
   invariants: EconomicInvariantResult[];
+  /** Optional `Fits v n` (`OP_NUM2BIN` / `toPaddedBytes`) width-safety report when `checkWidthBounds: true`. */
+  widthChecks?: WidthCheckReport;
   ms: number;
+}
+
+export type WidthSiteStatus = 'PROVED' | 'REFUTED' | 'UNKNOWN';
+
+export interface WidthCheckSiteResult {
+  contract: string;
+  fn: string;
+  /** Opcode index (`ip`) of `OP_NUM2BIN` in the inlined contract script. */
+  ip: number;
+  /** Target byte width `n` (null if the width operand was non-constant/unmodelled). */
+  width: number | null;
+  /** All distinct concrete byte widths reaching this `ip`, when more than one width reaches the same opcode. */
+  widths?: number[];
+  /** Maximum signed magnitude `2^(8*n - 1) - 1` when `0 <= width <= MAX_SCRIPT_ELEMENT_SIZE`. */
+  maxMagnitude?: bigint;
+  status: WidthSiteStatus;
+  logic: EconomicLogic;
+  /** Number of symbolic execution occurrences reaching this `OP_NUM2BIN` site across all active input indices. */
+  paths: number;
+  /** Active input index where the overflow counterexample occurs, when `status === 'REFUTED'`. */
+  activeInputIndex?: number;
+  /** Concrete overflowing integer value of `val`, when `status === 'REFUTED'`. */
+  overflowValue?: bigint;
+  /** Full transaction/parameter/argument counterexample, when `status === 'REFUTED'`. */
+  counterexample?: EconomicModelAssignment;
+  reason?: string;
+  ms: number;
+}
+
+export interface WidthCheckFunctionResult {
+  contract: string;
+  fn: string;
+  status: WidthSiteStatus;
+  sites: WidthCheckSiteResult[];
+  warnings: string[];
+  reason?: string;
+  ms: number;
+}
+
+export interface WidthCheckReport {
+  system: string;
+  bound: { inputs: number; outputs: number };
+  status: WidthSiteStatus;
+  functions: WidthCheckFunctionResult[];
+  ms: number;
+}
+
+export interface WidthBoundsTarget {
+  contract: string;
+  fn: string;
+  /** Optional preconditions assumed to hold on every spend reaching `contract.fn`. */
+  requires?: EconBool[];
+}
+
+export interface WidthBoundsInput {
+  system?: string;
+  contracts: EconomicContractInput[];
+  structs?: Map<string, StructDecl> | StructDecl[];
+  /** Optional list of `(contract, fn)` targets to check (defaults to all ABI functions of all contracts). */
+  targets?: WidthBoundsTarget[];
 }
 
 export interface EconomicVerifyOptions {
@@ -119,6 +190,8 @@ export interface EconomicVerifyOptions {
   smtDir?: string;
   /** Per-function path limit during symbolic interpretation. */
   maxPaths?: number;
+  /** Also run `Fits v n` (`OP_NUM2BIN` / `toPaddedBytes`) width-overflow checks across system contracts. */
+  checkWidthBounds?: boolean;
 }
 
 /** Programmatic contract entry for `verifyEconomicInvariants`. */
@@ -176,7 +249,7 @@ export async function verifyEconomicSystemCash(
     };
   });
 
-  return verifyEconomicInvariants(
+  const report = await verifyEconomicInvariants(
     {
       system: parsed.name,
       contracts,
@@ -185,6 +258,25 @@ export async function verifyEconomicSystemCash(
     },
     options,
   );
+  if (options.checkWidthBounds === true) {
+    const targets: WidthBoundsTarget[] = contracts.flatMap((contract) => {
+      const excluded = parsed.kinds.contracts.get(contract.name)?.excludeFunctions ?? {};
+      return contract.artifact.abi
+        .filter((fn) => !Object.hasOwn(excluded, fn.name))
+        .map((fn) => ({ contract: contract.name, fn: fn.name }));
+    });
+    const widthChecks = await verifyWidthBounds(
+      {
+        system: parsed.name,
+        contracts,
+        structs: parsed.structs,
+        targets,
+      },
+      options,
+    );
+    return { ...report, widthChecks };
+  }
+  return report;
 }
 
 /** Verify a list of struct-aware economic invariants directly against compiled contract artifacts. */
@@ -275,6 +367,510 @@ export async function verifyEconomicInvariants(
   } finally {
     await Promise.all([...preparedByFn.values()].map((p) => p.close()));
   }
+}
+
+/**
+ * Verify `Fits v n` width-safety for every `OP_NUM2BIN(val, n)` (`toPaddedBytes(val, n)`) site in the target contract
+ * functions. For each site with concrete byte width `n` and pre-site path condition `pc`, queries Z3 (in `QF_LIA` or
+ * `QF_NIA`) whether `pc ∧ (val < -(2^(8*n - 1) - 1) ∨ val > 2^(8*n - 1) - 1)` is satisfiable:
+ *  - `UNSAT` => `PROVED` (cannot overflow `n` bytes on any reaching execution)
+ *  - `SAT`   => `REFUTED` with concrete `overflowValue` and transaction/argument counterexample.
+ */
+export async function verifyWidthBounds(
+  input: WidthBoundsInput,
+  options: EconomicVerifyOptions = {},
+): Promise<WidthCheckReport> {
+  const started = Date.now();
+  const structs = mergeArtifactAndDeclaredStructs(input.contracts, input.structs);
+  const contractMap = new Map<string, EconomicContractInput>();
+  const scriptIds = new Map<string, number>();
+  const scriptNames = new Map<number, string>();
+  input.contracts.forEach((contract, idx) => {
+    const id = Script.FIRST_CONTRACT + idx;
+    contractMap.set(contract.name, contract);
+    scriptIds.set(contract.name, id);
+    scriptNames.set(id, contract.name);
+  });
+
+  const targets: WidthBoundsTarget[] =
+    input.targets !== undefined
+      ? input.targets
+      : input.contracts.flatMap((contract) => contract.artifact.abi.map((fn) => ({ contract: contract.name, fn: fn.name })));
+
+  for (const target of targets) {
+    const contract = contractMap.get(target.contract);
+    if (!contract) throw new Error(`width check: unknown contract "${target.contract}"`);
+    if (!contract.artifact.abi.some((f) => f.name === target.fn)) {
+      throw new Error(`width check: contract ${target.contract} has no function "${target.fn}"`);
+    }
+  }
+
+  const pseudoInvariants: EconomicInvariant[] = targets.map((t, idx) => ({
+    name: `width_${idx}`,
+    contract: t.contract,
+    fn: t.fn,
+    requires: t.requires ?? [],
+    assertions: [],
+  }));
+  const maxSlots = maxReferencedSlots(pseudoInvariants);
+  const bound = {
+    inputs: options.inputs ?? Math.max(4, maxSlots.in + 1),
+    outputs: options.outputs ?? Math.max(6, maxSlots.out + 1),
+  };
+
+  const z3 = await getContext();
+  const solverBaseOpts = {
+    timeoutMs: (options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
+    ...(options.z3 === undefined ? {} : { bin: options.z3 }),
+    ...(options.smtDir === undefined ? {} : { smtDir: options.smtDir }),
+  };
+  const maxPaths = options.maxPaths ?? 4096;
+  const interactive = await supportsInteractiveZ3(solverBaseOpts);
+
+  const functions: WidthCheckFunctionResult[] = [];
+  for (const target of targets) {
+    const contract = contractMap.get(target.contract) as EconomicContractInput;
+    const scriptId = scriptIds.get(target.contract) as number;
+    const fnRes = await checkWidthBoundsForFunction(
+      z3,
+      contract,
+      target,
+      scriptId,
+      scriptIds,
+      scriptNames,
+      structs,
+      bound,
+      solverBaseOpts,
+      maxPaths,
+      interactive,
+    );
+    functions.push(fnRes);
+  }
+
+  const status: WidthSiteStatus = functions.some((f) => f.status === 'REFUTED')
+    ? 'REFUTED'
+    : functions.some((f) => f.status === 'UNKNOWN')
+      ? 'UNKNOWN'
+      : 'PROVED';
+
+  return {
+    system: input.system ?? 'width-bounds',
+    bound,
+    status,
+    functions,
+    ms: Date.now() - started,
+  };
+}
+
+export const checkWidthBounds = verifyWidthBounds;
+export const verifyWidthSafety = verifyWidthBounds;
+
+async function checkWidthBoundsForFunction(
+  z3: Z3,
+  contract: EconomicContractInput,
+  target: WidthBoundsTarget,
+  scriptId: number,
+  scriptIds: Map<string, number>,
+  scriptNames: Map<number, string>,
+  structs: Map<string, StructDecl>,
+  bound: { inputs: number; outputs: number },
+  solverBaseOpts: { timeoutMs: number; bin?: string; smtDir?: string },
+  maxPaths: number,
+  interactive: boolean,
+): Promise<WidthCheckFunctionResult> {
+  const started = Date.now();
+  const abiIndex = contract.artifact.abi.findIndex((f) => f.name === target.fn);
+  const fnAbi = contract.artifact.abi[abiIndex];
+  const tx = declareTx(z3, bound.inputs, bound.outputs);
+
+  const requires = target.requires ?? [];
+  const { slices: referencedSlices, slots: referencedSlots } = collectReferencedSlicesAndSlots(
+    [{ name: 'width', contract: target.contract, fn: target.fn, requires, assertions: [] }],
+    structs,
+  );
+
+  const constructorParams = new Map<string, { expr: Num; symbol: string }>();
+  const seeds: SVal[] = contract.artifact.constructorInputs.map((param, idx) => {
+    const providedSeed = contract.seeds?.[idx];
+    if (param.type === 'int') {
+      const concrete = contract.intArguments?.[param.name];
+      const symbol = `${tx.prefix}param.${contract.name}.${param.name}`;
+      const expr = z3.Int.const(symbol);
+      constructorParams.set(param.name, { expr, symbol });
+      if (concrete !== undefined) return constBytes(bigNumToBytes(BigInt(concrete)));
+      if (providedSeed && providedSeed.k === 'bytes') return providedSeed;
+      return seedInt(expr);
+    }
+    return providedSeed ?? seedOpaque;
+  });
+
+  const paramPinConstraints: Bool[] = [];
+  contract.artifact.constructorInputs.forEach((param, idx) => {
+    if (param.type !== 'int') return;
+    const entry = constructorParams.get(param.name);
+    if (!entry) return;
+    const concrete = contract.intArguments?.[param.name];
+    if (concrete !== undefined) {
+      paramPinConstraints.push(entry.expr.eq(z3.Int.val(BigInt(concrete))));
+      return;
+    }
+    const providedSeed = contract.seeds?.[idx];
+    if (providedSeed && providedSeed.k === 'bytes') {
+      paramPinConstraints.push(entry.expr.eq(z3.Int.val(bytesToBigNum(providedSeed.v))));
+    }
+  });
+
+  const functionArgs = new Map<string, { expr: Num; symbol: string }>();
+  const argSlots = fnAbi.inputs.map((_input, k) => {
+    const paramName = fnAbi.inputs[fnAbi.inputs.length - 1 - k].name;
+    const len = z3.Int.const(`${tx.prefix}arglen.${contract.name}.${target.fn}.${paramName}`);
+    const symbol = `${tx.prefix}argval.${contract.name}.${target.fn}.${paramName}`;
+    const val = z3.Int.const(symbol);
+    functionArgs.set(paramName, { expr: val, symbol });
+    return { len, val };
+  });
+
+  let code: ScriptOps;
+  try {
+    code = inlineFunctions(asmToScript(contract.artifact.bytecode));
+  } catch (error) {
+    return {
+      contract: contract.name,
+      fn: target.fn,
+      status: 'UNKNOWN',
+      sites: [],
+      warnings: [],
+      reason: `failed to inline contract bytecode: ${(error as Error).message}`,
+      ms: Date.now() - started,
+    };
+  }
+  const initialStack: SVal[] = [
+    ...fnAbi.inputs.map((_input, k) => (argSlots[k] ? argOfLength(argSlots[k].len, argSlots[k].val) : ARG)),
+    ...(contract.artifact.abi.length > 1 ? [seedSelector(abiIndex)] : []),
+    ...seeds.slice().reverse(),
+  ];
+
+  const warnings: string[] = [];
+  const interpretErrors: string[] = [];
+  const bytecodeExtractedSlices = new Set<string>();
+  const allRecordedSites: RecordedNum2BinSite[] = [];
+  const siteFormulas: Bool[] = [];
+  let totalPaths = 0;
+  let bytecodeNonlinear = false;
+
+  for (let activeIndex = 0; activeIndex < bound.inputs; activeIndex += 1) {
+    const stats: InterpretStats = { maxOutputIndex: -1 };
+    let paths: Path[];
+    try {
+      paths = interpretEconomicSite(
+        z3,
+        tx,
+        code,
+        activeIndex,
+        initialStack,
+        referencedSlices,
+        contract.literals,
+        bound,
+        maxPaths,
+        stats,
+        true,
+      );
+    } catch (error) {
+      interpretErrors.push(`site in${activeIndex}: ${(error as Error).message}`);
+      continue;
+    }
+    if (stats.nonlinear) bytecodeNonlinear = true;
+    if (stats.extractedSlices) {
+      for (const sliceKey of stats.extractedSlices) bytecodeExtractedSlices.add(sliceKey);
+    }
+    if (stats.beyondCapacity && stats.beyondCapacity.length > 0) {
+      const cuts = stats.beyondCapacity.map((c) => `${c.side}${c.index}`).join(', ');
+      warnings.push(`site in${activeIndex} cut paths reading beyond bound: ${cuts}`);
+    }
+    if (stats.num2binSites) {
+      allRecordedSites.push(...stats.num2binSites);
+    }
+    if (paths.length > 0) {
+      totalPaths += paths.length;
+      const pathDisj = any(
+        z3,
+        paths.map((p) => all(z3, p.constraints)),
+      );
+      siteFormulas.push(z3.And(tx.inputs[activeIndex].present, tx.inputs[activeIndex].script.eq(scriptId), pathDisj));
+    }
+  }
+
+  if (interpretErrors.length > 0) {
+    return {
+      contract: contract.name,
+      fn: target.fn,
+      status: 'UNKNOWN',
+      sites: [],
+      warnings,
+      reason: `symbolic interpretation failed: ${interpretErrors.join('; ')}`,
+      ms: Date.now() - started,
+    };
+  }
+
+  const sitesByIp = new Map<number, RecordedNum2BinSite[]>();
+  for (const site of allRecordedSites) {
+    const list = sitesByIp.get(site.ip) ?? [];
+    list.push(site);
+    sitesByIp.set(site.ip, list);
+  }
+  const sortedIps = [...sitesByIp.keys()].sort((a, b) => a - b);
+
+  const reqEnv: EncodeEnv = {
+    z3,
+    tx,
+    structs,
+    scriptIds,
+    constructorParams,
+    functionArgs,
+    sideConstraints: [],
+    nonlinear: false,
+    divPrefix: `${tx.prefix}width_req`,
+    divCounter: 0,
+  };
+  const requireFormulas = requires.map((r) => encodeEconBool(reqEnv, r));
+  const logic: EconomicLogic = bytecodeNonlinear || reqEnv.nonlinear ? 'QF_NIA' : 'QF_LIA';
+
+  const scopedSliceAxioms = commitmentSliceAxioms(z3, tx, {
+    maxNumericSliceBytes: 8,
+    filter: (slice) =>
+      referencedSlots.has(`${slice.side}${slice.index}`) ||
+      bytecodeExtractedSlices.has(`${slice.side}${slice.index}.commit_${slice.offset}_${slice.len}`),
+  });
+  const noBurnInputs = tx.inputs.map((u) => z3.Not(u.script.eq(Script.BURN)));
+  const argLenNonNeg = argSlots.map((a) => a.len.ge(0));
+  const baseTerms: Bool[] = [
+    ...consensusRules(z3, tx, []),
+    ...noBurnInputs,
+    tx.locktime.ge(0),
+    ...argLenNonNeg,
+    ...paramPinConstraints,
+    ...scopedSliceAxioms,
+    ...reqEnv.sideConstraints,
+    ...requireFormulas,
+  ];
+  const baseChunk = toSmtChunk(z3, baseTerms, logic);
+  const baseDeclared = new Set<string>(baseChunk.decls.keys());
+  const baseScript = combineSmtChunks([baseChunk]);
+
+  const pool = interactive
+    ? new Z3WorkerPool({
+        ...(solverBaseOpts.bin === undefined ? {} : { bin: solverBaseOpts.bin }),
+        concurrency: 1,
+        logic,
+        baseScript,
+        initTimeoutMs: Math.max(60_000, solverBaseOpts.timeoutMs),
+        idleTimeoutMs: 2_000,
+      })
+    : null;
+
+  const decideWidthDelta = async (deltaTerms: Bool[], label: string, wantModel: boolean): Promise<Decision> => {
+    const deltaChunk = toSmtChunk(z3, deltaTerms, logic);
+    if (pool === null) {
+      const text = combineSmtChunks([baseChunk, deltaChunk]);
+      return decideNative(text, label, { ...solverBaseOpts, logic });
+    }
+    const decision = await pool.withSession(async (session) => {
+      const emitter = new FrameEmitter(session, baseDeclared);
+      emitter.emitChunk(deltaChunk);
+      return session.checkSat(solverBaseOpts.timeoutMs, wantModel);
+    });
+    if (solverBaseOpts.smtDir !== undefined) {
+      const fullText = `(set-logic ${logic})\n${combineSmtChunks([baseChunk, deltaChunk])}\n(check-sat)\n(get-model)\n`;
+      writeQuery(fullText, label, solverBaseOpts.smtDir);
+    }
+    return decision;
+  };
+
+  const siteResults: WidthCheckSiteResult[] = [];
+  let fnReason: string | undefined;
+  try {
+    for (const ip of sortedIps) {
+      const siteStarted = Date.now();
+      const occurrences = sitesByIp.get(ip) as RecordedNum2BinSite[];
+      const unknownWidth = occurrences.find((o) => o.width === null);
+      if (unknownWidth !== undefined) {
+        siteResults.push({
+          contract: contract.name,
+          fn: target.fn,
+          ip,
+          width: null,
+          status: 'UNKNOWN',
+          logic,
+          paths: occurrences.length,
+          reason: 'non-constant byte width at OP_NUM2BIN',
+          ms: Date.now() - siteStarted,
+        });
+        continue;
+      }
+      const distinctWidths = [...new Set(occurrences.map((o) => o.width as number))].sort((a, b) => a - b);
+      const widthsProp = distinctWidths.length > 1 ? { widths: distinctWidths } : {};
+      const validMag = (w: number): { maxMagnitude: bigint } | Record<string, never> =>
+        w >= 0 && w <= MAX_SCRIPT_ELEMENT_SIZE ? { maxMagnitude: maxScriptNumMagnitude(w) } : {};
+
+      const unknownVal = occurrences.find((o) => o.val === null);
+      if (unknownVal !== undefined) {
+        const w = unknownVal.width as number;
+        siteResults.push({
+          contract: contract.name,
+          fn: target.fn,
+          ip,
+          width: w,
+          ...widthsProp,
+          ...validMag(w),
+          status: 'UNKNOWN',
+          logic,
+          paths: occurrences.length,
+          reason: 'symbolic value at OP_NUM2BIN is opaque/unmodelled',
+          ms: Date.now() - siteStarted,
+        });
+        continue;
+      }
+
+      const overflowValSymbol = `${tx.prefix}n2b_ip${ip}_val`;
+      const overflowValExpr = z3.Int.const(overflowValSymbol);
+      const hitActiveSymbol = `${tx.prefix}n2b_ip${ip}_active`;
+      const hitActiveExpr = z3.Int.const(hitActiveSymbol);
+      const hitWidthSymbol = `${tx.prefix}n2b_ip${ip}_width`;
+      const hitWidthExpr = z3.Int.const(hitWidthSymbol);
+
+      const occDisjuncts = occurrences.map((occ) => {
+        const w = occ.width as number;
+        const val = occ.val as Num;
+        const slot = tx.inputs[occ.activeIndex];
+        let overflowCond: Bool;
+        if (w < 0 || w > MAX_SCRIPT_ELEMENT_SIZE) {
+          overflowCond = z3.Bool.val(true);
+        } else if (w === 0) {
+          overflowCond = val.neq(0);
+        } else {
+          const maxMag = maxScriptNumMagnitude(w);
+          overflowCond = z3.Or(val.lt(z3.Int.val(-maxMag)), val.gt(z3.Int.val(maxMag)));
+        }
+        return all(z3, [
+          slot.present,
+          slot.script.eq(scriptId),
+          ...occ.pathConstraints,
+          overflowValExpr.eq(val),
+          hitActiveExpr.eq(occ.activeIndex),
+          hitWidthExpr.eq(w),
+          overflowCond,
+        ]);
+      });
+
+      const decision = await decideWidthDelta([any(z3, occDisjuncts)], `width-${contract.name}-${target.fn}-ip${ip}`, true);
+
+      const defaultWidth = distinctWidths[0];
+      if (decision.verdict === 'unsat') {
+        siteResults.push({
+          contract: contract.name,
+          fn: target.fn,
+          ip,
+          width: defaultWidth,
+          ...widthsProp,
+          ...validMag(defaultWidth),
+          status: 'PROVED',
+          logic,
+          paths: occurrences.length,
+          ms: Date.now() - siteStarted,
+        });
+      } else if (decision.verdict === 'sat') {
+        const hitWidth = Number(parseBigInt(decision.model, hitWidthSymbol));
+        const hitActive = Number(parseBigInt(decision.model, hitActiveSymbol));
+        const overflowValue = parseBigInt(decision.model, overflowValSymbol);
+        const assignment = decodeAssignment(tx, structs, scriptNames, constructorParams, functionArgs, [], decision.model);
+        assignment.activeInputIndex = hitActive;
+        const reason =
+          hitWidth < 0
+            ? `negative byte width ${hitWidth} at OP_NUM2BIN`
+            : hitWidth > MAX_SCRIPT_ELEMENT_SIZE
+              ? `byte width ${hitWidth} exceeds MAX_SCRIPT_ELEMENT_SIZE (${MAX_SCRIPT_ELEMENT_SIZE}) at OP_NUM2BIN`
+              : hitWidth === 0
+                ? `value ${overflowValue} overflows 0-byte script number (only 0 fits in 0 bytes)`
+                : `value ${overflowValue} overflows ${hitWidth}-byte signed script number (max magnitude ±${maxScriptNumMagnitude(hitWidth)})`;
+        siteResults.push({
+          contract: contract.name,
+          fn: target.fn,
+          ip,
+          width: hitWidth,
+          ...widthsProp,
+          ...validMag(hitWidth),
+          status: 'REFUTED',
+          logic,
+          paths: occurrences.length,
+          activeInputIndex: hitActive,
+          overflowValue,
+          counterexample: assignment,
+          reason,
+          ms: Date.now() - siteStarted,
+        });
+      } else {
+        siteResults.push({
+          contract: contract.name,
+          fn: target.fn,
+          ip,
+          width: defaultWidth,
+          ...widthsProp,
+          ...validMag(defaultWidth),
+          status: 'UNKNOWN',
+          logic,
+          paths: occurrences.length,
+          reason: decision.reason,
+          ms: Date.now() - siteStarted,
+        });
+      }
+    }
+
+    // Positive-control reachability guard: never report PROVED if the function has no reachable accepting spend
+    // under the bound and preconditions (prevents silent vacuous proofs on undersized bounds or contradictory requires).
+    const anyRefuted = siteResults.some((s) => s.status === 'REFUTED');
+    const anyUnknown = siteResults.some((s) => s.status === 'UNKNOWN');
+    if (!anyRefuted && !anyUnknown) {
+      if (totalPaths === 0 || siteFormulas.length === 0) {
+        fnReason = 'function has no reachable accepting paths within the transaction bound (vacuous)';
+      } else {
+        const posDecision = await decideWidthDelta(
+          [any(z3, siteFormulas)],
+          `width-pos-${contract.name}-${target.fn}`,
+          false,
+        );
+        if (posDecision.verdict === 'unsat') {
+          fnReason = 'function + requires preconditions are unsatisfiable within the bound (vacuous)';
+        } else if (posDecision.verdict === 'unknown') {
+          fnReason = `positive control reachability check returned unknown: ${posDecision.reason}`;
+        }
+      }
+      if (fnReason !== undefined) {
+        for (let i = 0; i < siteResults.length; i += 1) {
+          if (siteResults[i].status === 'PROVED') {
+            siteResults[i] = { ...siteResults[i], status: 'UNKNOWN', reason: fnReason };
+          }
+        }
+      }
+    }
+  } finally {
+    if (pool !== null) await pool.close();
+  }
+
+  const status: WidthSiteStatus = siteResults.some((s) => s.status === 'REFUTED')
+    ? 'REFUTED'
+    : fnReason !== undefined || siteResults.some((s) => s.status === 'UNKNOWN')
+      ? 'UNKNOWN'
+      : 'PROVED';
+
+  return {
+    contract: contract.name,
+    fn: target.fn,
+    status,
+    sites: siteResults,
+    warnings,
+    ...(fnReason === undefined ? {} : { reason: fnReason }),
+    ms: Date.now() - started,
+  };
 }
 
 function mergeArtifactAndDeclaredStructs(
@@ -790,6 +1386,7 @@ function interpretEconomicSite(
   bound: { inputs: number; outputs: number },
   maxPaths: number,
   stats: InterpretStats,
+  recordNum2Bin = false,
 ): Path[] {
   const makeOpts = (attemptStats: InterpretStats): InterpretOptions => ({
     activeIndex,
@@ -798,6 +1395,7 @@ function interpretEconomicSite(
     declaredSlices,
     stats: attemptStats,
     maxPaths,
+    ...(recordNum2Bin ? { recordNum2Bin: true } : {}),
     ...(literals ? { literals } : {}),
   });
 
@@ -831,7 +1429,10 @@ function interpretEconomicSite(
   };
   const strategies = [...buildStrategies(false), ...buildStrategies(true)];
 
+  const isBudgetError = (err: unknown): boolean =>
+    /loop fuel exhausted|path explosion|branch explosion/.test((err as Error).message);
   let firstError: unknown;
+  let budgetError: unknown;
   for (const strategy of strategies) {
     const attemptStats: InterpretStats = { maxOutputIndex: -1 };
     try {
@@ -841,8 +1442,10 @@ function interpretEconomicSite(
       if (attemptStats.beyondCapacity) stats.beyondCapacity = attemptStats.beyondCapacity;
       if (attemptStats.nonlinear) stats.nonlinear = true;
       if (attemptStats.extractedSlices) stats.extractedSlices = attemptStats.extractedSlices;
+      if (attemptStats.num2binSites) stats.num2binSites = attemptStats.num2binSites;
       return paths;
     } catch (error) {
+      if (isBudgetError(error)) budgetError ??= error;
       firstError ??= error;
       if (
         !/cannot resolve index from |symbolic index|loop fuel exhausted|path explosion|branch explosion/.test(
@@ -853,7 +1456,7 @@ function interpretEconomicSite(
       }
     }
   }
-  throw firstError;
+  throw budgetError ?? firstError;
 }
 
 interface EncodeEnv {

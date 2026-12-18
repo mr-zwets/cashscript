@@ -60,6 +60,13 @@ export function encodePredicate(z3: Z3, utxo: Utxo, predicate: UtxoPredicate, po
       return utxo.script.eq(universe.scriptId(predicate.contract));
     case 'burned':
       return utxo.script.eq(Script.BURN);
+    case 'commitmentLength':
+      return any(
+        z3,
+        predicate.lengths.map((len) => utxo.commitmentLength.eq(len)),
+      );
+    case 'commitmentMinLength':
+      return utxo.commitmentLength.ge(predicate.minLength);
     case 'not':
       return z3.Not(encodePredicate(z3, utxo, predicate.arg, flip(polarity), universe));
     case 'and':
@@ -87,6 +94,12 @@ function encodeCommitment(z3: Z3, utxo: Utxo, pattern: CommitmentPattern | undef
   if (pattern === undefined) return z3.Bool.val(true);
   if (pattern.length !== undefined) return utxo.commitmentLength.eq(pattern.length);
   if (pattern.minLength !== undefined) return utxo.commitmentLength.ge(pattern.minLength);
+  if (pattern.lengths !== undefined) {
+    return any(
+      z3,
+      pattern.lengths.map((len) => utxo.commitmentLength.eq(len)),
+    );
+  }
   if (pattern.exact !== undefined) return exactCommitment(z3, utxo, hexToBytes(pattern.exact), polarity);
   const prefix = hexToBytes(pattern.prefix ?? '');
   if (prefix.length === 0) return z3.Bool.val(true);
@@ -201,6 +214,18 @@ export function pairedHypothesisForIndices(
   return all(z3, clauses);
 }
 
+function effectiveCompanion(invariant: PairedInvariant): UtxoPredicate {
+  const extras: UtxoPredicate[] = [];
+  if (invariant.companionHoldsTokenId === true) {
+    extras.push({ op: 'nft' }, { op: 'commitmentMinLength', minLength: 32 });
+  }
+  if (invariant.companionCommitmentLengths !== undefined && invariant.companionCommitmentLengths.length > 0) {
+    extras.push({ op: 'commitmentLength', lengths: invariant.companionCommitmentLengths });
+  }
+  if (extras.length === 0) return invariant.companion;
+  return { op: 'and', args: [invariant.companion, ...extras] };
+}
+
 /** One `(first = i, other = k)` clause of a paired invariant hypothesis. */
 export function pairedClauseAt(
   z3: Z3,
@@ -220,7 +245,7 @@ export function pairedClauseAt(
   );
   return z3.Implies(
     z3.And(adjacent, encodePredicate(z3, first, invariant.holder, 'under', universe)),
-    encodePredicate(z3, other, invariant.companion, 'over', universe),
+    encodePredicate(z3, other, effectiveCompanion(invariant), 'over', universe),
   );
 }
 
@@ -239,7 +264,7 @@ function pairedViolationAt(z3: Z3, tx: SymbolicTx, j: number, invariant: PairedI
   const accompanied =
     other === undefined
       ? z3.Bool.val(false)
-      : z3.And(other.present, encodePredicate(z3, other, invariant.companion, 'under', universe));
+      : z3.And(other.present, encodePredicate(z3, other, effectiveCompanion(invariant), 'under', universe));
   return z3.And(output.present, encodePredicate(z3, output, invariant.holder, 'over', universe), z3.Not(accompanied));
 }
 
@@ -364,6 +389,12 @@ export function evalPredicateOnModel(
       return modelInt(model, utxo.script.toString()) === BigInt(universe.scriptId(predicate.contract));
     case 'burned':
       return modelInt(model, utxo.script.toString()) === BigInt(Script.BURN);
+    case 'commitmentLength': {
+      const len = modelInt(model, utxo.commitmentLength.toString());
+      return predicate.lengths.some((expected) => len === BigInt(expected));
+    }
+    case 'commitmentMinLength':
+      return modelInt(model, utxo.commitmentLength.toString()) >= BigInt(predicate.minLength);
     case 'not':
       return !evalPredicateOnModel(utxo, predicate.arg, flip(polarity), universe, model);
     case 'and':
@@ -395,6 +426,7 @@ function evalCommitmentOnModel(
   const len = modelInt(model, utxo.commitmentLength.toString());
   if (pattern.length !== undefined) return len === BigInt(pattern.length);
   if (pattern.minLength !== undefined) return len >= BigInt(pattern.minLength);
+  if (pattern.lengths !== undefined) return pattern.lengths.some((expected) => len === BigInt(expected));
   if (pattern.exact !== undefined) return evalExactCommitmentOnModel(utxo, hexToBytes(pattern.exact), polarity, model);
   const prefix = hexToBytes(pattern.prefix ?? '');
   if (prefix.length === 0) return true;
@@ -434,7 +466,7 @@ export function violatedPairedPairsOnModel(
       if (!modelBool(model, other.present.toString())) continue;
       if (modelInt(model, other.outpointTx.toString()) !== firstTx) continue;
       if (modelInt(model, other.outpointIndex.toString()) !== targetIdx) continue;
-      if (!evalPredicateOnModel(other, invariant.companion, 'over', universe, model)) {
+      if (!evalPredicateOnModel(other, effectiveCompanion(invariant), 'over', universe, model)) {
         violated.push({ i, k });
       }
     }

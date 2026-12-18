@@ -24,6 +24,9 @@ import { OPAQUE, bigNumToBytes, constBytes, num, numToBytes, type SVal } from '.
 export { ARG, argOfLength, seedCategory, seedInt, seedOpaque, seedScript, seedSelector } from './value.js';
 export type { SVal, Seed } from './value.js';
 
+/** BCH VM maximum script stack element size in bytes (`MAX_SCRIPT_ELEMENT_SIZE`). */
+export const MAX_SCRIPT_ELEMENT_SIZE = 10_000;
+
 /** One reachable path of a script. */
 export interface Path {
   constraints: Bool[];
@@ -71,6 +74,23 @@ export interface InterpretOptions {
    * Whole-system builders set this false while trying exact concrete count strategies first, then enable it as fallback.
    */
   allowSymbolicIndices?: boolean;
+  /**
+   * Record every `OP_NUM2BIN(val, width)` site with its exact pre-site path condition in `stats.num2binSites`
+   * (disables flat-branch merging so every reaching branch preserves its exact path condition).
+   */
+  recordNum2Bin?: boolean;
+}
+
+/** One symbolic `OP_NUM2BIN(val, width)` site recorded with its path condition BEFORE width bounds are added. */
+export interface RecordedNum2BinSite {
+  ip: number;
+  activeIndex: number;
+  /** Concrete byte width `n`, or `null` when the width operand is non-constant/unmodelled. */
+  width: number | null;
+  /** Symbolic integer value operand, or `null` when opaque/unmodelled. */
+  val: Num | null;
+  /** Path constraints accumulated BEFORE this `OP_NUM2BIN` executes. */
+  pathConstraints: Bool[];
 }
 
 /** What a script referenced. */
@@ -83,6 +103,8 @@ export interface InterpretStats {
   nonlinear?: boolean;
   /** Commitment slice keys (`${side}${index}.commit_${offset}_${len}`) directly extracted or compared by contract bytecode. */
   extractedSlices?: Set<string>;
+  /** Recorded `OP_NUM2BIN` sites when `InterpretOptions.recordNum2Bin` is enabled. */
+  num2binSites?: RecordedNum2BinSite[];
   /**
    * Every read of an index at or beyond the model's capacity, which dropped the path that made it. Within the bound
    * this is faithful (no such UTXO exists), but it marks where the capacity, rather than the contract, decided that a
@@ -100,6 +122,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const maxPaths = opts.maxPaths ?? 256;
   const maxBranches = opts.maxBranches ?? 200_000;
   const economic = opts.economicMode === true;
+  const recordNum2Bin = opts.recordNum2Bin === true;
   const cap = makeCapabilityModel(z3, tx, opts.activeIndex, {
     economicMode: economic,
     declaredSlices: opts.declaredSlices,
@@ -540,8 +563,21 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           const size = pop();
           const val = pop();
           const len = size.k === 'bytes' ? bytesToBigNum(size.v) : null;
-          if (len === null || len < 0n || len > BigInt(Number.MAX_SAFE_INTEGER)) {
-            if (economic && len !== null && len < 0n) feasible = false;
+          if (recordNum2Bin && opts.stats && probe === undefined) {
+            const concreteWidth =
+              len !== null && len >= BigInt(Number.MIN_SAFE_INTEGER) && len <= BigInt(Number.MAX_SAFE_INTEGER)
+                ? Number(len)
+                : null;
+            (opts.stats.num2binSites ??= []).push({
+              ip: i,
+              activeIndex: opts.activeIndex,
+              width: concreteWidth,
+              val: economic ? cap.numValue(val) : null,
+              pathConstraints: cons.slice(),
+            });
+          }
+          if (len === null || len < 0n || len > BigInt(MAX_SCRIPT_ELEMENT_SIZE)) {
+            if (economic && len !== null && (len < 0n || len > BigInt(MAX_SCRIPT_ELEMENT_SIZE))) feasible = false;
             push(OPAQUE);
             break;
           }
@@ -1083,6 +1119,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     }
     const mergeable =
       probe === undefined &&
+      !recordNum2Bin &&
       elseStart === null &&
       condT.e !== null &&
       !condT.lossy &&

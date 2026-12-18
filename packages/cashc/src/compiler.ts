@@ -1,6 +1,7 @@
 import { binToHex } from '@bitauth/libauth';
 import {
   Artifact,
+  ArtifactPureFunction,
   CompilerOptions,
   computeBytecodeFingerprintWithConstructorArgs,
   generateSourceMap,
@@ -13,7 +14,7 @@ import fs, { PathLike } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { buildArtifactStructs, generateArtifact } from './artifact/Artifact.js';
-import { Ast } from './ast/AST.js';
+import { Ast, FunctionDefinitionNode } from './ast/AST.js';
 import { checkVersionConstraints } from './ast/Pragma.js';
 import { CashScriptErrorListener, MissingContractError } from './Errors.js';
 import { version } from './index.js';
@@ -21,7 +22,7 @@ import { CashScriptWarningListener, defaultWarningListener } from './Warnings.js
 import { parseCode, parsePragmas } from './parser.js';
 import { createDiskResolver, createMemoryResolver, ImportResolver, resolveDependencies } from './dependency-resolution.js';
 import { generateTarget } from './generation/generate.js';
-import { compilePureFunctions, type PureLibraryArtifact } from './pure/compilePureFunctions.js';
+import { collectExportedPureClosure, compilePureFunctions, type PureLibraryArtifact } from './pure/compilePureFunctions.js';
 import { FoldGlobalConstantsTraversal } from './semantic/FoldGlobalConstantsTraversal.js';
 import SymbolTableTraversal from './semantic/SymbolTableTraversal.js';
 import UnusedCodeWarningsTraversal from './semantic/UnusedCodeTraversal.js';
@@ -176,13 +177,23 @@ function compileCode(
   // inlining, and VM function-ID assignment with user-defined functions
   ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
 
-  // Export context-free pure global functions BEFORE dead-code elimination drops unreachable helpers
-  const pureFunctions = mergedCompilerOptions.exportPureFunctions
-    ? compilePureFunctions(ast, mergedCompilerOptions)
-    : undefined;
+  // Export pure global functions:
+  // - `'all'`: compile every pure global function before DCE drops unreachable helpers, and record their
+  //   dependency closure so `artifact.structs` includes every struct referenced by exported pure functions.
+  // - `true` / `'used'`: run DCE first so only pure global functions reachable from the contract are exported.
+  let pureFunctions: ArtifactPureFunction[] | undefined;
+  let extraStructFunctions: FunctionDefinitionNode[] = [];
 
-  // Dead-code elimination: drop global functions that are never invoked before code generation
-  ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+  if (mergedCompilerOptions.exportPureFunctions === 'all') {
+    pureFunctions = compilePureFunctions(ast, mergedCompilerOptions);
+    extraStructFunctions = collectExportedPureClosure(ast);
+    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+  } else {
+    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+    if (mergedCompilerOptions.exportPureFunctions) {
+      pureFunctions = compilePureFunctions(ast, mergedCompilerOptions);
+    }
+  }
 
   // Code generation
   const generated = generateTarget(ast, { ...mergedCompilerOptions, disableInlining });
@@ -211,7 +222,16 @@ function compileCode(
 
   const fingerprint = computeBytecodeFingerprintWithConstructorArgs(optimisationResult.script, constructorParamLength);
 
-  return generateArtifact(ast, optimisationResult.script, code, debug, mergedCompilerOptions, fingerprint, pureFunctions);
+  return generateArtifact(
+    ast,
+    optimisationResult.script,
+    code,
+    debug,
+    mergedCompilerOptions,
+    fingerprint,
+    pureFunctions,
+    extraStructFunctions,
+  );
 }
 
 function compilePureLibraryCode(
@@ -219,7 +239,7 @@ function compilePureLibraryCode(
   resolver: ImportResolver,
   compilerOptions: CompileOptions,
 ): PureLibraryArtifact {
-  const mergedCompilerOptions = mergeCompilerOptions({ ...compilerOptions, exportPureFunctions: true });
+  const mergedCompilerOptions = mergeCompilerOptions({ ...compilerOptions, exportPureFunctions: 'all' });
 
   const { ast: checkedAst } = checkCode(code, resolver, compilerOptions, false);
 
@@ -227,7 +247,7 @@ function compilePureLibraryCode(
   ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
 
   const pureFunctions = compilePureFunctions(ast, mergedCompilerOptions);
-  const structs = buildArtifactStructs(ast);
+  const structs = buildArtifactStructs(ast, collectExportedPureClosure(ast));
 
   return {
     ...(structs ? { structs } : {}),
@@ -284,6 +304,6 @@ function mergeCompilerOptions(compilerOptions: CompilerOptions): CompilerOptions
     enforceFunctionParameterTypes:
       compilerOptions.enforceFunctionParameterTypes ?? DEFAULT_COMPILER_OPTIONS.enforceFunctionParameterTypes,
     enforceLocktimeGuard: compilerOptions.enforceLocktimeGuard ?? DEFAULT_COMPILER_OPTIONS.enforceLocktimeGuard,
-    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: true } : {}),
+    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: compilerOptions.exportPureFunctions } : {}),
   };
 }

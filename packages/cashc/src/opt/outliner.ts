@@ -6,7 +6,7 @@ import {
 } from '@bitauth/libauth';
 import { bytecodeToScript, Op, type OpOrData, type Script, scriptToAsm, scriptToBytecode } from '@cashscript/utils';
 import { splitBasicBlocks } from './peepholeSearch.js';
-import type { OutlinedSubroutineInfo, ProofVerdict } from './types.js';
+import type { OutlinedSubroutineInfo, ProofVerdict, ScriptSplice } from './types.js';
 import type { VerificationGate } from './verifyGate.js';
 
 export interface ParsedDefinedFunction {
@@ -51,14 +51,14 @@ export function bytesToPushOp(bytes: Uint8Array): OpOrData {
   return bytes;
 }
 
-function makeFreshFunctionIdOp(usedIds: Set<string>): { idOp: OpOrData; idBytes: Uint8Array; idHex: string } {
+function makeFreshFunctionIdOp(usedIds: Set<string>): { idOp: OpOrData; idBytes: Uint8Array; idHex: string; idNum: number } {
   // Prefer 1-byte minimal pushes: OP_0..OP_16, then 2-byte minimal pushes 0x11..0x7f
   for (let n = 0; n <= 127; n += 1) {
     const idOp: OpOrData = n === 0 ? Op.OP_0 : n <= 16 ? Op.OP_1 + n - 1 : Uint8Array.of(n);
     const idBytes = pushOpToBytes(idOp)!;
     const idHex = binToHex(idBytes);
     if (!usedIds.has(idHex)) {
-      return { idOp, idBytes, idHex };
+      return { idOp, idBytes, idHex, idNum: n };
     }
   }
   throw new Error('Exhausted fresh OP_DEFINE function identifiers');
@@ -174,40 +174,44 @@ export function deduplicateDefinedFunctions(script: Script): {
   script: Script;
   changed: boolean;
   deduped: OutlinedSubroutineInfo[];
+  splices: ScriptSplice[];
 } {
   const { defines, mainBody } = splitLeadingDefines(script);
   if (defines.length < 2) {
-    return { script, changed: false, deduped: [] };
+    return { script, changed: false, deduped: [], splices: [] };
   }
 
   // Guard 1: distinct function IDs & valid BCH-2026 identifier length (<= 7 bytes)
   const seenIds = new Set<string>();
   for (const fn of defines) {
     if (fn.idBytes.length > 7 || seenIds.has(fn.idHex)) {
-      return { script, changed: false, deduped: [] };
+      return { script, changed: false, deduped: [], splices: [] };
     }
     seenIds.add(fn.idHex);
   }
 
   // Guard 2: no inline/nested OP_DEFINE anywhere in mainBody or decoded function bodies
   if (containsDefine(mainBody) || defines.some((fn) => containsDefine(fn.bodyScript))) {
-    return { script, changed: false, deduped: [] };
+    return { script, changed: false, deduped: [], splices: [] };
   }
 
   // Guard 3: every OP_INVOKE in mainBody and every function body is immediately preceded by a literal push
   if (!allInvokesHaveLiteralPushId(mainBody) || defines.some((fn) => !allInvokesHaveLiteralPushId(fn.bodyScript))) {
-    return { script, changed: false, deduped: [] };
+    return { script, changed: false, deduped: [], splices: [] };
   }
 
   const canonicalByBody = new Map<string, ParsedDefinedFunction>();
   const kept: ParsedDefinedFunction[] = [];
   const remap = new Map<string, OpOrData>();
   const deduped: OutlinedSubroutineInfo[] = [];
+  const removedDefs: Array<{ idx: number; fn: ParsedDefinedFunction; keptIdHex: string }> = [];
 
-  for (const fn of defines) {
+  for (let idx = 0; idx < defines.length; idx += 1) {
+    const fn = defines[idx];
     const existing = canonicalByBody.get(fn.bodyHex);
     if (existing) {
       remap.set(fn.idHex, existing.idOp);
+      removedDefs.push({ idx, fn, keptIdHex: existing.idHex });
       const removedDefBytes = encodeDataPush(fn.bodyBytes).length + encodeDataPush(fn.idBytes).length + 1;
       deduped.push({
         functionIdHex: existing.idHex,
@@ -226,8 +230,25 @@ export function deduplicateDefinedFunctions(script: Script): {
   }
 
   if (remap.size === 0) {
-    return { script, changed: false, deduped: [] };
+    return { script, changed: false, deduped: [], splices: [] };
   }
+
+  // Record header deletion splices right-to-left so indices stay exact
+  const splices: ScriptSplice[] = [...removedDefs]
+    .sort((a, b) => b.idx - a.idx)
+    .map(({ idx, fn, keptIdHex }) => ({
+      scope: { kind: 'main' as const },
+      start: idx * 3,
+      deleteCount: 3,
+      insertCount: 0,
+      beforeOps: [bytesToPushOp(fn.bodyBytes), fn.idOp, Op.OP_DEFINE],
+      afterOps: [],
+      outlineMeta: {
+        kind: 'dedup' as const,
+        removedIdHex: fn.idHex,
+        keptIdHex,
+      },
+    }));
 
   // Rewrite invoke sites inside remaining defined functions and main body
   const updatedDefines = kept.map((fn) => {
@@ -245,6 +266,7 @@ export function deduplicateDefinedFunctions(script: Script): {
     script: rebuildWithDefines(updatedDefines, updatedMain),
     changed: true,
     deduped,
+    splices,
   };
 }
 
@@ -371,6 +393,7 @@ export interface OutlinerPassResult {
   script: Script;
   changed: boolean;
   subroutines: OutlinedSubroutineInfo[];
+  splices: ScriptSplice[];
 }
 
 /**
@@ -397,10 +420,11 @@ export async function runOutlinerPass(
   // Strict bidirectional failure-equivalent mode: skip both deduplication (alters 1,000-slot limit)
   // and chunk outlining (adds 1 function slot, +2 entry peak stack, and positive opCost overhead).
   if (!allowCostOverhead) {
-    return { script, changed: false, subroutines: [] };
+    return { script, changed: false, subroutines: [], splices: [] };
   }
 
   const subroutines: OutlinedSubroutineInfo[] = [];
+  const splices: ScriptSplice[] = [];
   let changed = false;
 
   // Step 1: Deduplicate identical leading OP_DEFINE bodies under strict syntactic guards
@@ -409,6 +433,7 @@ export async function runOutlinerPass(
   if (dedupRes.changed) {
     changed = true;
     subroutines.push(...dedupRes.deduped);
+    splices.push(...dedupRes.splices);
   }
 
   // Step 2: Repeated-chunk OP_DEFINE / OP_INVOKE outlining
@@ -465,6 +490,28 @@ export async function runOutlinerPass(
     if (!accepted) break;
 
     const best = accepted.cand;
+    const headerLen = defines.length * 3;
+
+    // Record atomic chunk-outline splice in full-script coordinates BEFORE mutation
+    const sortedAscOccs = [...best.occurrences]
+      .sort((a, b) => a.start - b.start)
+      .map((occ) => ({ start: occ.start + headerLen, end: occ.end + headerLen }));
+    splices.push({
+      scope: { kind: 'main' },
+      start: headerLen,
+      deleteCount: 0,
+      insertCount: 3,
+      beforeOps: [...best.chunkScript],
+      afterOps: [fresh.idOp, Op.OP_INVOKE],
+      outlineMeta: {
+        kind: 'chunk-outline',
+        functionIdHex: fresh.idHex,
+        functionIdNum: fresh.idNum,
+        bodyScript: [...best.chunkScript],
+        defineInsertAt: headerLen,
+        occurrences: sortedAscOccs,
+      },
+    });
 
     // Replace all non-overlapping occurrences right-to-left
     const updatedMain: Script = [...mainBody];
@@ -496,5 +543,5 @@ export async function runOutlinerPass(
     });
   }
 
-  return { script: curScript, changed, subroutines };
+  return { script: curScript, changed, subroutines, splices };
 }

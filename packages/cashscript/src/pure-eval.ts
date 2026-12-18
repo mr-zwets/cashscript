@@ -68,6 +68,36 @@ const getPureVm = (): VM => {
   return cachedPureVm;
 };
 
+interface DecodedPureFunctionBytecode {
+  bytecode: string;
+  lockingBytecode: Uint8Array;
+  lockingInstructions: AuthenticationInstruction[];
+}
+
+const decodedPureBytecodeCache = new WeakMap<ArtifactPureFunction, DecodedPureFunctionBytecode>();
+
+function getDecodedPureFunctionBytecode(pureFn: ArtifactPureFunction): DecodedPureFunctionBytecode {
+  const { bytecode } = pureFn;
+  const cached = decodedPureBytecodeCache.get(pureFn);
+  if (cached && cached.bytecode === bytecode) {
+    return cached;
+  }
+
+  if (typeof bytecode !== 'string' || !isHex(bytecode)) {
+    throw new PureFunctionEvaluationError(pureFn.name, `Invalid hex bytecode for pure function '${pureFn.name}'`);
+  }
+
+  const lockingBytecode = hexToBin(bytecode);
+  const lockingInstructions = decodeAuthenticationInstructions(lockingBytecode);
+  if (authenticationInstructionsAreMalformed(lockingInstructions)) {
+    throw new PureFunctionEvaluationError(pureFn.name, AuthenticationErrorCommon.malformedLockingBytecode);
+  }
+
+  const entry: DecodedPureFunctionBytecode = { bytecode, lockingBytecode, lockingInstructions };
+  decodedPureBytecodeCache.set(pureFn, entry);
+  return entry;
+}
+
 type EvalMapOf<TSource extends PureFunctionSource> = PureFunctionsToEvalMap<
   ArtifactPureFunctions<TSource>,
   ArtifactStructs<TSource>
@@ -116,15 +146,7 @@ export function evalPureFunction(
     return encodeAbiInputArgument(arg, pureFn.inputs[index], source.structs) as Uint8Array;
   });
 
-  if (typeof pureFn.bytecode !== 'string' || !isHex(pureFn.bytecode)) {
-    throw new PureFunctionEvaluationError(pureFn.name, `Invalid hex bytecode for pure function '${pureFn.name}'`);
-  }
-
-  const lockingBytecode = hexToBin(pureFn.bytecode);
-  const lockingInstructions = decodeAuthenticationInstructions(lockingBytecode);
-  if (authenticationInstructionsAreMalformed(lockingInstructions)) {
-    throw new PureFunctionEvaluationError(pureFn.name, AuthenticationErrorCommon.malformedLockingBytecode);
-  }
+  const { lockingBytecode, lockingInstructions } = getDecodedPureFunctionBytecode(pureFn);
 
   // Global functions expect inputs[0] deepest on the stack and inputs[N-1] on top,
   // which matches pushing encodedArgs left-to-right in the unlocking script.
@@ -345,7 +367,7 @@ function decodeReturnValue(
       throw new Error(`Struct schema '${ret.struct}' for return type was not found in artifact.structs`);
     }
     try {
-      return getCachedStructCodec(schema).decode(item);
+      return getCachedStructCodec(schema, structs).decode(item);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new PureFunctionEvaluationError(functionName, `Failed to decode struct return '${ret.struct}': ${reason}`);

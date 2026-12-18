@@ -22,7 +22,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Op, asmToScript, inlineFunctions, opName, type Script } from '../engine/script/script.js';
+import { Op, asmToScript, opName, type Script } from '../engine/script/script.js';
 import type { LeanProtocolContracts, ProtocolRole } from './exportLean.js';
 import {
   auditLeanAxioms,
@@ -71,11 +71,27 @@ const LEAN_OPCODE_MAP = new Map<number, string>([
   [Op.OP_NUM2BIN, '.OP_NUM2BIN'],
   [Op.OP_BIN2NUM, '.OP_BIN2NUM'],
   [Op.OP_SIZE, '.OP_SIZE'],
+  [Op.OP_REVERSEBYTES, '.OP_REVERSEBYTES'],
+  [Op.OP_INVERT, '.OP_INVERT'],
+  [Op.OP_AND, '.OP_AND'],
+  [Op.OP_OR, '.OP_OR'],
+  [Op.OP_XOR, '.OP_XOR'],
+  [Op.OP_LSHIFTNUM, '.OP_LSHIFTNUM'],
+  [Op.OP_RSHIFTNUM, '.OP_RSHIFTNUM'],
+  [Op.OP_LSHIFTBIN, '.OP_LSHIFTBIN'],
+  [Op.OP_RSHIFTBIN, '.OP_RSHIFTBIN'],
   [Op.OP_1ADD, '.OP_1ADD'],
   [Op.OP_1SUB, '.OP_1SUB'],
   [Op.OP_NEGATE, '.OP_NEGATE'],
+  [Op.OP_ABS, '.OP_ABS'],
   [Op.OP_ADD, '.OP_ADD'],
   [Op.OP_SUB, '.OP_SUB'],
+  [Op.OP_MUL, '.OP_MUL'],
+  [Op.OP_DIV, '.OP_DIV'],
+  [Op.OP_MOD, '.OP_MOD'],
+  [Op.OP_MIN, '.OP_MIN'],
+  [Op.OP_MAX, '.OP_MAX'],
+  [Op.OP_WITHIN, '.OP_WITHIN'],
   [Op.OP_NOT, '.OP_NOT'],
   [Op.OP_0NOTEQUAL, '.OP_0NOTEQUAL'],
   [Op.OP_BOOLAND, '.OP_BOOLAND'],
@@ -91,16 +107,25 @@ const LEAN_OPCODE_MAP = new Map<number, string>([
   [Op.OP_GREATERTHANOREQUAL, '.OP_GREATERTHANOREQUAL'],
   [Op.OP_VERIFY, '.OP_VERIFY'],
   [Op.OP_INPUTINDEX, '.OP_INPUTINDEX'],
+  [Op.OP_TXVERSION, '.OP_TXVERSION'],
   [Op.OP_TXINPUTCOUNT, '.OP_TXINPUTCOUNT'],
   [Op.OP_TXOUTPUTCOUNT, '.OP_TXOUTPUTCOUNT'],
+  [Op.OP_TXLOCKTIME, '.OP_TXLOCKTIME'],
+  [Op.OP_UTXOVALUE, '.OP_UTXOVALUE'],
   [Op.OP_UTXOBYTECODE, '.OP_UTXOBYTECODE'],
+  [Op.OP_OUTPOINTTXHASH, '.OP_OUTPOINTTXHASH'],
+  [Op.OP_OUTPOINTINDEX, '.OP_OUTPOINTINDEX'],
+  [Op.OP_INPUTSEQUENCENUMBER, '.OP_INPUTSEQUENCENUMBER'],
+  [Op.OP_OUTPUTVALUE, '.OP_OUTPUTVALUE'],
   [Op.OP_OUTPUTBYTECODE, '.OP_OUTPUTBYTECODE'],
   [Op.OP_UTXOTOKENCATEGORY, '.OP_UTXOTOKENCATEGORY'],
-  [Op.OP_OUTPUTTOKENCATEGORY, '.OP_OUTPUTTOKENCATEGORY'],
-  [Op.OP_UTXOVALUE, '.OP_UTXOVALUE'],
-  [Op.OP_OUTPUTVALUE, '.OP_OUTPUTVALUE'],
+  [Op.OP_UTXOTOKENCOMMITMENT, '.OP_UTXOTOKENCOMMITMENT'],
   [Op.OP_UTXOTOKENAMOUNT, '.OP_UTXOTOKENAMOUNT'],
+  [Op.OP_OUTPUTTOKENCATEGORY, '.OP_OUTPUTTOKENCATEGORY'],
+  [Op.OP_OUTPUTTOKENCOMMITMENT, '.OP_OUTPUTTOKENCOMMITMENT'],
   [Op.OP_OUTPUTTOKENAMOUNT, '.OP_OUTPUTTOKENAMOUNT'],
+  [Op.OP_DEFINE, '.OP_DEFINE'],
+  [Op.OP_INVOKE, '.OP_INVOKE'],
   [Op.OP_IF, '.OP_IF'],
   [Op.OP_NOTIF, '.OP_NOTIF'],
   [Op.OP_ELSE, '.OP_ELSE'],
@@ -141,7 +166,7 @@ export interface CertifyBytecodeLeanReport {
  * Throws if the bytecode contains an opcode outside `CashVmKernel.Op`.
  */
 export function bytecodeAsmToLeanOps(bytecode: string): string[] {
-  const script: Script = inlineFunctions(asmToScript(bytecode));
+  const script: Script = asmToScript(bytecode);
   return script.map((item) => {
     if (item instanceof Uint8Array) {
       if (item.length === 0) return '.OP_0';
@@ -196,13 +221,16 @@ export function generateLiveBytecodeCertLean(
 -/
 
 import CashTokensModel
+import CashTokensLedger
 import Proofs
 import CashVmKernel
+import VmTactics
 import BytecodeCert
 
 namespace CashTokens.${systemName}
 
 open CashTokens
+open CashTokens.Ledger
 open CashTokens.VM
 open CashTokens.BytecodeCert
 
@@ -341,6 +369,62 @@ theorem ${systemName}_all_outputs_honest_from_bytecode_unbounded
   all_outputs_honest_from_bytecode_unbounded enc sys proof tx hSysInj hCons hHonest
     (liveAccepts_eq_certified enc sys proof tx hAccept)
 
+/-- Live multi-transaction ledger validity predicate directly over verbatim \`cashc\` bytecodes. -/
+def LiveVaultValidBytecodeTx (enc : TxEncoding) (sys proof : Category)
+    (ltx : LedgerTx ScriptKind Category) : Prop :=
+  ∃ tx : Tx, toLedgerTx tx = ltx ∧ ValidConsensus sys proof tx ∧ LiveAllBytecodeAccepts enc sys proof tx
+
+private theorem liveChain_to_certifiedChain (enc : TxEncoding) (sys proof : Category)
+    {txs : List (LedgerTx ScriptKind Category)} {genesis final : LedgerState ScriptKind Category}
+    (hChain : LedgerChain (LiveVaultValidBytecodeTx enc sys proof) txs genesis final) :
+    LedgerChain (VaultValidBytecodeTx enc sys proof) txs genesis final := by
+  induction hChain with
+  | nil s => exact LedgerChain.nil s
+  | cons hStep _ ih =>
+    obtain ⟨tx, hProj, hCons, hLive⟩ := hStep.validTx
+    exact LedgerChain.cons
+      ⟨⟨tx, hProj, hCons, liveAccepts_eq_certified enc sys proof tx hLive⟩, hStep.transition⟩
+      ih
+
+/-- End-to-end ZERO-Z3-TRUST multi-transaction unbounded Theorem 4 directly from live \`cashc\` bytecode:
+    full honesty policy holds for every UTXO after ANY transaction chain! -/
+theorem ${systemName}_vault_policy_forever
+    (enc : TxEncoding) (sys proof : Category)
+    (hSysInj : enc.catInjectiveAt sys)
+    (txs : List (LedgerTx ScriptKind Category))
+    {genesis final : LedgerState ScriptKind Category}
+    (hGenesis : AllSatisfy (vaultHonestyPolicy sys proof) genesis)
+    (hChain : LedgerChain (LiveVaultValidBytecodeTx enc sys proof) txs genesis final) :
+    AllSatisfy (vaultHonestyPolicy sys proof) final :=
+  vault_policy_forever enc sys proof hSysInj txs hGenesis
+    (liveChain_to_certifiedChain enc sys proof hChain)
+
+/-- End-to-end ZERO-Z3-TRUST multi-transaction unbounded Theorem 5 directly from live \`cashc\` bytecode:
+    no \`sys\` authority can EVER leak to an unauthorized script across ANY transaction chain! -/
+theorem ${systemName}_vault_never_leaks_forever
+    (enc : TxEncoding) (sys proof : Category)
+    (hSysInj : enc.catInjectiveAt sys)
+    (txs : List (LedgerTx ScriptKind Category))
+    {genesis final : LedgerState ScriptKind Category}
+    (hGenesis : AllSatisfy (vaultHonestyPolicy sys proof) genesis)
+    (hChain : LedgerChain (LiveVaultValidBytecodeTx enc sys proof) txs genesis final) :
+    ¬ ∃ u ∈ final, HoldsPrivileged sys isAuthorityCap u ∧ ¬ isProtocolAuthorityScript u.script :=
+  vault_never_leaks_forever enc sys proof hSysInj txs hGenesis
+    (liveChain_to_certifiedChain enc sys proof hChain)
+
+/-- End-to-end ZERO-Z3-TRUST multi-transaction unbounded Theorem 6 directly from live \`cashc\` bytecode:
+    no \`sys\` minting capability can EVER appear on a non-\`.minter\` script across ANY transaction chain! -/
+theorem ${systemName}_vault_minter_cap_never_leaks_forever
+    (enc : TxEncoding) (sys proof : Category)
+    (hSysInj : enc.catInjectiveAt sys)
+    (txs : List (LedgerTx ScriptKind Category))
+    {genesis final : LedgerState ScriptKind Category}
+    (hGenesis : AllSatisfy (vaultHonestyPolicy sys proof) genesis)
+    (hChain : LedgerChain (LiveVaultValidBytecodeTx enc sys proof) txs genesis final) :
+    ¬ ∃ u ∈ final, HoldsPrivileged sys isMintingCap u ∧ u.script ≠ .minter :=
+  vault_minter_cap_never_leaks_forever enc sys proof hSysInj txs hGenesis
+    (liveChain_to_certifiedChain enc sys proof hChain)
+
 #print axioms ${systemName}_vault_live_bytecode_sound
 #print axioms ${systemName}_proof_live_bytecode_sound
 #print axioms ${systemName}_minter_live_bytecode_sound
@@ -348,6 +432,9 @@ theorem ${systemName}_all_outputs_honest_from_bytecode_unbounded
 #print axioms ${systemName}_authority_confinement_from_bytecode_unbounded
 #print axioms ${systemName}_single_use_proof_from_bytecode_unbounded
 #print axioms ${systemName}_all_outputs_honest_from_bytecode_unbounded
+#print axioms ${systemName}_vault_policy_forever
+#print axioms ${systemName}_vault_never_leaks_forever
+#print axioms ${systemName}_vault_minter_cap_never_leaks_forever
 
 end CashTokens.${systemName}
 `;
@@ -374,7 +461,14 @@ export function certifyBytecodeWithLean(options: CertifyBytecodeLeanOptions): Ce
   fs.mkdirSync(outDir, { recursive: true });
 
   const leanSrcDir = resolveLeanSourceDir('CashVmKernel.lean');
-  const baseModules = ['CashTokensModel', 'Proofs', 'CashVmKernel', 'BytecodeCert'] as const;
+  const baseModules = [
+    'CashTokensModel',
+    'CashTokensLedger',
+    'Proofs',
+    'CashVmKernel',
+    'VmTactics',
+    'BytecodeCert',
+  ] as const;
 
   const { source, opCounts } = generateLiveBytecodeCertLean(systemName, options.contracts);
   const generatedCertPath = path.join(outDir, 'GeneratedBytecodeCert.lean');
@@ -388,6 +482,9 @@ export function certifyBytecodeWithLean(options: CertifyBytecodeLeanOptions): Ce
     `CashTokens.${systemName}.${systemName}_authority_confinement_from_bytecode_unbounded`,
     `CashTokens.${systemName}.${systemName}_single_use_proof_from_bytecode_unbounded`,
     `CashTokens.${systemName}.${systemName}_all_outputs_honest_from_bytecode_unbounded`,
+    `CashTokens.${systemName}.${systemName}_vault_policy_forever`,
+    `CashTokens.${systemName}.${systemName}_vault_never_leaks_forever`,
+    `CashTokens.${systemName}.${systemName}_vault_minter_cap_never_leaks_forever`,
   ];
 
   const t0 = Date.now();

@@ -40,6 +40,7 @@ import {
   WhileNode,
 } from '../ast/AST.js';
 import AstTraversal from '../ast/AstTraversal.js';
+import { GLOBAL_SYMBOL_TABLE, GlobalFunction } from '../ast/Globals.js';
 import { Location } from '../ast/Location.js';
 import { BinaryOperator, UnaryOperator } from '../ast/Operator.js';
 import { ReferenceKind, Symbol, SymbolType } from '../ast/SymbolTable.js';
@@ -261,15 +262,16 @@ export class LowerStructsTraversal extends AstTraversal {
   }
 
   visitFunctionCall(node: FunctionCallNode): Node {
-    // Explicit struct cast `StructName(bytesExpr)`:
+    // Explicit struct cast `StructName(bytesExpr)` or `unsafe_StructName(bytesExpr)`:
+    // - `unsafe_StructName(expr)` emits zero extra opcodes (no runtime length guard).
     // - Statically sized inputs (`bytesN` or matching `StructType`) emit zero extra opcodes.
-    // - Unbounded `bytes` inputs emit a runtime length guard (`== fixedSize` or `>= fixedSize`).
+    // - Unbounded `bytes` inputs on safe `StructName(expr)` emit a runtime length guard (`== fixedSize` or `>= fixedSize`).
     if (node.identifier.symbol?.symbolType === SymbolType.STRUCT) {
       const structType = node.identifier.symbol.type as StructType;
       const rawArgType = node.parameters[0].type;
       let loweredArg = this.visit(node.parameters[0]) as ExpressionNode;
 
-      if (needsRuntimeLengthCheck(rawArgType, structType)) {
+      if (!node.isUnsafeStructCast && needsRuntimeLengthCheck(rawArgType, structType)) {
         if (!this.canHoistStatements) {
           throw new InvalidStructOperationError(
             node,
@@ -305,13 +307,21 @@ export class LowerStructsTraversal extends AstTraversal {
 
   visitStructLiteral(node: StructLiteralNode): Node {
     const structType = node.identifier.symbol!.type as StructType;
-    const initMap = new Map<string, ExpressionNode>();
+    const initMap = new Map<string, { expression: ExpressionNode; location: Location }>();
 
     for (const fieldInit of node.fields) {
-      initMap.set(fieldInit.name, this.visit(fieldInit.expression) as ExpressionNode);
+      initMap.set(fieldInit.name, {
+        expression: this.visit(fieldInit.expression) as ExpressionNode,
+        location: fieldInit.location,
+      });
     }
 
-    const orderedExpressions = structType.fields.map((field) => initMap.get(field.name)!);
+    const orderedExpressions = structType.fields.map((field) => {
+      const init = initMap.get(field.name)!;
+      return field.intWidth !== undefined
+        ? createToPaddedBytes(init.expression, field.intWidth, init.location)
+        : init.expression;
+    });
     return concatenateExpressions(orderedExpressions, node.location, structType.underlyingType);
   }
 
@@ -321,7 +331,8 @@ export class LowerStructsTraversal extends AstTraversal {
     const field = structType.fields[fieldIndex];
     const loweredTarget = this.visit(node.target) as ExpressionNode;
 
-    return extractFieldExpression(loweredTarget, structType, fieldIndex, field, node.location);
+    const extracted = extractFieldExpression(loweredTarget, structType, fieldIndex, field, node.location);
+    return field.intWidth !== undefined ? createBytesToIntCast(extracted, node.location) : extracted;
   }
 
   visitStructWith(node: StructWithNode): Node {
@@ -331,7 +342,12 @@ export class LowerStructsTraversal extends AstTraversal {
     const updatesByIndex = new Map<number, ExpressionNode>();
     for (const update of node.updates) {
       const fieldIndex = structType.fields.findIndex((field) => field.name === update.name);
-      updatesByIndex.set(fieldIndex, this.visit(update.expression) as ExpressionNode);
+      const field = structType.fields[fieldIndex];
+      const visitedExpr = this.visit(update.expression) as ExpressionNode;
+      updatesByIndex.set(
+        fieldIndex,
+        field.intWidth !== undefined ? createToPaddedBytes(visitedExpr, field.intWidth, update.location) : visitedExpr,
+      );
     }
 
     const segments = buildWithSegments(structType, updatesByIndex);
@@ -379,6 +395,10 @@ export class LowerStructsTraversal extends AstTraversal {
 
     const selected = node.targets
       .map((target) => {
+        if (target.type) target.type = lowerType(target.type);
+        if (target.identifier.symbol) {
+          target.identifier.symbol.type = lowerType(target.identifier.symbol.type);
+        }
         const fieldIndex = structType.fields.findIndex((field) => field.name === target.fieldName);
         const layout = structType.fields[fieldIndex];
         return { target, fieldIndex, layout };
@@ -407,9 +427,11 @@ export class LowerStructsTraversal extends AstTraversal {
       const isLastSelected = i === selected.length - 1;
       const isLastInStruct = fieldIndex === lastStructFieldIndex;
       const gap = layout.offset - cursor;
+      const rawFieldType = rawFieldBytesType(layout);
 
       if (isLastSelected) {
-        const valueExpr = extractRelativeField(currentExpr, gap, layout.size, isLastInStruct, node.location, layout.type);
+        const rawExpr = extractRelativeField(currentExpr, gap, layout.size, isLastInStruct, node.location, rawFieldType);
+        const valueExpr = layout.intWidth !== undefined ? createBytesToIntCast(rawExpr, target.location) : rawExpr;
         statements.push(createBindingVarDef(target, valueExpr, node.location));
         break;
       }
@@ -429,33 +451,53 @@ export class LowerStructsTraversal extends AstTraversal {
         next.fieldIndex === lastStructFieldIndex &&
         next.layout.offset === layout.offset + layout.size!;
 
-      const splitExpr = createSplit(currentExpr, layout.size!, node.location, layout.type, next.layout.type);
+      const secondRawType = canFuseFinalPair ? rawFieldBytesType(next.layout) : new BytesType();
+      const splitExpr = createSplit(currentExpr, layout.size!, node.location, rawFieldType, secondRawType);
 
       if (canFuseFinalPair) {
-        const tupleTargets: TupleAssignmentTarget[] = [toTupleTarget(target), toTupleTarget(next.target)];
-        const tupleAssign = new TupleAssignmentNode(tupleTargets, splitExpr);
-        tupleAssign.location = node.location;
-        statements.push(tupleAssign);
-        i += 1;
-      } else {
-        const restSymbol = this.createTempSymbol(new BytesType(), splitExpr, node.location);
-        const restIdentifier = new IdentifierNode(restSymbol.name);
-        restIdentifier.location = node.location;
-        restIdentifier.symbol = restSymbol;
-        restIdentifier.type = restSymbol.type;
+        const firstIntTemp =
+          layout.intWidth !== undefined ? this.createTempSymbol(rawFieldType, splitExpr, target.location) : undefined;
+        const secondIntTemp =
+          next.layout.intWidth !== undefined
+            ? this.createTempSymbol(secondRawType, splitExpr, next.target.location)
+            : undefined;
 
         const tupleTargets: TupleAssignmentTarget[] = [
-          toTupleTarget(target),
-          {
-            identifier: restIdentifier,
-            type: restSymbol.type,
-            modifiers: [],
-            isReassignment: false,
-          },
+          firstIntTemp ? createTempTupleTarget(firstIntTemp, target.location) : toTupleTarget(target),
+          secondIntTemp ? createTempTupleTarget(secondIntTemp, next.target.location) : toTupleTarget(next.target),
         ];
         const tupleAssign = new TupleAssignmentNode(tupleTargets, splitExpr);
         tupleAssign.location = node.location;
         statements.push(tupleAssign);
+
+        // Convert the second (top-of-stack) int field before the first to avoid an extra OP_SWAP
+        if (secondIntTemp) {
+          const castExpr = createBytesToIntCast(createTempRef(secondIntTemp, next.target.location), next.target.location);
+          statements.push(createBindingVarDef(next.target, castExpr, next.target.location));
+        }
+        if (firstIntTemp) {
+          const castExpr = createBytesToIntCast(createTempRef(firstIntTemp, target.location), target.location);
+          statements.push(createBindingVarDef(target, castExpr, target.location));
+        }
+
+        i += 1;
+      } else {
+        const firstIntTemp =
+          layout.intWidth !== undefined ? this.createTempSymbol(rawFieldType, splitExpr, target.location) : undefined;
+        const restSymbol = this.createTempSymbol(new BytesType(), splitExpr, node.location);
+
+        const tupleTargets: TupleAssignmentTarget[] = [
+          firstIntTemp ? createTempTupleTarget(firstIntTemp, target.location) : toTupleTarget(target),
+          createTempTupleTarget(restSymbol, node.location),
+        ];
+        const tupleAssign = new TupleAssignmentNode(tupleTargets, splitExpr);
+        tupleAssign.location = node.location;
+        statements.push(tupleAssign);
+
+        if (firstIntTemp) {
+          const castExpr = createBytesToIntCast(createTempRef(firstIntTemp, target.location), target.location);
+          statements.push(createBindingVarDef(target, castExpr, target.location));
+        }
 
         cursor = layout.offset + layout.size!;
         currentExpr = createTempRef(restSymbol, node.location);
@@ -618,6 +660,43 @@ function buildWithSegments(structType: StructType, updatesByIndex: Map<number, E
   return segments;
 }
 
+function rawFieldBytesType(field: StructFieldLayout): Type {
+  if (field.intWidth !== undefined) return new BytesType(field.intWidth);
+  return lowerType(field.type);
+}
+
+function createBytesToIntCast(expression: ExpressionNode, location: Location): CastNode {
+  const cast = new CastNode(PrimitiveType.INT, expression, false);
+  cast.location = location;
+  return cast;
+}
+
+function createToPaddedBytes(expression: ExpressionNode, width: number, location: Location): FunctionCallNode {
+  const symbol = GLOBAL_SYMBOL_TABLE.get(GlobalFunction.TO_PADDED_BYTES)!;
+  const identifier = new IdentifierNode(GlobalFunction.TO_PADDED_BYTES);
+  identifier.location = location;
+  identifier.symbol = symbol;
+  identifier.type = symbol.type;
+
+  const call = new FunctionCallNode(identifier, [expression, createIntLiteral(width, location)]);
+  call.location = location;
+  call.type = new BytesType(width);
+  return call;
+}
+
+function createTempTupleTarget(symbol: Symbol, location: Location): TupleAssignmentTarget {
+  const identifier = new IdentifierNode(symbol.name);
+  identifier.location = location;
+  identifier.symbol = symbol;
+  identifier.type = symbol.type;
+  return {
+    identifier,
+    type: symbol.type,
+    modifiers: [],
+    isReassignment: false,
+  };
+}
+
 function extractFieldExpression(
   target: ExpressionNode,
   structType: StructType,
@@ -625,23 +704,24 @@ function extractFieldExpression(
   field: StructFieldLayout,
   location: Location,
 ): ExpressionNode {
+  const resultType = rawFieldBytesType(field);
   const isFirst = field.offset === 0;
   const isLast = fieldIndex === structType.fields.length - 1;
 
   if (isFirst && isLast) {
-    target.type = field.type;
+    target.type = resultType;
     return target;
   }
 
   if (isFirst) {
-    return createSplitIndex(target, field.size!, 0, location, field.type);
+    return createSplitIndex(target, field.size!, 0, location, resultType);
   }
 
   if (isLast) {
-    return createSplitIndex(target, field.offset, 1, location, field.type);
+    return createSplitIndex(target, field.offset, 1, location, resultType);
   }
 
-  return createSlice(target, field.offset, field.offset + field.size!, location, field.type);
+  return createSlice(target, field.offset, field.offset + field.size!, location, resultType);
 }
 
 function extractSpanExpression(

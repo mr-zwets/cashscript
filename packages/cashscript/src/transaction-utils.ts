@@ -1,6 +1,6 @@
 import { binToHex, decodeTransaction, hexToBin, isHex, Transaction as LibauthTransaction } from '@bitauth/libauth';
 import { hash256, Op } from '@cashscript/utils';
-import { SpendableUtxo, Utxo } from './interfaces.js';
+import { Output, SpendableUtxo, TokenDetails, Utxo } from './interfaces.js';
 import { InsufficientFundsError } from './Errors.js';
 import { isFungibleTokenUtxo, isNonTokenUtxo, libauthOutputToSpendableUtxo } from './utils.js';
 
@@ -14,28 +14,164 @@ export interface GatherUtxosResult<U extends Utxo = Utxo> {
 }
 
 /**
- * Select non-token UTXOs from the provided list, largest-first, until the requested amount of
- * satoshis is covered.
- *
- * @param utxos - UTXOs to choose from. Token UTXOs are ignored.
- * @param amount - The minimum total satoshis that the selected UTXOs must cover.
- * @returns The selected UTXOs and their cumulative satoshi amount.
- * @throws If the available non-token UTXOs do not cover the requested amount.
+ * Optional fee-awareness settings for `gatherBchUtxos`.
  */
-export function gatherBchUtxos<U extends Utxo>(utxos: U[], amount: bigint): GatherUtxosResult<U> {
-  const sortedBchUtxos = utxos.filter(isNonTokenUtxo).toSorted((a, b) => compareBigIntDesc(a.satoshis, b.satoshis));
+export interface GatherBchUtxosOptions {
+  /** Fixed base fee in satoshis added to the initial target amount. Defaults to `0n`. */
+  baseFee?: bigint;
+  /** Additional fee in satoshis incurred per selected input. UTXOs with `satoshis <= feePerInput` are skipped. Defaults to `0n`. */
+  feePerInput?: bigint;
+}
+
+export interface ContinueOutputNftOverride {
+  capability?: 'none' | 'mutable' | 'minting';
+  commitment?: string;
+}
+
+export interface ContinueOutputTokenOverride {
+  category?: string;
+  amount?: bigint;
+  nft?: ContinueOutputNftOverride | null;
+}
+
+export interface ContinueOutputOverrides {
+  /** Override the output destination. Defaults to `hexToBin(utxo.lockingBytecode)`. */
+  to?: string | Uint8Array;
+  /** Override the output satoshi amount. Defaults to `utxo.satoshis`. */
+  amount?: bigint;
+  /**
+   * Override or patch the UTXO's token details:
+   * - omitted / `undefined`: preserve a deep clone of `utxo.token`
+   * - `null`: remove all tokens from the output
+   * - object: replace or partially patch `category`, `amount`, and `nft` (`nft: null` removes the NFT)
+   */
+  token?: ContinueOutputTokenOverride | null;
+}
+
+/**
+ * Build a covenant continuation `Output` from an existing `SpendableUtxo`, defaulting to the same
+ * locking bytecode, satoshi amount, and deep-cloned token details while allowing selective overrides.
+ *
+ * When the resulting token has `amount === 0n` and no NFT, `token` is omitted from the returned output.
+ *
+ * @param utxo - The input UTXO being continued. Never mutated.
+ * @param overrides - Optional overrides for `to`, `amount`, and `token` (including partial token/NFT patches).
+ * @returns A fresh `Output` ready to pass to `TransactionBuilder.addOutput`.
+ * @throws If `overrides.to` is omitted and `utxo.lockingBytecode` is missing or invalid hex, or if
+ *   patching token/NFT fields that do not exist on `utxo` without providing the required fields.
+ */
+export function continueOutput(utxo: SpendableUtxo, overrides?: ContinueOutputOverrides): Output {
+  const to = resolveContinuationDestination(utxo, overrides?.to);
+  const amount = overrides?.amount ?? utxo.satoshis;
+  const token = resolveContinuationToken(utxo.token, overrides?.token);
+
+  return token ? { to, amount, token } : { to, amount };
+}
+
+function resolveContinuationDestination(utxo: SpendableUtxo, overrideTo?: string | Uint8Array): string | Uint8Array {
+  if (overrideTo !== undefined) return overrideTo;
+
+  if (!utxo.lockingBytecode || typeof utxo.lockingBytecode !== 'string') {
+    throw new Error('Cannot build continuation output: UTXO is missing lockingBytecode');
+  }
+
+  if (!isHex(utxo.lockingBytecode)) {
+    throw new Error(`Cannot build continuation output: UTXO has invalid lockingBytecode hex '${utxo.lockingBytecode}'`);
+  }
+
+  return hexToBin(utxo.lockingBytecode);
+}
+
+function resolveContinuationToken(
+  baseToken: TokenDetails | undefined,
+  overrideToken: ContinueOutputTokenOverride | null | undefined,
+): TokenDetails | undefined {
+  if (overrideToken === null) return undefined;
+
+  if (overrideToken === undefined) {
+    if (!baseToken) return undefined;
+    const cloned: TokenDetails = {
+      category: baseToken.category,
+      amount: baseToken.amount,
+      ...(baseToken.nft ? { nft: { ...baseToken.nft } } : {}),
+    };
+    return cloned.amount === 0n && !cloned.nft ? undefined : cloned;
+  }
+
+  const category = overrideToken.category ?? baseToken?.category;
+  if (category === undefined) {
+    throw new Error("Cannot patch token fields on a UTXO without a token; provide a full token object including 'category'");
+  }
+
+  const amount = overrideToken.amount ?? baseToken?.amount ?? 0n;
+  const nft = resolveContinuationNft(baseToken?.nft, overrideToken.nft);
+
+  if (amount === 0n && !nft) return undefined;
+
+  return nft ? { category, amount, nft } : { category, amount };
+}
+
+function resolveContinuationNft(
+  baseNft: TokenDetails['nft'],
+  overrideNft: ContinueOutputNftOverride | null | undefined,
+): TokenDetails['nft'] {
+  if (overrideNft === null) return undefined;
+  if (overrideNft === undefined) return baseNft ? { ...baseNft } : undefined;
+
+  const capability = overrideNft.capability ?? baseNft?.capability;
+  const commitment = overrideNft.commitment ?? baseNft?.commitment;
+
+  if (capability === undefined || commitment === undefined) {
+    throw new Error("Cannot patch NFT fields on a UTXO without an NFT; provide both 'capability' and 'commitment'");
+  }
+
+  return { capability, commitment };
+}
+
+/**
+ * Select non-token UTXOs from the provided list, largest-first, until the requested amount of
+ * satoshis (plus optional `baseFee` and per-input `feePerInput`) is covered.
+ *
+ * @param utxos - UTXOs to choose from. Token UTXOs (and uneconomical UTXOs with `satoshis <= feePerInput`
+ *   when `feePerInput > 0n`) are ignored.
+ * @param amount - The minimum total satoshis (excluding fees) that the selected UTXOs must cover.
+ * @param options - Optional fee-awareness settings (`baseFee` and `feePerInput`).
+ * @returns The selected UTXOs and their cumulative satoshi amount.
+ * @throws If `baseFee` or `feePerInput` is negative, or if the available non-token UTXOs do not cover
+ *   the requested amount plus fees.
+ */
+export function gatherBchUtxos<U extends Utxo>(
+  utxos: U[],
+  amount: bigint,
+  options?: GatherBchUtxosOptions,
+): GatherUtxosResult<U> {
+  const baseFee = options?.baseFee ?? 0n;
+  const feePerInput = options?.feePerInput ?? 0n;
+
+  if (baseFee < 0n) {
+    throw new Error(`baseFee must be non-negative, got ${baseFee}`);
+  }
+  if (feePerInput < 0n) {
+    throw new Error(`feePerInput must be non-negative, got ${feePerInput}`);
+  }
+
+  const sortedBchUtxos = utxos
+    .filter((utxo) => isNonTokenUtxo(utxo) && (feePerInput === 0n || utxo.satoshis > feePerInput))
+    .toSorted((a, b) => compareBigIntDesc(a.satoshis, b.satoshis));
 
   const targetUtxos: U[] = [];
   let total = 0n;
+  let required = amount + baseFee;
 
   for (const utxo of sortedBchUtxos) {
-    if (total >= amount) break;
+    if (total >= required) break;
     total += utxo.satoshis;
+    required += feePerInput;
     targetUtxos.push(utxo);
   }
 
-  if (total < amount) {
-    throw new InsufficientFundsError(amount, total);
+  if (total < required) {
+    throw new InsufficientFundsError(required, total);
   }
 
   return { utxos: targetUtxos, totalAmount: total };

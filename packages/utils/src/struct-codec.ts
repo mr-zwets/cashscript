@@ -1,10 +1,15 @@
 import { binToHex, hexToBin, isHex } from '@bitauth/libauth';
 import { ArtifactStruct, ArtifactStructField } from './artifact.js';
+import { decodeIntFromFixedBytes, encodeIntAsFixedBytes } from './data.js';
 
-export type StructFieldInput = Uint8Array | string;
-export type StructFieldOutput = Uint8Array;
-export type StructInputRecord = Record<string, StructFieldInput>;
-export type StructOutputRecord = Record<string, StructFieldOutput>;
+export type StructFieldInput = Uint8Array | string | bigint | StructInputRecord;
+export type StructFieldOutput = Uint8Array | bigint | StructOutputRecord;
+export interface StructInputRecord {
+  [fieldName: string]: StructFieldInput;
+}
+export interface StructOutputRecord {
+  [fieldName: string]: StructFieldOutput;
+}
 
 export interface StructCodec<
   TInput extends StructInputRecord = StructInputRecord,
@@ -16,18 +21,139 @@ export interface StructCodec<
   decode(data: Uint8Array | string): TOutput;
 }
 
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+type BytesInput = Uint8Array | string;
+type FixedWidthIntType = 'int1' | 'int2' | 'int3' | 'int4' | 'int5' | 'int6' | 'int7' | 'int8';
+
+type StructElement<TStructs> = NonNullable<TStructs> extends readonly (infer E)[] ? E : never;
+
+type IsWidenedStructArray<TStructs> = unknown extends TStructs
+  ? true
+  : [StructElement<TStructs>] extends [never]
+    ? false
+    : StructElement<TStructs> extends { readonly name: infer N }
+      ? string extends N
+        ? true
+        : false
+      : true;
+
+type FindStructSchema<TStructs, SName extends string> = Extract<StructElement<TStructs>, { readonly name: SName }>;
+
+type InferredStructFieldInput<F, TStructs = readonly [], TVisited extends string = never> = F extends {
+  readonly type: FixedWidthIntType;
+}
+  ? bigint
+  : F extends { readonly struct: infer SName extends string }
+    ? string extends SName
+      ? BytesInput
+      : SName extends TVisited
+        ? BytesInput
+        : IsWidenedStructArray<TStructs> extends true
+          ? BytesInput | StructInputRecord
+          : [FindStructSchema<TStructs, SName>] extends [never]
+            ? BytesInput
+            : BytesInput | InferredStructInput<FindStructSchema<TStructs, SName>, TStructs, TVisited | SName>
+    : BytesInput;
+
+type InferredStructFieldOutput<F, TStructs = readonly [], TVisited extends string = never> = F extends {
+  readonly type: FixedWidthIntType;
+}
+  ? bigint
+  : F extends { readonly struct: infer SName extends string }
+    ? string extends SName
+      ? Uint8Array
+      : SName extends TVisited
+        ? Uint8Array
+        : IsWidenedStructArray<TStructs> extends true
+          ? Uint8Array | StructOutputRecord
+          : [FindStructSchema<TStructs, SName>] extends [never]
+            ? Uint8Array
+            : | (undefined extends TStructs ? Uint8Array : never)
+              | InferredStructOutput<FindStructSchema<TStructs, SName>, TStructs, TVisited | SName>
+    : Uint8Array;
+
+export type InferredStructInput<S, TStructs = readonly [], TVisited extends string = never> = S extends {
+  readonly fields: readonly [any, ...any[]];
+}
+  ? string extends S['fields'][number]['name']
+    ? StructInputRecord
+    : Prettify<{
+        [
+          K in S['fields'][number] as K extends { readonly name: infer N extends string } ? N : never
+        ]: InferredStructFieldInput<K, TStructs, TVisited>;
+      }>
+  : StructInputRecord;
+
+export type InferredStructOutput<S, TStructs = readonly [], TVisited extends string = never> = S extends {
+  readonly fields: readonly [any, ...any[]];
+}
+  ? string extends S['fields'][number]['name']
+    ? StructOutputRecord
+    : Prettify<{
+        [
+          K in S['fields'][number] as K extends { readonly name: infer N extends string } ? N : never
+        ]: InferredStructFieldOutput<K, TStructs, TVisited>;
+      }>
+  : StructOutputRecord;
+
+const FIXED_INT_TYPE_REGEX = /^int([1-8])$/;
+
 /**
  * Create a typed binary codec for a packed CashScript struct schema from `artifact.structs`.
  *
  * Encodes a field record into its exact concatenated byte representation and decodes packed bytes
- * back into per-field `Uint8Array` copies, validating field presence, unexpected keys, hex syntax,
- * and fixed/dynamic byte lengths.
+ * back into per-field values (`Uint8Array` copies for bytes fields, `bigint` for `int1`..`int8`
+ * fields, and recursively decoded records for nested struct fields when `structs` is provided),
+ * validating field presence, unexpected keys, hex syntax, integer bounds, and fixed/dynamic byte lengths.
+ *
+ * When passed an `as const` schema (and optional `as const` `structs` array), exact field names and
+ * value types are inferred automatically.
  */
+export function createStructCodec<TSchema extends ArtifactStruct>(
+  schema: TSchema,
+): StructCodec<InferredStructInput<TSchema, undefined>, InferredStructOutput<TSchema, undefined>>;
+export function createStructCodec<TSchema extends ArtifactStruct, TStructs extends readonly ArtifactStruct[] | undefined>(
+  schema: TSchema,
+  structs: TStructs,
+): StructCodec<InferredStructInput<TSchema, TStructs>, InferredStructOutput<TSchema, TStructs>>;
 export function createStructCodec<
   TInput extends StructInputRecord = StructInputRecord,
   TOutput extends StructOutputRecord = StructOutputRecord,
->(schema: ArtifactStruct): StructCodec<TInput, TOutput> {
+>(schema: ArtifactStruct, structs?: readonly ArtifactStruct[]): StructCodec<TInput, TOutput>;
+export function createStructCodec(schema: ArtifactStruct, structs?: readonly ArtifactStruct[]): StructCodec {
+  return buildStructCodec(schema, structs, new Set());
+}
+
+function buildStructCodec<
+  TInput extends StructInputRecord = StructInputRecord,
+  TOutput extends StructOutputRecord = StructOutputRecord,
+>(
+  schema: ArtifactStruct,
+  structs: readonly ArtifactStruct[] | undefined,
+  visiting: Set<string>,
+): StructCodec<TInput, TOutput> {
   validateStructSchema(schema);
+
+  if (visiting.has(schema.name)) {
+    throw new Error(`Invalid struct schema '${schema.name}': circular struct reference detected`);
+  }
+
+  visiting.add(schema.name);
+  const nestedCodecs = new Map<string, StructCodec>();
+  try {
+    if (structs) {
+      for (const field of schema.fields) {
+        if (!field.struct || nestedCodecs.has(field.struct)) continue;
+        const innerSchema = structs.find((candidate) => candidate.name === field.struct);
+        if (!innerSchema) continue;
+        nestedCodecs.set(field.struct, buildStructCodec(innerSchema, structs, visiting));
+      }
+    }
+  } finally {
+    visiting.delete(schema.name);
+  }
+
+  validateNestedStructFieldSizes(schema, nestedCodecs);
 
   const fieldNames = new Set(schema.fields.map((field) => field.name));
 
@@ -50,7 +176,7 @@ export function createStructCodec<
         throw new Error(`Missing required field '${field.name}' for struct '${schema.name}'`);
       }
 
-      const chunk = encodeFieldValue(schema.name, field, fields[field.name]);
+      const chunk = encodeFieldValue(schema, field, fields[field.name], nestedCodecs);
       chunks.push(chunk);
       totalLength += chunk.byteLength;
     }
@@ -66,8 +192,9 @@ export function createStructCodec<
 
     const output: StructOutputRecord = {};
     for (const field of schema.fields) {
-      const value =
+      const raw =
         field.size === undefined ? bytes.slice(field.offset) : bytes.slice(field.offset, field.offset + field.size);
+      const value = decodeFieldValue(field, raw, nestedCodecs);
       Object.defineProperty(output, field.name, {
         value,
         enumerable: true,
@@ -80,6 +207,11 @@ export function createStructCodec<
   };
 
   return { schema, encode, encodeHex, decode };
+}
+
+function parseFixedIntWidth(typeStr: string): number | undefined {
+  const match = FIXED_INT_TYPE_REGEX.exec(typeStr);
+  return match ? Number(match[1]) : undefined;
 }
 
 function validateStructSchema(schema: ArtifactStruct): void {
@@ -129,10 +261,17 @@ function validateStructSchema(schema: ArtifactStruct): void {
       );
     }
 
+    const intWidth = parseFixedIntWidth(field.type);
+
     if (field.size === undefined) {
       if (!isLast || !schema.hasDynamicTail) {
         throw new Error(
           `Invalid struct schema '${schema.name}': field '${field.name}' omits size, which is only allowed for the last field when hasDynamicTail is true`,
+        );
+      }
+      if (intWidth !== undefined) {
+        throw new Error(
+          `Invalid struct schema '${schema.name}': fixed-width integer field '${field.name}' of type '${field.type}' must specify size ${intWidth}`,
         );
       }
       continue;
@@ -150,26 +289,143 @@ function validateStructSchema(schema: ArtifactStruct): void {
       );
     }
 
+    if (intWidth !== undefined && field.size !== intWidth) {
+      throw new Error(
+        `Invalid struct schema '${schema.name}': field '${field.name}' of type '${field.type}' must have size ${intWidth}, got ${field.size}`,
+      );
+    }
+
     expectedOffset += field.size;
   }
 
-  if (expectedOffset !== schema.fixedSize) {
+  const lastField = schema.fields[schema.fields.length - 1];
+  const hasDynamicNestedStructTail = schema.hasDynamicTail && lastField.struct !== undefined;
+
+  if (hasDynamicNestedStructTail) {
+    if (schema.fixedSize < expectedOffset) {
+      throw new Error(
+        `Invalid struct schema '${schema.name}': fixedSize is ${schema.fixedSize}, which is smaller than fixed prefix total ${expectedOffset} bytes`,
+      );
+    }
+  } else if (expectedOffset !== schema.fixedSize) {
     throw new Error(
       `Invalid struct schema '${schema.name}': fixedSize is ${schema.fixedSize}, but fixed fields total ${expectedOffset} bytes`,
     );
   }
 }
 
-function encodeFieldValue(structName: string, field: ArtifactStructField, value: StructFieldInput): Uint8Array {
-  const bytes = parseBytesInput(value, `field '${field.name}' of struct '${structName}'`);
+function validateNestedStructFieldSizes(schema: ArtifactStruct, nestedCodecs: Map<string, StructCodec>): void {
+  for (const field of schema.fields) {
+    if (!field.struct) continue;
+    const inner = nestedCodecs.get(field.struct)?.schema;
+    if (!inner) continue;
 
-  if (field.size !== undefined && bytes.byteLength !== field.size) {
-    throw new Error(
-      `Field '${field.name}' of struct '${structName}' requires exactly ${field.size} bytes, got ${bytes.byteLength}`,
-    );
+    if (field.size === undefined) {
+      if (!inner.hasDynamicTail) {
+        throw new Error(
+          `Invalid struct schema '${schema.name}': dynamic tail field '${field.name}' references fixed-size struct '${inner.name}' and must specify size ${inner.fixedSize}`,
+        );
+      }
+      const expectedFixedSize = field.offset + inner.fixedSize;
+      if (schema.fixedSize !== expectedFixedSize) {
+        throw new Error(
+          `Invalid struct schema '${schema.name}': fixedSize is ${schema.fixedSize}, expected ${expectedFixedSize} for dynamic nested struct field '${field.name}' ('${inner.name}')`,
+        );
+      }
+    } else if (inner.hasDynamicTail) {
+      throw new Error(
+        `Invalid struct schema '${schema.name}': fixed-size field '${field.name}' cannot reference dynamic-tail struct '${inner.name}' with size ${field.size}`,
+      );
+    } else if (inner.fixedSize !== field.size) {
+      throw new Error(
+        `Invalid struct schema '${schema.name}': nested struct field '${field.name}' ('${inner.name}') has size ${field.size}, expected ${inner.fixedSize}`,
+      );
+    }
+  }
+}
+
+function encodeFieldValue(
+  schema: ArtifactStruct,
+  field: ArtifactStructField,
+  value: StructFieldInput,
+  nestedCodecs: Map<string, StructCodec>,
+): Uint8Array {
+  const intWidth = parseFixedIntWidth(field.type);
+  if (intWidth !== undefined) {
+    return encodeFixedIntField(schema.name, field, value, intWidth);
+  }
+
+  if (field.struct && isPlainRecord(value)) {
+    const innerCodec = nestedCodecs.get(field.struct);
+    if (!innerCodec) {
+      throw new Error(
+        `Field '${field.name}' of struct '${schema.name}' is nested struct '${field.struct}'; pass raw bytes or supply 'structs' schemas to createStructCodec`,
+      );
+    }
+    return innerCodec.encode(value);
+  }
+
+  const bytes = parseBytesInput(value, `field '${field.name}' of struct '${schema.name}'`);
+
+  if (field.size !== undefined) {
+    if (bytes.byteLength !== field.size) {
+      throw new Error(
+        `Field '${field.name}' of struct '${schema.name}' requires exactly ${field.size} bytes, got ${bytes.byteLength}`,
+      );
+    }
+  } else if (field.struct) {
+    const minTailLength = schema.fixedSize - field.offset;
+    if (bytes.byteLength < minTailLength) {
+      throw new Error(
+        `Field '${field.name}' of struct '${schema.name}' requires at least ${minTailLength} bytes, got ${bytes.byteLength}`,
+      );
+    }
   }
 
   return bytes;
+}
+
+function encodeFixedIntField(
+  structName: string,
+  field: ArtifactStructField,
+  value: StructFieldInput,
+  width: number,
+): Uint8Array {
+  if (typeof value !== 'bigint') {
+    throw new Error(
+      `Invalid value for field '${field.name}' of struct '${structName}': expected bigint for '${field.type}'`,
+    );
+  }
+
+  const maxValue = (1n << BigInt(width * 8 - 1)) - 1n;
+  const minValue = -maxValue;
+  if (value < minValue || value > maxValue) {
+    throw new Error(
+      `Value ${value} for field '${field.name}' of struct '${structName}' overflows '${field.type}' (allowed range: [${minValue}, ${maxValue}])`,
+    );
+  }
+
+  return encodeIntAsFixedBytes(value, width);
+}
+
+function decodeFieldValue(
+  field: ArtifactStructField,
+  raw: Uint8Array,
+  nestedCodecs: Map<string, StructCodec>,
+): StructFieldOutput {
+  const intWidth = parseFixedIntWidth(field.type);
+  if (intWidth !== undefined) {
+    return decodeIntFromFixedBytes(raw, intWidth);
+  }
+
+  if (field.struct) {
+    const innerCodec = nestedCodecs.get(field.struct);
+    if (innerCodec) {
+      return innerCodec.decode(raw);
+    }
+  }
+
+  return raw;
 }
 
 function validateDecodedLength(schema: ArtifactStruct, actualLength: number): void {
@@ -185,7 +441,7 @@ function validateDecodedLength(schema: ArtifactStruct, actualLength: number): vo
   }
 }
 
-function parseBytesInput(value: Uint8Array | string, context: string): Uint8Array {
+function parseBytesInput(value: unknown, context: string): Uint8Array {
   if (value instanceof Uint8Array) return value;
 
   if (typeof value === 'string') {

@@ -5,6 +5,7 @@ export interface StructFieldLayout {
   type: Type;
   size?: number;
   offset: number;
+  intWidth?: number;
 }
 
 export class StructType {

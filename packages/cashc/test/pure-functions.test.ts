@@ -236,7 +236,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
       const subDivMod = getPureFn(artifact.pureFunctions, 'subDivMod');
       expect(subDivMod.inputs).toEqual([
         { name: 'a', type: 'int' },
@@ -310,7 +310,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
 
       const fib = getPureFn(artifact.pureFunctions, 'fib');
       const rFib = executePureBytecode(fib.bytecode, [intArg(5n)]);
@@ -344,7 +344,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
       const msg = strArg('cashscript-pure-vm');
 
       const hashAll = getPureFn(artifact.pureFunctions, 'hashAll');
@@ -401,7 +401,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
       const bumpDebt = getPureFn(artifact.pureFunctions, 'bumpDebt');
 
       expect(bumpDebt.inputs).toEqual([
@@ -454,7 +454,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
           return 0, false, s;
         }
 
-        // Unreachable from contract — must still be exported despite DCE!
+        // Unreachable from contract — exported under 'all', omitted under true / 'used'
         function unreachableHelper(int a) returns (int) {
           return a * 7 + MIN_AMOUNT;
         }
@@ -466,7 +466,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
 
       // Contract bytecode itself does NOT contain unreachableHelper (DCE still runs on contract!)
       expect(artifact.bytecode).toBe('OP_1');
@@ -546,7 +546,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
       expect(artifact.pureFunctions!.map((fn) => fn.name)).toEqual(['doublePlusOne', 'identity', 'quadPlusTwo']);
 
       const dpo = getPureFn(artifact.pureFunctions, 'doublePlusOne');
@@ -662,7 +662,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
       expect(artifact.pureFunctions!.map((fn) => fn.name)).toEqual(['pureOk']);
     });
 
@@ -698,7 +698,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { exportPureFunctions: true });
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
 
       // 0-parameter value-returning pure function
       const answerFn = getPureFn(artifact.pureFunctions, 'answer');
@@ -762,7 +762,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const artifact = compileString(source, { files, exportPureFunctions: true });
+      const artifact = compileString(source, { files, exportPureFunctions: 'all' });
       const safeDiv = getPureFn(artifact.pureFunctions, 'safeDiv');
       expect(safeDiv.frames).toHaveLength(2);
 
@@ -970,9 +970,233 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         expect(() =>
           execFileSync(process.execPath, [cliPath, '--pure-library', '--ir', libPath], { stdio: 'pipe' }),
         ).toThrow();
+
+        // --export-pure=used vs --export-pure=all CLI modes
+        const multiHelperPath = path.join(tmpDir, 'multi_helper.cash');
+        fs.writeFileSync(
+          multiHelperPath,
+          `
+          function usedFn(int x) returns (int) { return x + 1; }
+          function unusedFn(int x) returns (int) { return x + 2; }
+          contract Gate() {
+            function spend(int a) {
+              require(usedFn(a) > 0);
+            }
+          }
+          `,
+        );
+
+        const usedOut = JSON.parse(
+          execFileSync(process.execPath, [cliPath, '--export-pure=used', multiHelperPath], { encoding: 'utf-8' }),
+        );
+        expect(usedOut.pureFunctions.map((f: ArtifactPureFunction) => f.name)).toEqual(['usedFn']);
+        expect(usedOut.compiler.options.exportPureFunctions).toBe('used');
+
+        const allOut = JSON.parse(
+          execFileSync(process.execPath, [cliPath, '--export-pure=all', multiHelperPath], { encoding: 'utf-8' }),
+        );
+        expect(allOut.pureFunctions.map((f: ArtifactPureFunction) => f.name)).toEqual(['usedFn', 'unusedFn']);
+        expect(allOut.compiler.options.exportPureFunctions).toBe('all');
+
+        expect(() =>
+          execFileSync(process.execPath, [cliPath, '--export-pure=invalid', multiHelperPath], { stdio: 'pipe' }),
+        ).toThrow();
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
+    });
+
+    it('drops unreachable pure functions and spurious imported structs under exportPureFunctions: true / "used", and includes them under "all"', () => {
+      const files = {
+        'shared.cash': `
+          struct ActiveInner {
+            int2 bps;
+          }
+
+          struct ActiveBox {
+            ActiveInner inner;
+            int6 amount;
+          }
+
+          struct DeadPureStruct {
+            int4 code;
+          }
+
+          struct DeadImpureStruct {
+            bytes4 tag;
+          }
+
+          struct CompletelyUnusedStruct {
+            byte b;
+          }
+
+          function activeSubHelper(int x) returns (int) {
+            return x * 2;
+          }
+
+          function activeHelper(ActiveBox b) returns (int) {
+            return activeSubHelper(b.amount) + b.inner.bps;
+          }
+
+          function deadPureHelper(DeadPureStruct d) returns (int) {
+            return d.code + 1;
+          }
+
+          function deadImpureHelper(DeadImpureStruct d) returns (int) {
+            require(d.tag == 0x01020304);
+            return tx.version;
+          }
+        `,
+      };
+
+      const source = `
+        import "./shared.cash";
+
+        contract FilteredVault() {
+          function check(ActiveBox box) {
+            require(activeHelper(box) > 0);
+          }
+        }
+      `;
+
+      // Default (no pure export): only ActiveBox + transitive ActiveInner in structs; no Dead* structs!
+      const defaultStock = compileString(source, { files });
+      const defaultIr = compileStringWithIR(source, { files }).artifact;
+      expect(defaultStock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
+      expect(defaultIr.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
+      expect(defaultStock.pureFunctions).toBeUndefined();
+
+      // exportPureFunctions: true and 'used' export ONLY reachable pure functions + their transitive callees,
+      // and NEVER leak deadPureHelper or DeadPureStruct / DeadImpureStruct / CompletelyUnusedStruct!
+      for (const mode of [true, 'used'] as const) {
+        const stock = compileString(source, { files, exportPureFunctions: mode });
+        const ir = compileStringWithIR(source, { files, exportPureFunctions: mode }).artifact;
+
+        expect(stock.pureFunctions?.map((f) => f.name).sort()).toEqual(['activeHelper', 'activeSubHelper']);
+        expect(ir.pureFunctions?.map((f) => f.name).sort()).toEqual(['activeHelper', 'activeSubHelper']);
+        expect(stock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
+        expect(ir.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
+        expect(stock.compiler.options?.exportPureFunctions).toBe(mode);
+        expect(ir.compiler.options?.exportPureFunctions).toBe(mode);
+      }
+
+      // exportPureFunctions: 'all' exports deadPureHelper AND includes DeadPureStruct so artifact.structs
+      // is complete for every exported pureFunction, while still omitting DeadImpureStruct & CompletelyUnusedStruct!
+      const allStock = compileString(source, { files, exportPureFunctions: 'all' });
+      const allIr = compileStringWithIR(source, { files, exportPureFunctions: 'all' }).artifact;
+
+      expect(allStock.pureFunctions?.map((f) => f.name)).toEqual(['activeSubHelper', 'activeHelper', 'deadPureHelper']);
+      expect(allIr.pureFunctions?.map((f) => f.name)).toEqual(['activeSubHelper', 'activeHelper', 'deadPureHelper']);
+      expect(allStock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox', 'DeadPureStruct']);
+      expect(allIr.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox', 'DeadPureStruct']);
+      expect(allStock.compiler.options?.exportPureFunctions).toBe('all');
+      expect(allIr.compiler.options?.exportPureFunctions).toBe('all');
+
+      // Live execute activeHelper (nested struct + int2 + int6) and deadPureHelper (int4) on BCH-2026 VM
+      const activeFn = getPureFn(allStock.pureFunctions, 'activeHelper');
+      // bps = 5 (0500), amount = 100 (640000000000) -> 100 * 2 + 5 = 205
+      const activeRes = executePureBytecode(activeFn.bytecode, [hexToBin('0500640000000000')]);
+      expect(activeRes.ok, activeRes.error).toBe(true);
+      expect(vmNumberToBigInt(activeRes.stack[0])).toBe(205n);
+
+      const deadFn = getPureFn(allStock.pureFunctions, 'deadPureHelper');
+      // code = -10 (0a000080) -> -10 + 1 = -9
+      const deadRes = executePureBytecode(deadFn.bytecode, [hexToBin('0a000080')]);
+      expect(deadRes.ok, deadRes.error).toBe(true);
+      expect(vmNumberToBigInt(deadRes.stack[0])).toBe(-9n);
+    });
+
+    it('executes unsafe_StructName, nested structs, and signed int1..int8 fields (including negatives & overflow) live on BCH-2026 VM', () => {
+      const source = `
+        struct RateCfg {
+          int2 minRate;
+          int2 maxRate;
+          byte mode;
+        }
+
+        struct Position {
+          RateCfg cfg;
+          int6 balance;
+          int1 delta;
+        }
+
+        struct DynPayload {
+          int1 tag;
+          bytes body;
+        }
+
+        struct Envelope {
+          int4 seq;
+          DynPayload payload;
+        }
+
+        function adjustPosition(bytes raw, int step) returns (Position, int) {
+          Position pos = unsafe_Position(raw);
+          int nextBalance = pos.balance + step + pos.delta;
+          RateCfg nextCfg = pos.cfg.with({ minRate: pos.cfg.minRate - 1 });
+          Position updated = pos.with({ cfg: nextCfg, balance: nextBalance });
+          Position { cfg, balance } = updated;
+          return updated, balance + cfg.minRate + cfg.maxRate;
+        }
+
+        function unpackEnvelopeUnsafe(bytes raw) returns (int, int, bytes) {
+          Envelope { seq, payload } = unsafe_Envelope(raw);
+          return seq, payload.tag, payload.body;
+        }
+
+        function packInt1(int v) returns (DynPayload) {
+          return DynPayload({ tag: v, body: 0xab });
+        }
+
+        contract LiveTest() {
+          function check(bytes raw, bytes envRaw, int step) {
+            Position p, int total = adjustPosition(raw, step);
+            int seq, int tag, bytes body = unpackEnvelopeUnsafe(envRaw);
+            DynPayload packed = packInt1(tag);
+            require(p.balance + total + seq + packed.tag + body.length >= 0);
+          }
+        }
+      `;
+
+      const artifact = compileString(source, { exportPureFunctions: 'used' });
+      const irArtifact = compileStringWithIR(source, { exportPureFunctions: 'used' }).artifact;
+      expect(irArtifact.pureFunctions).toEqual(artifact.pureFunctions);
+
+      // Position: minRate=-5 (0580), maxRate=100 (6400), mode=0x01, balance=-1000 (e80300000080), delta=-2 (82)
+      const adjustFn = getPureFn(artifact.pureFunctions, 'adjustPosition');
+      const posInput = hexToBin('0580640001e8030000008082');
+      // nextBalance = -1000 + 250 + (-2) = -752 (f00200000080)
+      // nextCfg.minRate = -5 - 1 = -6 (0680)
+      // total = -752 + (-6) + 100 = -658
+      const posRes = executePureBytecode(adjustFn.bytecode, [posInput, intArg(250n)]);
+      expect(posRes.ok, posRes.error).toBe(true);
+      expect(binToHex(posRes.stack[0])).toBe('0680640001f0020000008082');
+      expect(vmNumberToBigInt(posRes.stack[1])).toBe(-658n);
+
+      // Dynamic-tail nested struct via unsafe_Envelope (0 OP_SIZE guards)
+      const envFn = getPureFn(artifact.pureFunctions, 'unpackEnvelopeUnsafe');
+      // seq=-42 (2a000080), tag=-127 (ff), body=deadbeef
+      const envRes = executePureBytecode(envFn.bytecode, [hexToBin('2a000080ffdeadbeef')]);
+      expect(envRes.ok, envRes.error).toBe(true);
+      expect(vmNumberToBigInt(envRes.stack[0])).toBe(-42n);
+      expect(vmNumberToBigInt(envRes.stack[1])).toBe(-127n);
+      expect(binToHex(envRes.stack[2])).toBe('deadbeef');
+
+      // int1 boundary: 127 and -127 succeed, 128 and -128 fail OP_NUM2BIN cleanly on CashVM!
+      const packFn = getPureFn(artifact.pureFunctions, 'packInt1');
+      const okMax = executePureBytecode(packFn.bytecode, [intArg(127n)]);
+      expect(okMax.ok, okMax.error).toBe(true);
+      expect(binToHex(okMax.stack[0])).toBe('7fab');
+
+      const okMin = executePureBytecode(packFn.bytecode, [intArg(-127n)]);
+      expect(okMin.ok, okMin.error).toBe(true);
+      expect(binToHex(okMin.stack[0])).toBe('ffab');
+
+      const overflowPos = executePureBytecode(packFn.bytecode, [intArg(128n)]);
+      expect(overflowPos.ok).toBe(false);
+
+      const overflowNeg = executePureBytecode(packFn.bytecode, [intArg(-128n)]);
+      expect(overflowNeg.ok).toBe(false);
     });
   });
 });

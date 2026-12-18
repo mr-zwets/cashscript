@@ -1,10 +1,13 @@
 import {
   bigIntToVmNumber,
-  utf8ToBin,
+  binToHex,
   binToUtf8,
-  vmNumberToBigInt,
+  hexToBin,
+  isHex,
   isVmNumberError,
   padMinimallyEncodedVmNumber,
+  utf8ToBin,
+  vmNumberToBigInt,
 } from '@bitauth/libauth';
 
 export function encodeBool(bool: boolean): Uint8Array {
@@ -75,4 +78,20 @@ export function placeholder(size: number): Uint8Array {
 
 export function range(start: number, end: number): number[] {
   return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+}
+
+/**
+ * Reverse the byte order of a hex-encoded string (e.g. converting a display-order txid or token
+ * category to/from internal Bitcoin Cash VM byte order).
+ *
+ * @param hex - Even-length hexadecimal string (without `0x` prefix).
+ * @returns The byte-reversed lowercase hexadecimal string.
+ * @throws If `hex` is not a valid even-length hexadecimal string.
+ */
+export function reverseHex(hex: string): string {
+  if (typeof hex !== 'string' || !isHex(hex)) {
+    throw new Error(`Invalid hex string: '${hex}' (expected even-length hexadecimal digits)`);
+  }
+
+  return binToHex(hexToBin(hex).reverse());
 }

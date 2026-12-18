@@ -9,11 +9,20 @@ import {
   scriptToAsm,
   scriptToBytecode,
 } from '@cashscript/utils';
+import { remapArtifactDebug } from './debugRemap.js';
 import { rebuildWithDefines, runOutlinerPass, splitLeadingDefines } from './outliner.js';
 import { runPeepholeSearchPass } from './peepholeSearch.js';
 import { compileSeedRules, SEED_VERIFIED_REWRITES } from './seedRules.js';
 import { runStackSynthPass } from './stackSynth.js';
-import type { AppliedRewrite, OutlinedSubroutineInfo, RewriteEngine, SuperoptOptions, SuperoptResult } from './types.js';
+import type {
+  AppliedRewrite,
+  OutlinedSubroutineInfo,
+  RewriteEngine,
+  ScriptSplice,
+  SpliceScope,
+  SuperoptOptions,
+  SuperoptResult,
+} from './types.js';
 import { createCashproofOracle, VerificationGate } from './verifyGate.js';
 
 function sameOp(a: OpOrData, b: OpOrData): boolean {
@@ -43,6 +52,7 @@ function applySeedRulesPass(
     costMinDelta?: number;
     costMaxDelta?: number;
   }>;
+  splices: ScriptSplice[];
 } {
   const out: Script = [...script];
   const applied: Array<{
@@ -54,6 +64,7 @@ function applySeedRulesPass(
     costMinDelta?: number;
     costMaxDelta?: number;
   }> = [];
+  const splices: ScriptSplice[] = [];
   let changed = false;
 
   for (const seed of compiledSeeds) {
@@ -69,7 +80,16 @@ function applySeedRulesPass(
         }
       }
       if (match) {
+        const beforeOps = out.slice(i, i + patLen);
         out.splice(i, patLen, ...seed.replacement);
+        splices.push({
+          scope: { kind: 'main' },
+          start: i,
+          deleteCount: patLen,
+          insertCount: seed.replacement.length,
+          beforeOps,
+          afterOps: [...seed.replacement],
+        });
         applied.push({
           beforeAsm: seed.rule.beforeAsm,
           afterAsm: seed.rule.afterAsm,
@@ -87,7 +107,7 @@ function applySeedRulesPass(
     }
   }
 
-  return { script: out, changed, rewrites: applied };
+  return { script: out, changed, rewrites: applied, splices };
 }
 
 function recordRewrite(
@@ -128,11 +148,24 @@ async function optimizeBodyFixpoint(
   compiledSeeds: ReturnType<typeof compileSeedRules>,
   appliedMap: Map<string, AppliedRewrite>,
   searchedEnumWindows: Set<string>,
+  splicesOut: ScriptSplice[],
+  scope: SpliceScope,
+  indexOffset: number,
   functions?: Record<string, string>,
 ): Promise<Script> {
   const enableStackSynth = options.enableStackSynth ?? true;
   const enablePeephole = options.enablePeephole ?? true;
   const maxIterations = options.maxIterations ?? 8;
+
+  const pushScopedSplices = (localSplices: ScriptSplice[]): void => {
+    for (const sp of localSplices) {
+      splicesOut.push({
+        ...sp,
+        scope,
+        start: sp.start + indexOffset,
+      });
+    }
+  };
 
   let cur: Script = [...script];
 
@@ -144,6 +177,7 @@ async function optimizeBodyFixpoint(
     if (seedRes.changed) {
       cur = seedRes.script;
       iterChanged = true;
+      pushScopedSplices(seedRes.splices);
       for (const r of seedRes.rewrites) recordRewrite(appliedMap, r);
     }
 
@@ -157,6 +191,7 @@ async function optimizeBodyFixpoint(
       if (stackRes.changed) {
         cur = stackRes.script;
         iterChanged = true;
+        pushScopedSplices(stackRes.splices);
         for (const r of stackRes.rewrites) {
           recordRewrite(appliedMap, { ...r, engine: 'stack-synth' });
         }
@@ -174,6 +209,7 @@ async function optimizeBodyFixpoint(
       if (peepRes.changed) {
         cur = peepRes.script;
         iterChanged = true;
+        pushScopedSplices(peepRes.splices);
         for (const r of peepRes.rewrites) {
           recordRewrite(appliedMap, { ...r, engine: 'peephole' });
         }
@@ -219,6 +255,7 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
   const compiledSeeds = compileSeedRules(SEED_VERIFIED_REWRITES);
   const appliedMap = new Map<string, AppliedRewrite>();
   const outlinedSubroutines: OutlinedSubroutineInfo[] = [];
+  const splices: ScriptSplice[] = [];
   const searchedEnumWindows = new Set<string>();
 
   const recurseDefines = options.recurseIntoDefinedFunctions ?? true;
@@ -240,6 +277,9 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
           compiledSeeds,
           appliedMap,
           searchedEnumWindows,
+          splices,
+          { kind: 'define', idHex: fn.idHex },
+          0,
           runningFns,
         );
         const newBodyBytes = scriptToBytecode(optBody);
@@ -263,6 +303,9 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
         compiledSeeds,
         appliedMap,
         searchedEnumWindows,
+        splices,
+        { kind: 'main' },
+        defines.length * 3,
         runningFns,
       );
       working = rebuildWithDefines(optDefines, optMain);
@@ -274,6 +317,9 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
         compiledSeeds,
         appliedMap,
         searchedEnumWindows,
+        splices,
+        { kind: 'main' },
+        0,
         options.existingFunctions,
       );
     }
@@ -285,6 +331,9 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
       compiledSeeds,
       appliedMap,
       searchedEnumWindows,
+      splices,
+      { kind: 'main' },
+      0,
       options.existingFunctions,
     );
   }
@@ -298,6 +347,7 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
     if (outRes.changed) {
       working = outRes.script;
       outlinedSubroutines.push(...outRes.subroutines);
+      splices.push(...outRes.splices);
     }
   }
 
@@ -316,6 +366,7 @@ export async function superoptimizeScript(inputScript: Script, options: Superopt
     opsAfter,
     appliedRewrites: [...appliedMap.values()],
     outlinedSubroutines,
+    splices,
     verifiedByOracle: gate.verifiedByOracle,
     cacheHits: gate.cacheHits,
   };
@@ -331,14 +382,14 @@ export async function superoptimizeAsm(asm: string, options: SuperoptOptions = {
 }
 
 /**
- * Superoptimizes a compiled CashScript `Artifact`, returning a new artifact with updated `bytecode`
- * plus full superoptimization metrics and applied verified rewrites.
+ * Superoptimizes a compiled CashScript `Artifact`, returning a new artifact with updated `bytecode`,
+ * recomputed `fingerprint`, remapped `debug` metadata (`bytecode`, `sourceMap`, `requires`, `logs`,
+ * `sourceTags`, `inlineRanges`, and `functions`), plus full superoptimization metrics and applied
+ * verified rewrites.
  *
- * When superoptimization mutates the bytecode (`result.asm !== artifact.bytecode`), the artifact's
- * `fingerprint` is recomputed for the new script and `debug` is stripped (`undefined`) because the
- * original `debug.bytecode`, `sourceMap`, `requires`, and `logs` instruction indices no longer align
- * with the rewritten bytecode. When the bytecode is unchanged, `artifact` (including `debug` and
- * `fingerprint`) is returned as-is.
+ * When the bytecode is unchanged, `artifact` is returned as-is. When an outline transformation
+ * cannot be represented unambiguously in `DebugInformation` (e.g. conflicting require messages
+ * across outlined sites), `debug` is stripped (`undefined`) rather than emitting misaligned info.
  */
 export async function superoptimizeArtifact(
   artifact: Artifact,
@@ -348,11 +399,15 @@ export async function superoptimizeArtifact(
   if (result.asm === artifact.bytecode) {
     return { artifact, result };
   }
+  const remappedDebug = remapArtifactDebug(artifact, result.splices, result.script);
   const updatedArtifact: Artifact = {
     ...artifact,
     bytecode: result.asm,
     fingerprint: computeBytecodeFingerprintWithConstructorArgs(result.script, artifact.constructorInputs.length),
+    ...(remappedDebug !== undefined ? { debug: remappedDebug } : {}),
   };
-  delete updatedArtifact.debug;
+  if (remappedDebug === undefined) {
+    delete updatedArtifact.debug;
+  }
   return { artifact: updatedArtifact, result };
 }

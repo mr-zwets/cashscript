@@ -40,12 +40,17 @@ interface DiffToken {
   catIdx: number;
   ftAmount: bigint;
   cap: CapKind;
+  commitment?: Uint8Array;
 }
 
 interface DiffUtxo {
   scriptSlot: ScriptSlot;
   value: bigint;
   token?: DiffToken;
+  /** 32-byte outpoint txid in script/display byte order (reversed for libauth wire order). */
+  outpointTxid?: Uint8Array;
+  outpointVout?: number;
+  sequence?: number;
 }
 
 type OpToken = string; // e.g. 'OP_1', 'OP_ADD', 'PUSH:0x80'
@@ -60,6 +65,8 @@ interface DiffCase {
   categories?: Uint8Array[];
   inputs: DiffUtxo[];
   outputs: DiffUtxo[];
+  version?: number;
+  locktime?: number;
   /** Bottom-to-top initial stack items (natural BCH push order; reversed for Lean head=top). */
   initStack?: Uint8Array[];
   /** Optional constructor args pushed inside redeemScript (bottom-to-top, AFTER initStack). */
@@ -73,6 +80,8 @@ interface EvalOutcome {
   accepted: boolean;
   /** Bottom-to-top final stack (only meaningful when accepted or non-error). */
   stackHex: string[];
+  /** Per-input redeem-script body opCost (with BCHN OP_DEFINE body-push patch). */
+  opCost: number;
   detail: string;
 }
 
@@ -214,10 +223,16 @@ function toLibauthOutput(
       amount: utxo.token.ftAmount,
       // libauth stores category in wire byte order and reverses it on OP_UTXOTOKENCATEGORY / OP_OUTPUTTOKENCATEGORY.
       category: catDisplay.slice().reverse(),
-      ...(utxo.token.cap !== 'none' ? { nft: { capability: capMap[utxo.token.cap], commitment: new Uint8Array() } } : {}),
+      ...(utxo.token.cap !== 'none'
+        ? { nft: { capability: capMap[utxo.token.cap], commitment: utxo.token.commitment ?? new Uint8Array() } }
+        : {}),
     };
   }
   return out;
+}
+
+function defaultOutpointTxidDisplay(idx: number): Uint8Array {
+  return new Uint8Array(32).fill((idx + 1) & 0xff);
 }
 
 function evalCaseInLibauth(c: DiffCase): EvalOutcome {
@@ -226,16 +241,19 @@ function evalCaseInLibauth(c: DiffCase): EvalOutcome {
   const sourceOutputs = c.inputs.map((u) => toLibauthOutput(u, scripts, categories));
   const outputs = c.outputs.map((u) => toLibauthOutput(u, scripts, categories));
 
-  const unlockingPushes = [...(c.initStack ?? []), redeemScript].map((item) => encodeDataPush(item));
+  const initItems = c.initStack ?? [];
+  const ctorItems = c.constructorArgs ?? [];
+  const unlockingPushes = [...initItems, redeemScript].map((item) => encodeDataPush(item));
   const unlockingBytecode = concatBytes(unlockingPushes);
 
   const transaction: Transaction = {
-    version: 2,
-    locktime: 0,
-    inputs: c.inputs.map((_, idx) => ({
-      outpointIndex: idx,
-      outpointTransactionHash: new Uint8Array(32).fill((idx + 1) & 0xff),
-      sequenceNumber: 0xffffffff,
+    version: c.version === undefined ? 2 : c.version >>> 0,
+    locktime: c.locktime ?? 0,
+    inputs: c.inputs.map((u, idx) => ({
+      outpointIndex: u.outpointVout ?? idx,
+      // libauth reverses outpointTransactionHash on OP_OUTPOINTTXHASH, so wire order is reversed display order.
+      outpointTransactionHash: (u.outpointTxid ?? defaultOutpointTxidDisplay(idx)).slice().reverse(),
+      sequenceNumber: u.sequence ?? 0xffffffff,
       unlockingBytecode: idx === c.activeIdx ? unlockingBytecode : new Uint8Array(),
     })),
     outputs,
@@ -243,16 +261,41 @@ function evalCaseInLibauth(c: DiffCase): EvalOutcome {
 
   const state = vm.evaluate({ inputIndex: c.activeIdx, sourceOutputs, transaction });
   const verdict = vm.stateSuccess(state);
+
+  // Subtract deterministic unlocking + P2SH32 locking + constructor-push opCost to isolate redeem-body opCost,
+  // and add the BCHN May 2026 OP_DEFINE body-push cost patch (`sum(body.length)` over defined functions).
+  const unlockingOpCost =
+    (initItems.length + 1) * 100 + initItems.reduce((acc, item) => acc + item.length, 0) + redeemScript.length;
+  const hashIters = 1 + (1 + Math.floor((redeemScript.length + 8) / 64));
+  const p2sh32LockOpCost = 300 + 32 + 32 + 1 + hashIters * 192;
+  const ctorOpCost = ctorItems.length * 100 + ctorItems.reduce((acc, item) => acc + item.length, 0);
+  const bchnDefineBodyCostPatch = Object.values(state.functionTable).reduce((acc, body) => acc + body.length, 0);
+  const redeemBodyOpCost =
+    verdict === true
+      ? state.metrics.operationCost - unlockingOpCost - p2sh32LockOpCost - ctorOpCost + bchnDefineBodyCostPatch
+      : 0;
+
   return {
     accepted: verdict === true,
     stackHex: state.stack.map(bytesToHex),
+    opCost: redeemBodyOpCost,
     detail: verdict === true ? 'ACCEPT' : verdict,
   };
 }
 
-function formatUtxoForLean(u: DiffUtxo): string {
-  const tok = u.token ? `${u.token.catIdx};${u.token.ftAmount.toString()};${u.token.cap}` : 'none';
-  return `${u.scriptSlot}:${u.value.toString()}:${tok}`;
+function formatUtxoForLean(u: DiffUtxo, idx: number, isInput: boolean): string {
+  const tok = u.token
+    ? u.token.commitment && u.token.commitment.length > 0
+      ? `${u.token.catIdx};${u.token.ftAmount.toString()};${u.token.cap};${bytesToHex(u.token.commitment)}`
+      : `${u.token.catIdx};${u.token.ftAmount.toString()};${u.token.cap}`
+    : 'none';
+  if (!isInput) {
+    return `${u.scriptSlot}:${u.value.toString()}:${tok}`;
+  }
+  const txid = bytesToHex(u.outpointTxid ?? defaultOutpointTxidDisplay(idx));
+  const vout = u.outpointVout ?? idx;
+  const seq = u.sequence ?? 0xffffffff;
+  return `${u.scriptSlot}:${u.value.toString()}:${tok}:${txid}:${vout}:${seq}`;
 }
 
 function formatCaseForLean(c: DiffCase): string {
@@ -260,13 +303,26 @@ function formatCaseForLean(c: DiffCase): string {
   const categories = c.categories ?? [makeCat32(0xaa), makeCat32(0xbb)];
   const scriptsCsv = scripts.map(bytesToHex).join(',');
   const catsCsv = categories.map(bytesToHex).join(',');
-  const insCsv = c.inputs.length > 0 ? c.inputs.map(formatUtxoForLean).join(',') : '-';
-  const outsCsv = c.outputs.length > 0 ? c.outputs.map(formatUtxoForLean).join(',') : '-';
+  const insCsv = c.inputs.length > 0 ? c.inputs.map((u, idx) => formatUtxoForLean(u, idx, true)).join(',') : '-';
+  const outsCsv = c.outputs.length > 0 ? c.outputs.map((u, idx) => formatUtxoForLean(u, idx, false)).join(',') : '-';
   // Combine initStack + constructorArgs in push order (bottom-to-top), then reverse for Lean (head=top).
   const fullPushOrder = [...(c.initStack ?? []), ...(c.constructorArgs ?? [])];
   const leanStackCsv = fullPushOrder.length > 0 ? fullPushOrder.slice().reverse().map(bytesToHex).join(',') : '-';
   const opsStr = c.scriptOps.length > 0 ? c.scriptOps.join(' ') : '-';
-  return [c.id, String(c.activeIdx), scriptsCsv, catsCsv, insCsv, outsCsv, leanStackCsv, opsStr].join('|');
+  const ver = c.version ?? 2;
+  const lock = c.locktime ?? 0;
+  return [
+    c.id,
+    String(c.activeIdx),
+    scriptsCsv,
+    catsCsv,
+    insCsv,
+    outsCsv,
+    leanStackCsv,
+    opsStr,
+    String(ver),
+    String(lock),
+  ].join('|');
 }
 
 function evalBatchInLean(cases: DiffCase[], oleanDir: string): Map<string, EvalOutcome> {
@@ -288,14 +344,16 @@ function evalBatchInLean(cases: DiffCase[], oleanDir: string): Map<string, EvalO
     const verdict = parts[1];
     if (verdict === 'ACCEPT') {
       const stkCsv = parts[2];
+      const opCost = Number(parts[3] ?? '0');
       // Lean prints top-to-bottom; reverse to match libauth bottom-to-top stack order.
       const stackHex = stkCsv === '-' ? [] : stkCsv.split(',').reverse();
-      results.set(id, { accepted: true, stackHex, detail: 'ACCEPT' });
+      results.set(id, { accepted: true, stackHex, opCost, detail: 'ACCEPT' });
     } else if (verdict === 'REJECT') {
       const reason = parts[2];
       const stkCsv = parts[3] ?? '-';
+      const opCost = Number(parts[4] ?? '0');
       const stackHex = stkCsv === '-' ? [] : stkCsv.split(',').reverse();
-      results.set(id, { accepted: false, stackHex, detail: reason });
+      results.set(id, { accepted: false, stackHex, opCost, detail: reason });
     } else {
       throw new Error(`Lean runner error on line: ${line}`);
     }
@@ -2241,6 +2299,1126 @@ function buildAllDiffCases(): DiffCase[] {
     },
   );
 
+  // =========================================================================
+  // 10. BCH-2026 Functions (`OP_DEFINE` & `OP_INVOKE`, limits, BCHN opCost)
+  // =========================================================================
+  const pushScript = (ops: OpToken[]): OpToken => `PUSH:${bytesToHex(serializeOpTokens(ops))}`;
+  const fnAddDouble = pushScript(['OP_DUP', 'OP_ADD']);
+  const fnSquare = pushScript(['OP_DUP', 'OP_MUL']);
+  const fnQuadViaCall0 = pushScript(['OP_0', 'OP_INVOKE', 'OP_0', 'OP_INVOKE']);
+  const fnTripleChain = pushScript(['OP_1', 'OP_INVOKE', 'OP_1ADD']);
+  // Recursive countdown: stack `<n>` -> if n > 0: n - 1, recurse on fn 0
+  const fnRecCountdown = pushScript([
+    'OP_DUP',
+    'OP_0',
+    'OP_GREATERTHAN',
+    'OP_IF',
+    'OP_1SUB',
+    'OP_0',
+    'OP_INVOKE',
+    'OP_ENDIF',
+  ]);
+  // Recursive sum: stack `<acc> <n>` -> if n > 0: <acc+n> <n-1> recurse else drop 0
+  const fnRecSum = pushScript([
+    'OP_DUP',
+    'OP_0',
+    'OP_GREATERTHAN',
+    'OP_IF',
+    'OP_SWAP',
+    'OP_OVER',
+    'OP_ADD',
+    'OP_SWAP',
+    'OP_1SUB',
+    'OP_0',
+    'OP_INVOKE',
+    'OP_ENDIF',
+  ]);
+  // Nested OP_DEFINE inside an invoked function: fn 0 defines fn 1 = [OP_1ADD]
+  const fnDefinesFn1 = pushScript([pushScript(['OP_1ADD']), 'OP_1', 'OP_DEFINE']);
+  // Loop inside invoked function: sums 1..n using OP_BEGIN..OP_UNTIL
+  const fnLoopSum = pushScript([
+    'OP_0',
+    'OP_SWAP',
+    'OP_BEGIN',
+    'OP_SWAP',
+    'OP_OVER',
+    'OP_ADD',
+    'OP_SWAP',
+    'OP_1SUB',
+    'OP_DUP',
+    'OP_0',
+    'OP_LESSTHANOREQUAL',
+    'OP_UNTIL',
+    'OP_DROP',
+  ]);
+  // Helper that drops N items from the main stack (leaving top counter below dropped items)
+  const dropNLoop = (n: number): OpToken[] => [
+    pushInt(BigInt(n)),
+    'OP_BEGIN',
+    'OP_NIP',
+    'OP_1SUB',
+    'OP_DUP',
+    'OP_0',
+    'OP_NUMEQUAL',
+    'OP_UNTIL',
+    'OP_DROP',
+  ];
+
+  cases.push(
+    simpleCase(
+      'fn_define_invoke_empty_id',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_7', 'OP_0', 'OP_INVOKE', 'OP_14', 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_define_invoke_1byte_id',
+      'functions-define-invoke',
+      [fnSquare, 'OP_1', 'OP_DEFINE', 'OP_9', 'OP_1', 'OP_INVOKE', pushInt(81n), 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_define_invoke_max_7byte_id',
+      'functions-define-invoke',
+      [
+        fnAddDouble,
+        pushBytes('0x01020304050607'),
+        'OP_DEFINE',
+        'OP_6',
+        pushBytes('0x01020304050607'),
+        'OP_INVOKE',
+        'OP_12',
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_define_excessive_8byte_id_reject',
+      'functions-define-invoke',
+      [fnAddDouble, pushBytes('0x0102030405060708'), 'OP_DEFINE', 'OP_1'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_define_duplicate_id_reject',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', fnSquare, 'OP_0', 'OP_DEFINE', 'OP_1'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_define_distinct_empty_vs_0x00_id',
+      'functions-define-invoke',
+      [
+        fnAddDouble,
+        'OP_0',
+        'OP_DEFINE',
+        fnSquare,
+        pushBytes('0x00'),
+        'OP_DEFINE',
+        'OP_5',
+        'OP_0',
+        'OP_INVOKE',
+        pushBytes('0x00'),
+        'OP_INVOKE',
+        pushInt(100n),
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('fn_invoke_undefined_id_reject', 'functions-define-invoke', ['OP_0', 'OP_INVOKE', 'OP_1'], {
+      expectAccept: false,
+    }),
+    simpleCase(
+      'fn_invoke_wrong_id_reject',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_1', 'OP_INVOKE', 'OP_1'],
+      { expectAccept: false },
+    ),
+    simpleCase('fn_define_empty_stack_reject', 'functions-define-invoke', ['OP_DEFINE'], { expectAccept: false }),
+    simpleCase('fn_define_one_item_reject', 'functions-define-invoke', ['OP_0', 'OP_DEFINE'], { expectAccept: false }),
+    simpleCase('fn_invoke_empty_stack_reject', 'functions-define-invoke', ['OP_INVOKE'], { expectAccept: false }),
+    simpleCase(
+      'fn_define_empty_body_noop',
+      'functions-define-invoke',
+      ['OP_0', 'OP_0', 'OP_DEFINE', 'OP_5', 'OP_0', 'OP_INVOKE', 'OP_5', 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_define_in_untaken_if_not_registered',
+      'functions-define-invoke',
+      ['OP_0', 'OP_IF', fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_ENDIF', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_define_in_untaken_if_allows_later_define',
+      'functions-define-invoke',
+      [
+        'OP_0',
+        'OP_IF',
+        fnAddDouble,
+        'OP_0',
+        'OP_DEFINE',
+        'OP_ENDIF',
+        fnSquare,
+        'OP_0',
+        'OP_DEFINE',
+        'OP_4',
+        'OP_0',
+        'OP_INVOKE',
+        'OP_16',
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_define_malformed_body_uninvoked_accept',
+      'functions-define-invoke',
+      [pushBytes('0x02aa'), 'OP_0', 'OP_DEFINE', 'OP_1'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoke_malformed_truncated_push_reject',
+      'functions-define-invoke',
+      [pushBytes('0x02aa'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE', 'OP_1'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_malformed_nonminimal_push_reject',
+      'functions-define-invoke',
+      [pushBytes('0x0101'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_unknown_opcode_reject',
+      'functions-define-invoke',
+      [pushBytes('0xff'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE', 'OP_1'],
+      { expectAccept: false },
+    ),
+    // Untaken-branch BCH-2026 decode parity: non-minimal pushes & unsupported/OP_RETURN opcodes
+    // are skipped in untaken IF branches (+100 opCost each) and rejected when the branch is taken!
+    simpleCase(
+      'fn_invoke_untaken_nonminimal_direct_push_accept',
+      'functions-define-invoke',
+      [pushBytes('0x006301016851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoke_taken_nonminimal_direct_push_reject',
+      'functions-define-invoke',
+      [pushBytes('0x516301016851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_untaken_nonminimal_pushdata1_accept',
+      'functions-define-invoke',
+      [pushBytes('0x00634c01aa6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoke_taken_nonminimal_pushdata1_reject',
+      'functions-define-invoke',
+      [pushBytes('0x51634c01aa6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_untaken_op_return_accept',
+      'functions-define-invoke',
+      [pushBytes('0x00636a6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoke_taken_op_return_reject',
+      'functions-define-invoke',
+      [pushBytes('0x51636a6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_untaken_unknown_0xff_accept',
+      'functions-define-invoke',
+      [pushBytes('0x0063ff6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoke_taken_unknown_0xff_reject',
+      'functions-define-invoke',
+      [pushBytes('0x5163ff6851'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_unmatched_if_in_body_reject',
+      'functions-define-invoke',
+      [pushBytes('0x516351'), 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE'],
+      { expectAccept: false },
+    ),
+    simpleCase(
+      'fn_invoke_multiple_calls_same_fn',
+      'functions-define-invoke',
+      [
+        fnAddDouble,
+        'OP_0',
+        'OP_DEFINE',
+        'OP_3',
+        'OP_0',
+        'OP_INVOKE',
+        'OP_0',
+        'OP_INVOKE',
+        'OP_0',
+        'OP_INVOKE',
+        pushInt(24n),
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_nested_3_levels',
+      'functions-define-invoke',
+      [
+        fnAddDouble,
+        'OP_0',
+        'OP_DEFINE',
+        fnQuadViaCall0,
+        'OP_1',
+        'OP_DEFINE',
+        fnTripleChain,
+        'OP_2',
+        'OP_DEFINE',
+        'OP_5',
+        'OP_2',
+        'OP_INVOKE',
+        pushInt(21n),
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_recursive_sum_1_to_10',
+      'functions-define-invoke',
+      [fnRecSum, 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_10', 'OP_0', 'OP_INVOKE', 'OP_DROP', pushInt(55n), 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    // Exact control/call-stack depth limit tests (`maxControlStackDepth = 100`)
+    // Each recursive call enters OP_INVOKE (+1) and OP_IF (+1), so k recursive calls reach max depth 2*k+2.
+    // Let's also test a pure linear chain of 100 nested OP_INVOKE frames (depth=100 accept, depth=101 reject)!
+    simpleCase(
+      'fn_recursive_countdown_depth_ok',
+      'functions-define-invoke',
+      [fnRecCountdown, 'OP_0', 'OP_DEFINE', pushInt(48n), 'OP_0', 'OP_INVOKE', 'OP_0', 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_recursive_countdown_depth_overflow_reject',
+      'functions-define-invoke',
+      [fnRecCountdown, 'OP_0', 'OP_DEFINE', pushInt(50n), 'OP_0', 'OP_INVOKE', 'OP_0', 'OP_NUMEQUAL'],
+      { expectAccept: false },
+    ),
+    (() => {
+      // Exact call-stack boundary: chain of 100 nested OP_INVOKEs (f99 -> f98 -> ... -> f0 = OP_1ADD)
+      const ops: OpToken[] = [pushScript(['OP_1ADD']), 'OP_0', 'OP_DEFINE'];
+      for (let k = 1; k < 100; k += 1) {
+        ops.push(pushScript([pushInt(BigInt(k - 1)), 'OP_INVOKE']), pushInt(BigInt(k)), 'OP_DEFINE');
+      }
+      ops.push('OP_5', pushInt(99n), 'OP_INVOKE', 'OP_6', 'OP_NUMEQUAL');
+      return simpleCase('fn_exact_100_callstack_depth_accept', 'functions-define-invoke', ops, { expectAccept: true });
+    })(),
+    (() => {
+      // Exact call-stack overflow: chain of 101 nested OP_INVOKEs -> exceeds maxControlStackDepth (100)!
+      const ops: OpToken[] = [pushScript(['OP_1ADD']), 'OP_0', 'OP_DEFINE'];
+      for (let k = 1; k <= 100; k += 1) {
+        ops.push(pushScript([pushInt(BigInt(k - 1)), 'OP_INVOKE']), pushInt(BigInt(k)), 'OP_DEFINE');
+      }
+      ops.push('OP_5', pushInt(100n), 'OP_INVOKE', 'OP_6', 'OP_NUMEQUAL');
+      return simpleCase('fn_exact_101_callstack_depth_reject', 'functions-define-invoke', ops, { expectAccept: false });
+    })(),
+    // Combined memory-slot limit (`stack + altstack + fnTable ≤ 1000`)
+    // Seed 997 items in `initStack`: after `fnAddDouble OP_0 OP_DEFINE`, state has 997 stack + 1 fn = 998 slots.
+    // Pushing 2 items hits exact 1000 slots (ACCEPT); pushing 3 items hits 1001 slots (REJECT).
+    simpleCase(
+      'fn_memory_slots_999_stack_plus_1_fn_accept',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_1', 'OP_1', 'OP_2DROP', 'OP_2DROP', ...dropNLoop(995), 'OP_1'],
+      { initStack: Array.from({ length: 997 }, () => new Uint8Array()), expectAccept: true },
+    ),
+    simpleCase(
+      'fn_memory_slots_1000_stack_plus_1_fn_reject',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_1', 'OP_1', 'OP_1'],
+      { initStack: Array.from({ length: 997 }, () => new Uint8Array()), expectAccept: false },
+    ),
+    simpleCase(
+      'fn_memory_slots_altstack_plus_fn_1000_accept',
+      'functions-define-invoke',
+      [
+        fnAddDouble,
+        'OP_0',
+        'OP_DEFINE',
+        'OP_TOALTSTACK',
+        'OP_TOALTSTACK',
+        'OP_TOALTSTACK',
+        'OP_1',
+        'OP_1',
+        'OP_2DROP',
+        'OP_2DROP',
+        ...dropNLoop(992),
+        'OP_1',
+      ],
+      { initStack: Array.from({ length: 997 }, () => new Uint8Array()), expectAccept: true },
+    ),
+    simpleCase(
+      'fn_memory_slots_altstack_plus_fn_1001_reject',
+      'functions-define-invoke',
+      [fnAddDouble, 'OP_0', 'OP_DEFINE', 'OP_TOALTSTACK', 'OP_TOALTSTACK', 'OP_TOALTSTACK', 'OP_1', 'OP_1', 'OP_1'],
+      { initStack: Array.from({ length: 997 }, () => new Uint8Array()), expectAccept: false },
+    ),
+    simpleCase(
+      'fn_define_inside_invoked_function',
+      'functions-define-invoke',
+      [fnDefinesFn1, 'OP_0', 'OP_DEFINE', 'OP_0', 'OP_INVOKE', 'OP_9', 'OP_1', 'OP_INVOKE', 'OP_10', 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_loop_inside_invoked_function',
+      'functions-define-invoke',
+      [fnLoopSum, 'OP_0', 'OP_DEFINE', 'OP_10', 'OP_0', 'OP_INVOKE', pushInt(55n), 'OP_NUMEQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_opcost_large_body_define_and_invoke',
+      'functions-define-invoke',
+      [
+        pushScript([
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+          'OP_1ADD',
+        ]),
+        'OP_0',
+        'OP_DEFINE',
+        'OP_5',
+        'OP_0',
+        'OP_INVOKE',
+        'OP_15',
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'fn_invoked_fn_modifies_altstack',
+      'functions-define-invoke',
+      [
+        pushScript(['OP_TOALTSTACK']),
+        'OP_0',
+        'OP_DEFINE',
+        pushScript(['OP_FROMALTSTACK']),
+        'OP_1',
+        'OP_DEFINE',
+        'OP_7',
+        'OP_0',
+        'OP_INVOKE',
+        'OP_1',
+        'OP_INVOKE',
+        'OP_7',
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+  );
+
+  // =========================================================================
+  // 11. Extended Arithmetic (`OP_MUL`, `OP_DIV`, `OP_MOD`, `OP_ABS`, `OP_MIN`, `OP_MAX`, `OP_WITHIN`)
+  // =========================================================================
+  cases.push(
+    simpleCase('mul_pos_pos', 'opcodes-arith-ext', ['OP_6', 'OP_7', 'OP_MUL', pushInt(42n), 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mul_neg_pos', 'opcodes-arith-ext', [pushInt(-6n), 'OP_7', 'OP_MUL', pushInt(-42n), 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mul_neg_neg', 'opcodes-arith-ext', [pushInt(-6n), pushInt(-7n), 'OP_MUL', pushInt(42n), 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mul_by_zero', 'opcodes-arith-ext', [pushInt(1n << 200n), 'OP_0', 'OP_MUL', 'OP_0', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'mul_bigint_128bit',
+      'opcodes-arith-ext',
+      [pushInt(1n << 64n), pushInt(1n << 64n), 'OP_MUL', pushInt(1n << 128n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase('mul_overflow_10kb_reject', 'opcodes-arith-ext', [pushInt(1n << 40000n), pushInt(1n << 40000n), 'OP_MUL'], {
+      expectAccept: false,
+    }),
+    simpleCase('mul_nonmin_reject', 'opcodes-arith-ext', [pushBytes('0x00'), 'OP_2', 'OP_MUL'], { expectAccept: false }),
+    simpleCase('mul_underflow_reject', 'opcodes-arith-ext', ['OP_2', 'OP_MUL'], { expectAccept: false }),
+
+    simpleCase('div_exact', 'opcodes-arith-ext', [pushInt(42n), 'OP_6', 'OP_DIV', 'OP_7', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('div_trunc_pos', 'opcodes-arith-ext', ['OP_7', 'OP_2', 'OP_DIV', 'OP_3', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'div_trunc_neg_dividend',
+      'opcodes-arith-ext',
+      [pushInt(-7n), 'OP_2', 'OP_DIV', pushInt(-3n), 'OP_NUMEQUAL'],
+      {
+        expectAccept: true,
+      },
+    ),
+    simpleCase('div_trunc_neg_divisor', 'opcodes-arith-ext', ['OP_7', pushInt(-2n), 'OP_DIV', pushInt(-3n), 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('div_trunc_both_neg', 'opcodes-arith-ext', [pushInt(-7n), pushInt(-2n), 'OP_DIV', 'OP_3', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('div_by_zero_reject', 'opcodes-arith-ext', ['OP_5', 'OP_0', 'OP_DIV'], { expectAccept: false }),
+    simpleCase('div_zero_by_zero_reject', 'opcodes-arith-ext', ['OP_0', 'OP_0', 'OP_DIV'], { expectAccept: false }),
+    simpleCase(
+      'div_bigint_200bit',
+      'opcodes-arith-ext',
+      [pushInt((1n << 200n) + 7n), pushInt(1n << 100n), 'OP_DIV', pushInt(1n << 100n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase('div_nonmin_reject', 'opcodes-arith-ext', ['OP_5', pushBytes('0x0100'), 'OP_DIV'], { expectAccept: false }),
+
+    simpleCase('mod_pos', 'opcodes-arith-ext', ['OP_7', 'OP_2', 'OP_MOD', 'OP_1', 'OP_NUMEQUAL'], { expectAccept: true }),
+    simpleCase('mod_neg_dividend', 'opcodes-arith-ext', [pushInt(-7n), 'OP_2', 'OP_MOD', 'OP_1NEGATE', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mod_neg_divisor', 'opcodes-arith-ext', ['OP_7', pushInt(-2n), 'OP_MOD', 'OP_1', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mod_both_neg', 'opcodes-arith-ext', [pushInt(-7n), pushInt(-2n), 'OP_MOD', 'OP_1NEGATE', 'OP_NUMEQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mod_exact_zero', 'opcodes-arith-ext', [pushInt(-9n), 'OP_3', 'OP_MOD', 'OP_0', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase('mod_by_zero_reject', 'opcodes-arith-ext', ['OP_7', 'OP_0', 'OP_MOD'], { expectAccept: false }),
+    simpleCase(
+      'mod_bigint',
+      'opcodes-arith-ext',
+      [pushInt((1n << 150n) + 12345n), pushInt(1n << 100n), 'OP_MOD', pushInt(12345n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+
+    simpleCase(
+      'abs_pos_neg_zero_boundary',
+      'opcodes-arith-ext',
+      [
+        'OP_5',
+        'OP_ABS',
+        'OP_5',
+        'OP_EQUALVERIFY',
+        pushInt(-5n),
+        'OP_ABS',
+        'OP_5',
+        'OP_EQUALVERIFY',
+        'OP_0',
+        'OP_ABS',
+        'OP_0',
+        'OP_EQUALVERIFY',
+        pushInt(-128n),
+        'OP_ABS',
+        pushBytes('0x8000'),
+        'OP_EQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('abs_nonmin_reject', 'opcodes-arith-ext', [pushBytes('0x80'), 'OP_ABS'], { expectAccept: false }),
+    simpleCase('abs_underflow_reject', 'opcodes-arith-ext', ['OP_ABS'], { expectAccept: false }),
+
+    simpleCase(
+      'min_max_matrix',
+      'opcodes-arith-ext',
+      [
+        'OP_3',
+        'OP_9',
+        'OP_MIN',
+        'OP_3',
+        'OP_NUMEQUALVERIFY',
+        pushInt(-10n),
+        'OP_2',
+        'OP_MIN',
+        pushInt(-10n),
+        'OP_NUMEQUALVERIFY',
+        'OP_3',
+        'OP_9',
+        'OP_MAX',
+        'OP_9',
+        'OP_NUMEQUALVERIFY',
+        pushInt(-10n),
+        pushInt(-2n),
+        'OP_MAX',
+        pushInt(-2n),
+        'OP_NUMEQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('min_nonmin_reject', 'opcodes-arith-ext', [pushBytes('0x00'), 'OP_1', 'OP_MIN'], { expectAccept: false }),
+    simpleCase('max_underflow_reject', 'opcodes-arith-ext', ['OP_1', 'OP_MAX'], { expectAccept: false }),
+
+    simpleCase('within_strictly_inside', 'opcodes-arith-ext', ['OP_5', 'OP_1', 'OP_10', 'OP_WITHIN'], {
+      expectAccept: true,
+    }),
+    simpleCase('within_at_lower_bound', 'opcodes-arith-ext', ['OP_1', 'OP_1', 'OP_10', 'OP_WITHIN'], { expectAccept: true }),
+    simpleCase('within_at_upper_bound_false', 'opcodes-arith-ext', ['OP_10', 'OP_1', 'OP_10', 'OP_WITHIN', 'OP_NOT'], {
+      expectAccept: true,
+    }),
+    simpleCase('within_below_lower_false', 'opcodes-arith-ext', ['OP_0', 'OP_1', 'OP_10', 'OP_WITHIN', 'OP_NOT'], {
+      expectAccept: true,
+    }),
+    simpleCase('within_neg_range', 'opcodes-arith-ext', [pushInt(-5n), pushInt(-10n), 'OP_0', 'OP_WITHIN'], {
+      expectAccept: true,
+    }),
+    simpleCase('within_inverted_range_false', 'opcodes-arith-ext', ['OP_5', 'OP_10', 'OP_1', 'OP_WITHIN', 'OP_NOT'], {
+      expectAccept: true,
+    }),
+    simpleCase('within_underflow_reject', 'opcodes-arith-ext', ['OP_1', 'OP_2', 'OP_WITHIN'], { expectAccept: false }),
+  );
+
+  // =========================================================================
+  // 12. Bitwise, Byte Reversal & BCH-2026 Shifts
+  // =========================================================================
+  cases.push(
+    simpleCase(
+      'bitwise_and_or_xor_4byte',
+      'opcodes-bitwise-shifts',
+      [
+        pushBytes('0xf00faa55'),
+        pushBytes('0x0ff055aa'),
+        'OP_AND',
+        pushBytes('0x00000000'),
+        'OP_EQUALVERIFY',
+        pushBytes('0xf00faa55'),
+        pushBytes('0x0ff055aa'),
+        'OP_OR',
+        pushBytes('0xffffffff'),
+        'OP_EQUALVERIFY',
+        pushBytes('0x12345678'),
+        pushBytes('0xff00ff00'),
+        'OP_XOR',
+        pushBytes('0xed34a978'),
+        'OP_EQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('bitwise_empty_and_or_xor', 'opcodes-bitwise-shifts', ['OP_0', 'OP_0', 'OP_XOR', 'OP_0', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'bitwise_and_mismatch_len_reject',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x01'), pushBytes('0x0102'), 'OP_AND'],
+      {
+        expectAccept: false,
+      },
+    ),
+    simpleCase(
+      'bitwise_or_mismatch_len_reject',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x0102'), pushBytes('0x01'), 'OP_OR'],
+      {
+        expectAccept: false,
+      },
+    ),
+    simpleCase('bitwise_xor_mismatch_len_reject', 'opcodes-bitwise-shifts', ['OP_0', pushBytes('0x01'), 'OP_XOR'], {
+      expectAccept: false,
+    }),
+    simpleCase('bitwise_and_underflow_reject', 'opcodes-bitwise-shifts', ['OP_1', 'OP_AND'], { expectAccept: false }),
+
+    simpleCase(
+      'invert_empty_and_bytes',
+      'opcodes-bitwise-shifts',
+      [
+        'OP_0',
+        'OP_INVERT',
+        'OP_0',
+        'OP_EQUALVERIFY',
+        pushBytes('0x00ffaa55'),
+        'OP_INVERT',
+        pushBytes('0xff0055aa'),
+        'OP_EQUALVERIFY',
+        pushBytes('0xdeadbeef'),
+        'OP_INVERT',
+        'OP_INVERT',
+        pushBytes('0xdeadbeef'),
+        'OP_EQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('invert_underflow_reject', 'opcodes-bitwise-shifts', ['OP_INVERT'], { expectAccept: false }),
+
+    simpleCase(
+      'reversebytes_cases',
+      'opcodes-bitwise-shifts',
+      [
+        'OP_0',
+        'OP_REVERSEBYTES',
+        'OP_0',
+        'OP_EQUALVERIFY',
+        pushBytes('0xab'),
+        'OP_REVERSEBYTES',
+        pushBytes('0xab'),
+        'OP_EQUALVERIFY',
+        pushBytes('0x01020304'),
+        'OP_REVERSEBYTES',
+        pushBytes('0x04030201'),
+        'OP_EQUALVERIFY',
+        pushBytes(bytesToHex(catSys)),
+        'OP_REVERSEBYTES',
+        'OP_REVERSEBYTES',
+        pushBytes(bytesToHex(catSys)),
+        'OP_EQUAL',
+      ],
+      { expectAccept: true },
+    ),
+    simpleCase('reversebytes_underflow_reject', 'opcodes-bitwise-shifts', ['OP_REVERSEBYTES'], { expectAccept: false }),
+
+    // OP_LSHIFTNUM
+    simpleCase('lshiftnum_zero_shift', 'opcodes-bitwise-shifts', ['OP_5', 'OP_0', 'OP_LSHIFTNUM', 'OP_5', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'lshiftnum_pos_shifts',
+      'opcodes-bitwise-shifts',
+      ['OP_1', 'OP_8', 'OP_LSHIFTNUM', pushInt(256n), 'OP_EQUAL'],
+      {
+        expectAccept: true,
+      },
+    ),
+    simpleCase(
+      'lshiftnum_neg_value',
+      'opcodes-bitwise-shifts',
+      [pushInt(-5n), 'OP_2', 'OP_LSHIFTNUM', pushInt(-20n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftnum_zero_val_huge_shift_accept',
+      'opcodes-bitwise-shifts',
+      ['OP_0', pushInt(100_000n), 'OP_LSHIFTNUM', 'OP_0', 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftnum_max_10kb_boundary_accept',
+      'opcodes-bitwise-shifts',
+      ['OP_1', pushInt(79_998n), 'OP_LSHIFTNUM', 'OP_SIZE', pushInt(10_000n), 'OP_NUMEQUALVERIFY', 'OP_DROP', 'OP_1'],
+      { expectAccept: true },
+    ),
+    simpleCase('lshiftnum_overflow_10kb_reject', 'opcodes-bitwise-shifts', ['OP_1', pushInt(79_999n), 'OP_LSHIFTNUM'], {
+      expectAccept: false,
+    }),
+    simpleCase('lshiftnum_excessive_shift_reject', 'opcodes-bitwise-shifts', ['OP_1', pushInt(80_001n), 'OP_LSHIFTNUM'], {
+      expectAccept: false,
+    }),
+    simpleCase('lshiftnum_neg_shift_reject', 'opcodes-bitwise-shifts', ['OP_1', 'OP_1NEGATE', 'OP_LSHIFTNUM'], {
+      expectAccept: false,
+    }),
+    simpleCase('lshiftnum_nonmin_val_reject', 'opcodes-bitwise-shifts', [pushBytes('0x00'), 'OP_1', 'OP_LSHIFTNUM'], {
+      expectAccept: false,
+    }),
+
+    // OP_RSHIFTNUM (arithmetic floor shift matching JS BigInt >> and BCH-2026 spec!)
+    simpleCase('rshiftnum_zero_shift', 'opcodes-bitwise-shifts', ['OP_9', 'OP_0', 'OP_RSHIFTNUM', 'OP_9', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'rshiftnum_pos_shifts',
+      'opcodes-bitwise-shifts',
+      [pushInt(100n), 'OP_2', 'OP_RSHIFTNUM', pushInt(25n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_neg1_floor',
+      'opcodes-bitwise-shifts',
+      ['OP_1NEGATE', 'OP_1', 'OP_RSHIFTNUM', 'OP_1NEGATE', 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_neg5_floor',
+      'opcodes-bitwise-shifts',
+      [pushInt(-5n), 'OP_1', 'OP_RSHIFTNUM', pushInt(-3n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_neg4_exact',
+      'opcodes-bitwise-shifts',
+      [pushInt(-4n), 'OP_1', 'OP_RSHIFTNUM', pushInt(-2n), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_neg_huge_shift_to_neg1',
+      'opcodes-bitwise-shifts',
+      [pushInt(-100n), pushInt(1000n), 'OP_RSHIFTNUM', 'OP_1NEGATE', 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_pos_huge_shift_to_zero',
+      'opcodes-bitwise-shifts',
+      [pushInt(42n), pushInt(1000n), 'OP_RSHIFTNUM', 'OP_0', 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftnum_zero_huge_shift',
+      'opcodes-bitwise-shifts',
+      ['OP_0', pushInt(100_000n), 'OP_RSHIFTNUM', 'OP_0', 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase('rshiftnum_neg_shift_reject', 'opcodes-bitwise-shifts', ['OP_5', 'OP_1NEGATE', 'OP_RSHIFTNUM'], {
+      expectAccept: false,
+    }),
+
+    // OP_LSHIFTBIN & OP_RSHIFTBIN
+    simpleCase('lshiftbin_empty', 'opcodes-bitwise-shifts', ['OP_0', 'OP_5', 'OP_LSHIFTBIN', 'OP_0', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'lshiftbin_zero_shift',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x1234'), 'OP_0', 'OP_LSHIFTBIN', pushBytes('0x1234'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftbin_4bit_cross_byte',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x1234'), 'OP_4', 'OP_LSHIFTBIN', pushBytes('0x2340'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftbin_8bit_whole_byte',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x123456'), 'OP_8', 'OP_LSHIFTBIN', pushBytes('0x345600'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftbin_13bit_mixed',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x123456'), 'OP_13', 'OP_LSHIFTBIN', pushBytes('0x8ac000'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'lshiftbin_all_bits_shifted_out',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0xffff'), 'OP_16', 'OP_LSHIFTBIN', pushBytes('0x0000'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase('lshiftbin_neg_shift_reject', 'opcodes-bitwise-shifts', [pushBytes('0x1234'), 'OP_1NEGATE', 'OP_LSHIFTBIN'], {
+      expectAccept: false,
+    }),
+
+    simpleCase('rshiftbin_empty', 'opcodes-bitwise-shifts', ['OP_0', 'OP_5', 'OP_RSHIFTBIN', 'OP_0', 'OP_EQUAL'], {
+      expectAccept: true,
+    }),
+    simpleCase(
+      'rshiftbin_zero_shift',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x1234'), 'OP_0', 'OP_RSHIFTBIN', pushBytes('0x1234'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftbin_4bit_cross_byte',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x1234'), 'OP_4', 'OP_RSHIFTBIN', pushBytes('0x0123'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftbin_8bit_whole_byte',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x123456'), 'OP_8', 'OP_RSHIFTBIN', pushBytes('0x001234'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftbin_13bit_mixed',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0x123456'), 'OP_13', 'OP_RSHIFTBIN', pushBytes('0x000091'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase(
+      'rshiftbin_all_bits_shifted_out',
+      'opcodes-bitwise-shifts',
+      [pushBytes('0xffff'), pushInt(100n), 'OP_RSHIFTBIN', pushBytes('0x0000'), 'OP_EQUAL'],
+      { expectAccept: true },
+    ),
+    simpleCase('rshiftbin_neg_shift_reject', 'opcodes-bitwise-shifts', [pushBytes('0x1234'), 'OP_1NEGATE', 'OP_RSHIFTBIN'], {
+      expectAccept: false,
+    }),
+  );
+
+  // =========================================================================
+  // 13. Extended Introspection (Commitments, Outpoints, Sequence, Version, Locktime)
+  // =========================================================================
+  const txidA = new Uint8Array(32).map((_, idx) => (0x10 + idx) & 0xff);
+  const txidB = new Uint8Array(32).map((_, idx) => (0xe0 - idx) & 0xff);
+  const commit4 = hexToBytes('0xdeadbeef');
+  const commit40 = new Uint8Array(40).map((_, idx) => (idx * 7 + 3) & 0xff);
+  const commit128 = new Uint8Array(128).map((_, idx) => (idx * 13 + 5) & 0xff);
+
+  cases.push(
+    {
+      id: 'intro_utxo_commitment_none_token',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_UTXOTOKENCOMMITMENT', 'OP_0', 'OP_EQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_utxo_commitment_ft_only_empty',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n, token: { catIdx: 0, ftAmount: 500n, cap: 'none' } }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_UTXOTOKENCOMMITMENT', 'OP_0', 'OP_EQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_utxo_commitment_imm_4byte',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n, token: { catIdx: 0, ftAmount: 0n, cap: 'imm', commitment: commit4 } }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_UTXOTOKENCOMMITMENT', pushBytes(bytesToHex(commit4)), 'OP_EQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_utxo_commitment_mut_40byte',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n, token: { catIdx: 0, ftAmount: 0n, cap: 'mut', commitment: commit40 } }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_UTXOTOKENCOMMITMENT', pushBytes(bytesToHex(commit40)), 'OP_EQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_utxo_commitment_mint_128byte',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n, token: { catIdx: 0, ftAmount: 0n, cap: 'mint', commitment: commit128 } }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_UTXOTOKENCOMMITMENT', pushBytes(bytesToHex(commit128)), 'OP_EQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_utxo_commitment_oob_reject',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_1', 'OP_UTXOTOKENCOMMITMENT'],
+      expectAccept: false,
+    },
+    {
+      id: 'intro_output_commitment_matrix',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 5000n, token: { catIdx: 0, ftAmount: 100n, cap: 'mint', commitment: commit4 } }],
+      outputs: [
+        { scriptSlot: 4, value: 1000n },
+        { scriptSlot: 4, value: 1000n, token: { catIdx: 0, ftAmount: 50n, cap: 'none' } },
+        { scriptSlot: 4, value: 1000n, token: { catIdx: 0, ftAmount: 0n, cap: 'imm', commitment: commit4 } },
+        { scriptSlot: 4, value: 1000n, token: { catIdx: 0, ftAmount: 0n, cap: 'mut', commitment: commit40 } },
+      ],
+      scriptOps: [
+        'OP_0',
+        'OP_OUTPUTTOKENCOMMITMENT',
+        'OP_0',
+        'OP_EQUALVERIFY',
+        'OP_1',
+        'OP_OUTPUTTOKENCOMMITMENT',
+        'OP_0',
+        'OP_EQUALVERIFY',
+        'OP_2',
+        'OP_OUTPUTTOKENCOMMITMENT',
+        pushBytes(bytesToHex(commit4)),
+        'OP_EQUALVERIFY',
+        'OP_3',
+        'OP_OUTPUTTOKENCOMMITMENT',
+        pushBytes(bytesToHex(commit40)),
+        'OP_EQUAL',
+      ],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_output_commitment_neg_idx_reject',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      categories: [catSys],
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_1NEGATE', 'OP_OUTPUTTOKENCOMMITMENT'],
+      expectAccept: false,
+    },
+    {
+      id: 'intro_outpoint_txhash_and_index_multi',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [
+        { scriptSlot: 0, value: 2000n, outpointTxid: txidA, outpointVout: 0, sequence: 0xffffffff },
+        { scriptSlot: 4, value: 2000n, outpointTxid: txidB, outpointVout: 42, sequence: 144 },
+      ],
+      outputs: [{ scriptSlot: 4, value: 3000n }],
+      scriptOps: [
+        'OP_0',
+        'OP_OUTPOINTTXHASH',
+        pushBytes(bytesToHex(txidA)),
+        'OP_EQUALVERIFY',
+        'OP_1',
+        'OP_OUTPOINTTXHASH',
+        pushBytes(bytesToHex(txidB)),
+        'OP_EQUALVERIFY',
+        'OP_0',
+        'OP_OUTPOINTINDEX',
+        'OP_0',
+        'OP_NUMEQUALVERIFY',
+        'OP_1',
+        'OP_OUTPOINTINDEX',
+        pushInt(42n),
+        'OP_NUMEQUAL',
+      ],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_outpoint_txhash_oob_reject',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [{ scriptSlot: 0, value: 1000n, outpointTxid: txidA, outpointVout: 0 }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_2', 'OP_OUTPOINTTXHASH'],
+      expectAccept: false,
+    },
+    {
+      id: 'intro_outpoint_index_max_u32',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [{ scriptSlot: 0, value: 1000n, outpointTxid: txidA, outpointVout: 0xffffffff }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_0', 'OP_OUTPOINTINDEX', pushInt(0xffffffffn), 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_outpoint_index_neg_idx_reject',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_1NEGATE', 'OP_OUTPOINTINDEX'],
+      expectAccept: false,
+    },
+    {
+      id: 'intro_input_sequence_multi',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [
+        { scriptSlot: 0, value: 1000n, sequence: 0xffffffff },
+        { scriptSlot: 4, value: 1000n, sequence: 0xfffffffe },
+        { scriptSlot: 4, value: 1000n, sequence: 0 },
+        { scriptSlot: 4, value: 1000n, sequence: 144 },
+      ],
+      outputs: [{ scriptSlot: 4, value: 3000n }],
+      scriptOps: [
+        'OP_0',
+        'OP_INPUTSEQUENCENUMBER',
+        pushInt(0xffffffffn),
+        'OP_NUMEQUALVERIFY',
+        'OP_1',
+        'OP_INPUTSEQUENCENUMBER',
+        pushInt(0xfffffffen),
+        'OP_NUMEQUALVERIFY',
+        'OP_2',
+        'OP_INPUTSEQUENCENUMBER',
+        'OP_0',
+        'OP_NUMEQUALVERIFY',
+        'OP_3',
+        'OP_INPUTSEQUENCENUMBER',
+        pushInt(144n),
+        'OP_NUMEQUAL',
+      ],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_input_sequence_oob_reject',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_1', 'OP_INPUTSEQUENCENUMBER'],
+      expectAccept: false,
+    },
+    {
+      id: 'intro_txversion_1',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      version: 1,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXVERSION', 'OP_1', 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_txversion_2',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      version: 2,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXVERSION', 'OP_2', 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_txversion_signed_neg1',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      version: -1,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXVERSION', 'OP_1NEGATE', 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_txlocktime_zero',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      locktime: 0,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXLOCKTIME', 'OP_0', 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_txlocktime_block_height',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      locktime: 850_000,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXLOCKTIME', pushInt(850_000n), 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+    {
+      id: 'intro_txlocktime_max_u32',
+      group: 'introspection-ext',
+      activeIdx: 0,
+      locktime: 0xffffffff,
+      inputs: [{ scriptSlot: 0, value: 1000n }],
+      outputs: [{ scriptSlot: 4, value: 900n }],
+      scriptOps: ['OP_TXLOCKTIME', pushInt(0xffffffffn), 'OP_NUMEQUAL'],
+      expectAccept: true,
+    },
+  );
+
   return cases;
 }
 
@@ -2273,11 +3451,11 @@ describe.skipIf(!HAS_LEAN)('Bit-for-Bit Differential Parity: CashVmKernel.lean v
     }
   });
 
-  it('runs 100+ diverse differential cases in a single fast Lean batch (< 3 s)', () => {
-    expect(allCases.length).toBeGreaterThanOrEqual(100);
+  it('runs 280+ diverse differential cases in a single fast Lean batch (< 10 s)', () => {
+    expect(allCases.length).toBeGreaterThanOrEqual(280);
     expect(leanResults.size).toBe(allCases.length);
     expect(libauthResults.size).toBe(allCases.length);
-    expect(leanBatchMs).toBeLessThan(3_000);
+    expect(leanBatchMs).toBeLessThan(10_000);
 
     // Ensure unique test IDs
     const ids = new Set(allCases.map((c) => c.id));
@@ -2294,9 +3472,13 @@ describe.skipIf(!HAS_LEAN)('Bit-for-Bit Differential Parity: CashVmKernel.lean v
     'control-flow',
     'introspection-cashtokens',
     'vault-protocol',
+    'functions-define-invoke',
+    'opcodes-arith-ext',
+    'opcodes-bitwise-shifts',
+    'introspection-ext',
   ] as const;
 
-  it.each(groups)('achieves 100% verdict & final-stack parity on group "%s"', (group) => {
+  it.each(groups)('achieves 100% verdict, final-stack, and BCHN opCost parity on group "%s"', (group) => {
     const groupCases = allCases.filter((c) => c.group === group);
     expect(groupCases.length).toBeGreaterThan(0);
 
@@ -2324,6 +3506,9 @@ describe.skipIf(!HAS_LEAN)('Bit-for-Bit Differential Parity: CashVmKernel.lean v
         mismatches.push(
           `${c.id}: STACK MISMATCH lean=${JSON.stringify(lean.stackHex)} vs libauth=${JSON.stringify(libauth.stackHex)}`,
         );
+      }
+      if (lean.accepted && lean.opCost !== libauth.opCost) {
+        mismatches.push(`${c.id}: OPCOST MISMATCH lean=${lean.opCost} vs libauth+bchnPatch=${libauth.opCost}`);
       }
     }
     expect(mismatches).toEqual([]);

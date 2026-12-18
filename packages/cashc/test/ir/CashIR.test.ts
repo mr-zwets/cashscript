@@ -967,4 +967,242 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(multiRetIr.artifact.bytecode, [encodeInt(2n), encodeInt(3n), encodeBool(true)])).toBe(true);
     expect(evalContract(multiRetIr.artifact.bytecode, [encodeInt(2n), encodeInt(3n), encodeBool(false)])).toBe(true);
   });
+
+  it('fuses multi-field struct reads and .with() updates into a minimal sequential OP_SPLIT chain matching manual destructuring', () => {
+    const structSrc = `
+      pragma cashscript ^0.14.0;
+      struct State {
+        bytes1 version;
+        bytes8 fieldA;
+        bytes8 fieldB;
+        bytes8 fieldC;
+      }
+      contract StructChain() {
+        function update(bytes packed, int delta, bytes expectedOut) {
+          State s = State(packed);
+          require(s.version == 0x01);
+          int a = int(s.fieldA);
+          int b = int(s.fieldB);
+          int c = int(s.fieldC);
+          require(a >= delta);
+          require(c > 0);
+          State next = s.with({ fieldA: toPaddedBytes(a - delta, 8), fieldB: toPaddedBytes(b + delta, 8) });
+          require(next == expectedOut);
+        }
+      }
+    `;
+    const manualSrc = `
+      pragma cashscript ^0.14.0;
+      contract ManualChain() {
+        function update(bytes packed, int delta, bytes expectedOut) {
+          require(packed.length == 25);
+          bytes1 version, bytes r1 = packed.split(1);
+          bytes8 fieldA, bytes r2 = r1.split(8);
+          bytes8 fieldB, bytes fieldC = r2.split(8);
+          require(version == 0x01);
+          int a = int(fieldA);
+          int b = int(fieldB);
+          int c = int(fieldC);
+          require(a >= delta);
+          require(c > 0);
+          bytes next = version + toPaddedBytes(a - delta, 8) + toPaddedBytes(b + delta, 8) + fieldC;
+          require(next == expectedOut);
+        }
+      }
+    `;
+
+    const structStock = compileString(structSrc);
+    const structIr = compileStringWithIR(structSrc).artifact;
+    const manualIr = compileStringWithIR(manualSrc).artifact;
+
+    const splitCount = (asm: string): number => asm.split(/\s+/).filter((t) => t === 'OP_SPLIT').length;
+    expect(splitCount(structIr.bytecode)).toBe(3);
+    expect(structIr.bytecode).toContain('OP_1 OP_SPLIT OP_8 OP_SPLIT OP_8 OP_SPLIT');
+    expect(metrics(structIr.bytecode).bytes).toBeLessThan(metrics(structStock.bytecode).bytes - 15);
+    expect(metrics(structIr.bytecode).bytes).toBe(metrics(manualIr.bytecode).bytes);
+
+    // Live BCH_2026_05 execution: valid 25-byte packed struct
+    const packed = new Uint8Array(25);
+    packed[0] = 0x01;
+    packed[1] = 100; // fieldA = 100
+    packed[9] = 20; // fieldB = 20
+    packed[17] = 7; // fieldC = 7
+    const expected = new Uint8Array(packed);
+    expected[1] = 70; // 100 - 30
+    expected[9] = 50; // 20 + 30
+    expect(evalContract(structIr.bytecode, [packed, encodeInt(30n), expected])).toBe(true);
+    expect(evalContract(structIr.bytecode, [packed, encodeInt(31n), expected])).toBe(false);
+    // Too short must trap cleanly
+    expect(evalContract(structIr.bytecode, [new Uint8Array(10), encodeInt(30n), expected])).toBe(false);
+
+    // Spanning prefix: `.with({ fieldB })` preserves [0..9] prefix alongside reads of s.version + s.fieldA
+    const spanPrefixSrc = `
+      pragma cashscript ^0.14.0;
+      struct State {
+        bytes1 version;
+        bytes8 fieldA;
+        bytes8 fieldB;
+        bytes8 fieldC;
+      }
+      contract SpanPrefixChain() {
+        function update(bytes packed, int delta, bytes expectedOut) {
+          State s = State(packed);
+          require(s.version == 0x01);
+          int a = int(s.fieldA);
+          int b = int(s.fieldB);
+          int c = int(s.fieldC);
+          require(a > 0 && b >= delta && c > 0);
+          State next = s.with({ fieldB: toPaddedBytes(b - delta, 8) });
+          require(next == expectedOut);
+        }
+      }
+    `;
+    const spanStock = compileString(spanPrefixSrc);
+    const spanIr = compileStringWithIR(spanPrefixSrc).artifact;
+    expect(splitCount(spanIr.bytecode)).toBe(3);
+    expect(metrics(spanIr.bytecode).bytes).toBeLessThan(metrics(spanStock.bytecode).bytes - 15);
+    const expectedSpan = new Uint8Array(packed);
+    expectedSpan[9] = 15; // 20 - 5
+    expect(evalContract(spanIr.bytecode, [packed, encodeInt(5n), expectedSpan])).toBe(true);
+    expect(evalContract(spanIr.bytecode, [packed, encodeInt(25n), expectedSpan])).toBe(false);
+
+    // Dominance & trap safety: conditional slice inside `if` chains off outer split without hoisting trap
+    const condSplitSrc = `
+      pragma cashscript ^0.14.0;
+      contract CondSplitChain() {
+        function spend(bytes s, bool cond, bytes4 expected) {
+          require(s.split(1)[0] == 0x01);
+          if (cond) {
+            bytes4 a = s.slice(1, 5);
+            bytes4 b = s.slice(5, 9);
+            require(a == expected);
+            require(b != expected);
+          }
+        }
+      }
+    `;
+    const condStock = compileString(condSplitSrc);
+    const condIr = compileStringWithIR(condSplitSrc).artifact;
+    expect(metrics(condIr.bytecode).bytes).toBeLessThan(metrics(condStock.bytecode).bytes);
+    const shortS = new Uint8Array([0x01, 0xaa, 0xbb]);
+    const fullS = new Uint8Array([0x01, 1, 2, 3, 4, 5, 6, 7, 8]);
+    // cond=false with 3-byte s MUST succeed on both Stock and CashIR (no hoisted len >= 9 trap!)
+    expect(evalContract(condStock.bytecode, [shortS, encodeBool(false), new Uint8Array([1, 2, 3, 4])])).toBe(true);
+    expect(evalContract(condIr.bytecode, [shortS, encodeBool(false), new Uint8Array([1, 2, 3, 4])])).toBe(true);
+    // cond=true with 3-byte s MUST fail; with 9-byte s MUST succeed
+    expect(evalContract(condIr.bytecode, [shortS, encodeBool(true), new Uint8Array([1, 2, 3, 4])])).toBe(false);
+    expect(evalContract(condIr.bytecode, [fullS, encodeBool(true), new Uint8Array([1, 2, 3, 4])])).toBe(true);
+
+    // Cross-branch CSE trap isolation: fusing s.split(4)[0] with s.split(10)[0] inside `if (c2)`
+    // MUST NOT leak a len >= 10 trap into non-dominated `if (c1)`!
+    const crossBranchSrc = `
+      pragma cashscript ^0.14.0;
+      contract CrossBranchSplitTrap() {
+        function spend(bytes s, bool c1, bool c2, bytes10 expected10) {
+          if (c1) {
+            require(s.split(4)[0] == 0x11223344);
+          }
+          if (c2) {
+            require(s.split(4)[0] == 0x11223344);
+            require(s.split(10)[0] == expected10);
+          }
+          require(s.length >= 4);
+        }
+      }
+    `;
+    const crossStock = compileString(crossBranchSrc);
+    const crossIr = compileStringWithIR(crossBranchSrc).artifact;
+    const s4 = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+    const s10 = new Uint8Array([0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10]);
+    // c1=true, c2=false on 4-byte s MUST ACCEPT on both Stock and CashIR!
+    expect(evalContract(crossStock.bytecode, [s4, encodeBool(true), encodeBool(false), s10])).toBe(true);
+    expect(evalContract(crossIr.bytecode, [s4, encodeBool(true), encodeBool(false), s10])).toBe(true);
+    // c1=false, c2=true on 4-byte s MUST REJECT, and on 10-byte s MUST ACCEPT!
+    expect(evalContract(crossIr.bytecode, [s4, encodeBool(false), encodeBool(true), s10])).toBe(false);
+    expect(evalContract(crossIr.bytecode, [s10, encodeBool(false), encodeBool(true), s10])).toBe(true);
+
+    // Empty slice `s.slice(4, 4)` alongside another slice must compile cleanly without emitting `OP_0 OP_SPLIT`
+    const emptySliceSrc = `
+      pragma cashscript ^0.14.0;
+      contract EmptySliceSafe() {
+        function spend(bytes s) {
+          require(s.slice(4, 4) == 0x);
+          require(s.split(8)[0].length == 8);
+        }
+      }
+    `;
+    const emptySliceIr = compileStringWithIR(emptySliceSrc).artifact;
+    expect(emptySliceIr.bytecode).not.toContain('OP_0 OP_SPLIT');
+    expect(evalContract(emptySliceIr.bytecode, [new Uint8Array(8)])).toBe(true);
+    expect(evalContract(emptySliceIr.bytecode, [new Uint8Array(6)])).toBe(false);
+  });
+
+  it('minimizes loop prologue/body stack churn, multi-arm for-loops, and nulldata/toPaddedBytes code size', () => {
+    // 1. Tight input-walker loop with 3 loop phis and multiple outer live vars (minimal-roll prologue)
+    const walkerSrc = `
+      pragma cashscript ^0.14.0;
+      contract InputWalkerComplex(bytes32 cat, bytes20 pkh, int minVal) {
+        function spend(int startIdx, int expectedCount) {
+          int i = startIdx;
+          int count = 0;
+          int total = 0;
+          while (i > 0 && tx.inputs[i - 1].tokenCategory == cat) {
+            total = total + tx.inputs[i - 1].value;
+            count = count + 1;
+            i = i - 1;
+          }
+          require(count == expectedCount);
+          require(total >= minVal);
+          require(tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(pkh));
+        }
+      }
+    `;
+    const walkerStock = compileString(walkerSrc);
+    const walkerIr = compileStringWithIR(walkerSrc).artifact;
+    expect(metrics(walkerIr.bytecode).bytes).toBeLessThan(metrics(walkerStock.bytecode).bytes - 6);
+
+    // 2. Multi-arm contract with a for-loop inside one arm
+    const multiArmLoopSrc = `
+      pragma cashscript ^0.14.0;
+      contract MultiArmFor(bytes32 cat, bytes32 govCat, pubkey owner, int feeBps) {
+        function deposit(int amount) {
+          require(tx.inputs[0].tokenCategory == cat);
+          require(tx.outputs[0].value >= tx.inputs[0].value + amount);
+        }
+        function distribute(int n) {
+          int totalOut = 0;
+          for (int i = 1; i <= n; i = i + 1) {
+            require(tx.outputs[i].tokenCategory == cat);
+            totalOut = totalOut + tx.outputs[i].value;
+          }
+          int fee = totalOut * feeBps / 10000;
+          require(tx.outputs[0].value >= tx.inputs[0].value - totalOut - fee);
+        }
+        function govern(sig s) {
+          require(tx.inputs[0].tokenCategory == govCat);
+          require(checkSig(s, owner));
+        }
+        function sweep(sig s) {
+          require(checkSig(s, owner));
+        }
+      }
+    `;
+    const multiStock = compileString(multiArmLoopSrc);
+    const multiIr = compileStringWithIR(multiArmLoopSrc).artifact;
+    expect(metrics(multiIr.bytecode).bytes).toBeLessThan(metrics(multiStock.bytecode).bytes - 10);
+
+    // 3. Previously regressing public fixtures now strictly match or beat stock cashc
+    for (const file of [
+      'slice_optimised.cash',
+      'struct_destructuring.cash',
+      'do_while_loop_require_inside_loop.cash',
+      'while_loop_nested.cash',
+      'locking_bytecode_nulldata_chunks.cash',
+    ]) {
+      const src = fs.readFileSync(path.join(VALID_CONTRACTS_DIR, file), 'utf8');
+      const stock = compileString(src);
+      const ir = compileStringWithIR(src).artifact;
+      expect(metrics(ir.bytecode).bytes, `${file} should be <= stock`).toBeLessThanOrEqual(metrics(stock.bytecode).bytes);
+    }
+  });
 });

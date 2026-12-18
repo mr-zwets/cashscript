@@ -336,12 +336,15 @@ describe('Speedrun Unified Flagship Showcase (Tracks A + B + C)', () => {
           expect(certReport.zeroZ3Trust).toBe(true);
           expect(certReport.sorryFree).toBe(true);
           expect(certReport.standardAxiomsOnly).toBe(true);
-          expect(certReport.axiomAudits).toHaveLength(7);
+          expect(certReport.axiomAudits).toHaveLength(10);
           expect(certReport.axiomsOutput).not.toContain('sorryAx');
           expect(certReport.axiomsOutput).not.toContain('trustCompiler');
           expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_authority_confinement_from_bytecode_unbounded');
           expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_single_use_proof_from_bytecode_unbounded');
           expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_all_outputs_honest_from_bytecode_unbounded');
+          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_policy_forever');
+          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_never_leaks_forever');
+          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_minter_cap_never_leaks_forever');
         } finally {
           fs.rmSync(certOutDir, { recursive: true, force: true });
         }

@@ -1,5 +1,6 @@
 // The result of a verification run, its JSON form (schemaVersion 1) and its text rendering.
 
+import type { CutSite } from '../engine/script/wholeSystem.js';
 import type { LedgerEntry, Unsupported } from '../spec/spec.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
@@ -91,6 +92,8 @@ export interface VerificationResult {
   notUsed: Unsupported[];
   ledger: LedgerEntry[];
   functions: FunctionResult[];
+  /** Sites the bound cut (capacity, loop-budget, or path-budget), as structured records. */
+  cutSites: CutSite[];
   /** Sites the bound cut, and functions left unconstrained. */
   notExamined: string[];
   unmodelled: string[];

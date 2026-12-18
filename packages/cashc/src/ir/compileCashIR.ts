@@ -1,6 +1,7 @@
 import { binToHex } from '@bitauth/libauth';
 import {
   Artifact,
+  ArtifactPureFunction,
   CompilerOptions,
   computeBytecodeFingerprintWithConstructorArgs,
   generateInlineRanges,
@@ -12,13 +13,13 @@ import fs, { PathLike } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { generateArtifact } from '../artifact/Artifact.js';
-import { Ast } from '../ast/AST.js';
+import { Ast, FunctionDefinitionNode } from '../ast/AST.js';
 import { checkVersionConstraints } from '../ast/Pragma.js';
 import { CompileOptions, CompileStringOptions, DEFAULT_COMPILER_OPTIONS } from '../compiler.js';
 import { createDiskResolver, createMemoryResolver, ImportResolver, resolveDependencies } from '../dependency-resolution.js';
 import { MissingContractError } from '../Errors.js';
 import { parseCode, parsePragmas } from '../parser.js';
-import { compilePureFunctions } from '../pure/compilePureFunctions.js';
+import { collectExportedPureClosure, compilePureFunctions } from '../pure/compilePureFunctions.js';
 import DeadCodeEliminationTraversal from '../semantic/DeadCodeEliminationTraversal.js';
 import EnsureFinalRequireTraversal from '../semantic/EnsureFinalRequireTraversal.js';
 import EnsureFunctionsSafeTraversal from '../semantic/EnsureFunctionsSafeTraversal.js';
@@ -58,7 +59,7 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
     enforceFunctionParameterTypes:
       compilerOptions.enforceFunctionParameterTypes ?? DEFAULT_COMPILER_OPTIONS.enforceFunctionParameterTypes,
     enforceLocktimeGuard: compilerOptions.enforceLocktimeGuard ?? DEFAULT_COMPILER_OPTIONS.enforceLocktimeGuard,
-    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: true } : {}),
+    ...(compilerOptions.exportPureFunctions ? { exportPureFunctions: compilerOptions.exportPureFunctions } : {}),
   };
 
   checkVersionConstraints(parsePragmas(code));
@@ -82,9 +83,19 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
   ast = ast.accept(new LowerStructsTraversal(mergedOptions.enforceFunctionParameterTypes)) as Ast;
   ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
 
-  const pureFunctions = mergedOptions.exportPureFunctions ? compilePureFunctions(ast, mergedOptions) : undefined;
+  let pureFunctions: ArtifactPureFunction[] | undefined;
+  let extraStructFunctions: FunctionDefinitionNode[] = [];
 
-  ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+  if (mergedOptions.exportPureFunctions === 'all') {
+    pureFunctions = compilePureFunctions(ast, mergedOptions);
+    extraStructFunctions = collectExportedPureClosure(ast);
+    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+  } else {
+    ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
+    if (mergedOptions.exportPureFunctions) {
+      pureFunctions = compilePureFunctions(ast, mergedOptions);
+    }
+  }
 
   // CashIR pipeline: AST -> SSA IR -> IR Optimisations -> Stack+Altstack Scheduler -> Peephole
   const loweredIR = lowerAstToIR(ast, mergedOptions);
@@ -103,7 +114,16 @@ function compileWithIR(code: string, resolver: ImportResolver, compilerOptions: 
   };
 
   const fingerprint = computeBytecodeFingerprintWithConstructorArgs(scheduled.optimisedScript, constructorParamLength);
-  const artifact = generateArtifact(ast, scheduled.optimisedScript, code, debug, mergedOptions, fingerprint, pureFunctions);
+  const artifact = generateArtifact(
+    ast,
+    scheduled.optimisedScript,
+    code,
+    debug,
+    mergedOptions,
+    fingerprint,
+    pureFunctions,
+    extraStructFunctions,
+  );
 
   return {
     artifact,

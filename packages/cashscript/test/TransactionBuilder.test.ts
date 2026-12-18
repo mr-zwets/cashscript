@@ -6,6 +6,7 @@ import {
   ElectrumNetworkProvider,
   MockNetworkProvider,
   placeholderP2PKHUnlocker,
+  placeholderUnlocker,
   placeholderPublicKey,
   placeholderSignature,
 } from '../src/index.js';
@@ -43,7 +44,11 @@ import {
   InputMissingLockingBytecodeError,
   InsufficientFundsError,
   OutputBchChangeLockedError,
+  OutputTokenAmountTooSmallError,
+  OutputTokenCategoryInvalidError,
   OutputTokenChangeLockedError,
+  OutputTokenCommitmentInvalidError,
+  OutputTokenCommitmentTooLongError,
   TokensToNonTokenAddressError,
   UnlockerLockingBytecodeMismatchError,
 } from '../src/Errors.js';
@@ -216,6 +221,51 @@ describe('Transaction Builder', () => {
       expect(() => builder.addOpReturnOutput(['0x', '0xABCD', 'abc'])).not.toThrow();
     });
 
+    it('should validate token fields on explicit OP_RETURN token burn outputs', () => {
+      const opReturnScript = hexToBin('6a');
+      const validCategory = '11'.repeat(32);
+
+      expect(() =>
+        new TransactionBuilder({ provider }).addOutput({
+          to: opReturnScript,
+          amount: 0n,
+          token: { amount: -1n, category: validCategory },
+        }),
+      ).toThrow(OutputTokenAmountTooSmallError);
+
+      expect(() =>
+        new TransactionBuilder({ provider }).addOutput({
+          to: opReturnScript,
+          amount: 0n,
+          token: { amount: 10n, category: 'not-hex' },
+        }),
+      ).toThrow(OutputTokenCategoryInvalidError);
+
+      expect(() =>
+        new TransactionBuilder({ provider }).addOutput({
+          to: opReturnScript,
+          amount: 0n,
+          token: { amount: 0n, category: validCategory, nft: { capability: 'none', commitment: 'zz' } },
+        }),
+      ).toThrow(OutputTokenCommitmentInvalidError);
+
+      expect(() =>
+        new TransactionBuilder({ provider }).addOutput({
+          to: opReturnScript,
+          amount: 0n,
+          token: { amount: 0n, category: validCategory, nft: { capability: 'none', commitment: 'aa'.repeat(129) } },
+        }),
+      ).toThrow(OutputTokenCommitmentTooLongError);
+
+      expect(() =>
+        new TransactionBuilder({ provider }).addOutput({
+          to: opReturnScript,
+          amount: 0n,
+          token: { amount: 10n, category: validCategory, nft: { capability: 'none', commitment: 'aa'.repeat(128) } },
+        }),
+      ).not.toThrow();
+    });
+
     // TODO: Consider improving error messages checked below to also include the input/output index
 
     it('should fail when trying to send to invalid address', async () => {
@@ -328,14 +378,14 @@ describe('Transaction Builder', () => {
       const contractUtxo = p2pkhUtxos[0];
       const bobUtxos = await provider.getUtxos(bobAddress);
 
-      const placeholderUnlocker = placeholderP2PKHUnlocker(bobAddress);
+      const bobPlaceholderUnlocker = placeholderP2PKHUnlocker(bobAddress);
       const placeholderPubKey = placeholderPublicKey();
       const placeholderSig = placeholderSignature();
 
       // use the CashScript SDK to construct a transaction
       const transactionBuilder = new TransactionBuilder({ provider })
         .addInput(contractUtxo, p2pkhInstance.unlock.spend(placeholderPubKey, placeholderSig))
-        .addInput(bobUtxos[0], placeholderUnlocker)
+        .addInput(bobUtxos[0], bobPlaceholderUnlocker)
         .addOutput({ to: bobAddress, amount: 100_000n });
 
       // Generate WalletConnect transaction object with custom 'broadcast' and 'userPrompt' options
@@ -381,6 +431,61 @@ describe('Transaction Builder', () => {
         .getTransactionSize();
 
       expect(builder.calculateTransactionFee().feeSats).toBe(signedSize);
+    });
+
+    it('should expose address and unlockingBytecodeSize on placeholderP2PKHUnlocker and support generic placeholderUnlocker', async () => {
+      const aliceUtxos = (await provider.getUtxos(aliceAddress)).filter(isNonTokenUtxo);
+
+      const p2pkhPlaceholder = placeholderP2PKHUnlocker(aliceAddress);
+      expect(p2pkhPlaceholder.address).toBe(aliceAddress);
+      expect(p2pkhPlaceholder.unlockingBytecodeSize).toBe(100);
+      expect(p2pkhPlaceholder.lockingBytecode).toBe(binToHex(addressToLockScript(aliceAddress)));
+
+      // Generic placeholderUnlocker matches exact serialized size across all CompactSize varint boundaries
+      for (const customSize of [0, 252, 253, 65535, 65536]) {
+        const genericPlaceholder = placeholderUnlocker(hexToBin(aliceUtxos[0].lockingBytecode), customSize);
+        const placeholderSize = new TransactionBuilder({ provider })
+          .addInput(aliceUtxos[0], genericPlaceholder)
+          .addOutput({ to: aliceAddress, amount: 1_000n })
+          .getTransactionSize();
+
+        const actualSize = new TransactionBuilder({ provider })
+          .addInput(aliceUtxos[0], { generateUnlockingBytecode: () => new Uint8Array(customSize) })
+          .addOutput({ to: aliceAddress, amount: 1_000n })
+          .getTransactionSize();
+
+        expect(placeholderSize).toBe(actualSize);
+      }
+
+      // Custom placeholder omitting unlockingBytecodeSize falls back to PLACEHOLDER_P2PKH_UNLOCKING_SIZE (100)
+      const legacyPlaceholderSize = new TransactionBuilder({ provider })
+        .addInput(aliceUtxos[0], {
+          placeholder: true,
+          lockingBytecode: aliceUtxos[0].lockingBytecode,
+          generateUnlockingBytecode: () => new Uint8Array(),
+        } as ReturnType<typeof placeholderUnlocker>)
+        .addOutput({ to: aliceAddress, amount: 1_000n })
+        .getTransactionSize();
+
+      const p2pkhSize = new TransactionBuilder({ provider })
+        .addInput(aliceUtxos[0], p2pkhPlaceholder)
+        .addOutput({ to: aliceAddress, amount: 1_000n })
+        .getTransactionSize();
+      expect(legacyPlaceholderSize).toBe(p2pkhSize);
+
+      // Validation errors on placeholderUnlocker
+      expect(() => placeholderUnlocker('not-hex', 100)).toThrow(/Invalid locking bytecode hex/);
+      for (const badSize of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e20]) {
+        expect(() => placeholderUnlocker(aliceUtxos[0].lockingBytecode, badSize)).toThrow(/non-negative safe integer/);
+      }
+
+      // Mismatched lockingBytecode reports generic 'placeholder unlocker'
+      expect(() =>
+        new TransactionBuilder({ provider }).addInput(
+          aliceUtxos[0],
+          placeholderUnlocker(addressToLockScript(bobAddress), 100),
+        ),
+      ).toThrow(/placeholder unlocker/);
     });
   });
 

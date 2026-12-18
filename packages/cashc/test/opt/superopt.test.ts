@@ -4,7 +4,9 @@ import path from 'node:path';
 import {
   type AuthenticationProgramBch,
   bigIntToVmNumber,
+  binToHex,
   createVirtualMachineBch2026,
+  encodeAuthenticationInstructions,
   encodeDataPush,
   flattenBinArray,
   sha256,
@@ -17,6 +19,7 @@ import {
   Op,
   scriptToAsm,
   scriptToBytecode,
+  sourceMapToLocationData,
 } from '@cashscript/utils';
 import { describe, expect, it } from 'vitest';
 import {
@@ -511,8 +514,11 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
 
       expect(result.bytesAfter).toBeLessThan(result.bytesBefore);
       expect(optArt.bytecode).toBe(result.asm);
-      // B4: mutated artifact must recompute fingerprint and strip stale debug metadata
-      expect(optArt.debug).toBeUndefined();
+      // Mutated artifact recomputes fingerprint AND accurately remaps debug metadata 1:1
+      expect(optArt.debug).toBeDefined();
+      expect(optArt.debug!.bytecode).toBe(binToHex(result.bytecode));
+      expect(sourceMapToLocationData(optArt.debug!.sourceMap)).toHaveLength(result.script.length);
+      expect(optArt.debug!.requires).toHaveLength(irArt.debug!.requires.length);
       expect(optArt.fingerprint).toBe(
         computeBytecodeFingerprintWithConstructorArgs(result.script, irArt.constructorInputs.length),
       );
@@ -720,15 +726,19 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
       const tmpFile = path.join(path.resolve(__dirname), '.tmp-cli-superopt-b5.cash');
       fs.writeFileSync(tmpFile, mastSrc, 'utf8');
       try {
-        // Standalone --superopt-outline (without --superopt) runs superoptimizer and strips debug
+        // Standalone --superopt-outline (without --superopt) runs superoptimizer and remaps debug
         const outlineJson = execFileSync(process.execPath, [cliPath, '--ir', '--superopt-outline', tmpFile], {
           encoding: 'utf8',
         });
-        const outlineArtifact = JSON.parse(outlineJson) as { bytecode: string; debug?: unknown };
-        expect(scriptToBytecode(asmToScript(outlineArtifact.bytecode)).length).toBeLessThan(
-          scriptToBytecode(asmToScript(baseArt.bytecode)).length,
-        );
-        expect(outlineArtifact.debug).toBeUndefined();
+        const outlineArtifact = JSON.parse(outlineJson) as {
+          bytecode: string;
+          debug?: { bytecode: string; sourceMap: string };
+        };
+        const outlineScript = asmToScript(outlineArtifact.bytecode);
+        expect(scriptToBytecode(outlineScript).length).toBeLessThan(scriptToBytecode(asmToScript(baseArt.bytecode)).length);
+        expect(outlineArtifact.debug).toBeDefined();
+        expect(outlineArtifact.debug!.bytecode).toBe(binToHex(scriptToBytecode(outlineScript)));
+        expect(sourceMapToLocationData(outlineArtifact.debug!.sourceMap)).toHaveLength(outlineScript.length);
 
         // --mast --superopt shrinks MAST leaves directly
         const mastJson = execFileSync(process.execPath, [cliPath, '--ir', '--mast', '--superopt', tmpFile], {
@@ -740,6 +750,343 @@ describe('cashc-opt verified CashVM superoptimizer', () => {
       } finally {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       }
+    });
+
+    it('remaps artifact.debug (sourceMap, requires, logs, OP_DEFINE frames, and outliner) with exact live failing IPs', async () => {
+      const vm = createVirtualMachineBch2026(true);
+
+      const debugFailingIp = (
+        art: ReturnType<typeof compileString>,
+        ctorArgs: Uint8Array[],
+        unlockArgs: Uint8Array[],
+      ): { errorIp?: number; finalVerifyIp?: number; frameBytecodeHex: string } => {
+        const redeem = flattenBinArray([...[...ctorArgs].reverse().map(encodeDataPush), asmToBytecode(art.bytecode)]);
+        const lock = flattenBinArray([Uint8Array.of(0xaa, 0x20), sha256.hash(sha256.hash(redeem)), Uint8Array.of(0x87)]);
+        const unlock = flattenBinArray([...[...unlockArgs].reverse().map(encodeDataPush), encodeDataPush(redeem)]);
+        const steps = vm.debug({
+          inputIndex: 0,
+          sourceOutputs: [{ lockingBytecode: lock, valueSatoshis: 10_000n }],
+          transaction: {
+            version: 2,
+            locktime: 0,
+            inputs: [
+              {
+                outpointIndex: 0,
+                outpointTransactionHash: new Uint8Array(32),
+                sequenceNumber: 0xffffffff,
+                unlockingBytecode: unlock,
+              },
+            ],
+            outputs: [{ lockingBytecode: Uint8Array.of(0x6a), valueSatoshis: 0n }],
+          },
+        });
+        const finalStep = steps[steps.length - 1];
+        const trace = steps.slice(0, -1);
+        const startIdx = trace.findLastIndex((s) => s.ip === 0 && s.controlStack.length === 0);
+        const executed = trace.slice(startIdx).filter((s) => !s.error && s.controlStack.every((c) => c !== false));
+
+        const frameBcHex = binToHex(encodeAuthenticationInstructions(finalStep.instructions));
+
+        if (finalStep.error) {
+          return { errorIp: finalStep.ip - 1, frameBytecodeHex: frameBcHex };
+        }
+        const cleanupOps = new Set<number>([Op.OP_ENDIF, Op.OP_NIP, Op.OP_ELSE, Op.OP_DROP, Op.OP_2DROP]);
+        const finalFrameSteps = executed.filter((s) => s.instructions === finalStep.instructions);
+        let idx = finalFrameSteps.length - 1;
+        while (idx >= 0) {
+          const ins = finalFrameSteps[idx].instructions[finalFrameSteps[idx].ip];
+          if (!ins || cleanupOps.has(ins.opcode)) idx -= 1;
+          else break;
+        }
+        return { finalVerifyIp: finalFrameSteps[idx].ip + 1, frameBytecodeHex: frameBcHex };
+      };
+
+      // 1. Main body with redundant size check, OP_NEGATE OP_SUB, console.log, explicit & tail requires
+      const mainSrc = [
+        'pragma cashscript >=0.14.0;',
+        'contract DebugRemapMain(int limit) {',
+        '  function spend(bytes2 tag, int a, int b) {',
+        '    require(tag.length == 2, "Tag must be 2 bytes");',
+        '    int x = int(tag);',
+        '    console.log("x:", x, "a:", a);',
+        '    require(x >= 0, "Tag int must be non-negative");',
+        '    int sum = a - (-b) + x;',
+        '    require(sum >= limit, "Sum below limit");',
+        '  }',
+        '}',
+      ].join('\n');
+
+      const irMain = compileStringWithIR(mainSrc).artifact;
+      const { artifact: optMain, result: resMain } = await superoptimizeArtifact(irMain);
+
+      expect(resMain.bytesAfter).toBeLessThan(resMain.bytesBefore);
+      expect(optMain.debug).toBeDefined();
+      expect(optMain.debug!.bytecode).toBe(binToHex(resMain.bytecode));
+      expect(sourceMapToLocationData(optMain.debug!.sourceMap)).toHaveLength(resMain.script.length);
+      expect(optMain.debug!.logs).toHaveLength(1);
+      expect(optMain.debug!.logs[0].line).toBe(6);
+
+      // Live failing IP for explicit require (`x >= 0`) matches exact remapped require entry!
+      const negFail = debugFailingIp(
+        optMain,
+        [bigIntToVmNumber(30n)],
+        [Uint8Array.of(0x05, 0x80), bigIntToVmNumber(10n), bigIntToVmNumber(20n)],
+      );
+      const negReq = optMain.debug!.requires.find((r) => r.ip === negFail.errorIp);
+      expect(negReq).toEqual({ ip: negFail.errorIp, line: 7, message: 'Tag int must be non-negative' });
+
+      // Live failing IP for tail implicit require (`sum >= limit`) matches exact remapped require entry!
+      const sumFail = debugFailingIp(
+        optMain,
+        [bigIntToVmNumber(30n)],
+        [Uint8Array.of(0x05, 0x00), bigIntToVmNumber(5n), bigIntToVmNumber(5n)],
+      );
+      const sumReq = optMain.debug!.requires.find((r) => r.ip === sumFail.finalVerifyIp);
+      expect(sumReq).toEqual({ ip: sumFail.finalVerifyIp, line: 9, message: 'Sum below limit' });
+
+      // 2. OP_DEFINE global helper whose body is superoptimized: frame bytecode & frame-local requires stay aligned!
+      const defineSrc = [
+        'pragma cashscript >=0.14.0;',
+        'function checkSum(int a, int b, int target) {',
+        '  int s = a - (-b);',
+        '  require(s >= target, "Helper sum too small");',
+        '  require(s <= target + 100, "Helper sum too big");',
+        '}',
+        'contract DefineRemap(int target) {',
+        '  function armA(int a, int b) {',
+        '    checkSum(a, b, target);',
+        '    require(a > 0, "A must be positive");',
+        '  }',
+        '  function armB(int a, int b) {',
+        '    checkSum(a, b, target);',
+        '    require(b > 0, "B must be positive");',
+        '  }',
+        '}',
+      ].join('\n');
+
+      const irDef = compileStringWithIR(defineSrc).artifact;
+      const { artifact: optDef, result: resDef } = await superoptimizeArtifact(irDef);
+      expect(resDef.bytesAfter).toBeLessThan(resDef.bytesBefore);
+      expect(optDef.debug).toBeDefined();
+      expect(optDef.debug!.bytecode).toBe(binToHex(resDef.bytecode));
+      expect(sourceMapToLocationData(optDef.debug!.sourceMap)).toHaveLength(resDef.script.length);
+
+      const helperFrame = optDef.debug!.functions!.find((f) => f.name === 'checkSum')!;
+      expect(helperFrame).toBeDefined();
+      expect(helperFrame.bytecode).not.toBe(irDef.debug!.functions!.find((f) => f.name === 'checkSum')!.bytecode);
+
+      // Fail inside superoptimized OP_DEFINE helper -> resolves to updated helper frame & exact message!
+      const helperFail = debugFailingIp(
+        optDef,
+        [bigIntToVmNumber(30n)],
+        [bigIntToVmNumber(0n), bigIntToVmNumber(5n), bigIntToVmNumber(5n)],
+      );
+      expect(helperFail.frameBytecodeHex).toBe(helperFrame.bytecode);
+      const helperReq = helperFrame.requires.find((r) => r.ip === helperFail.errorIp);
+      expect(helperReq).toEqual({ ip: helperFail.errorIp, line: 4, message: 'Helper sum too small' });
+
+      // 3. Engine C (--superopt-outline): remaps debug cleanly for outlined chunks without conflicting messages
+      const outlineSrc = [
+        'pragma cashscript >=0.14.0;',
+        'contract OutlineDebug(int limit) {',
+        '  function spend(int x, bool c) {',
+        '    if (c) {',
+        '      require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Shared bound");',
+        '    } else {',
+        '      require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Shared bound");',
+        '    }',
+        '    require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Shared bound");',
+        '    require(x > 0, "Final positive");',
+        '  }',
+        '}',
+      ].join('\n');
+
+      const baseOutline = compileString(outlineSrc);
+      const { artifact: optOutline, result: resOutline } = await superoptimizeArtifact(baseOutline, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resOutline.outlinedSubroutines.length).toBeGreaterThanOrEqual(1);
+      expect(optOutline.debug).toBeDefined();
+      expect(optOutline.debug!.bytecode).toBe(binToHex(resOutline.bytecode));
+      expect(sourceMapToLocationData(optOutline.debug!.sourceMap)).toHaveLength(resOutline.script.length);
+
+      const outlineFail = debugFailingIp(optOutline, [bigIntToVmNumber(20n)], [bigIntToVmNumber(1n), Uint8Array.of(1)]);
+      const outlineReq = optOutline.debug!.requires.find((r) => r.ip === outlineFail.errorIp);
+      expect(outlineReq).toEqual({ ip: outlineFail.errorIp, line: 5, message: 'Shared bound' });
+
+      // 4. Engine C conflicting require messages inside an outlined chunk -> safely strips debug instead of misreporting!
+      const conflictSrc = [
+        'pragma cashscript >=0.14.0;',
+        'contract OutlineConflict(int limit) {',
+        '  function spend(int x, bool c) {',
+        '    if (c) {',
+        '      require(x + 1 + 2 >= 3, "Branch A first");',
+        '      require(x + 3 + 4 <= limit, "Branch A second");',
+        '    } else {',
+        '      require(x + 1 + 2 >= 3, "Branch B first");',
+        '      require(x + 3 + 4 <= limit, "Branch B second");',
+        '    }',
+        '    require(x + 1 + 2 >= 3, "Outer first");',
+        '    require(x + 3 + 4 <= limit, "Outer second");',
+        '    require(x != 0);',
+        '  }',
+        '}',
+      ].join('\n');
+      const baseConflict = compileString(conflictSrc);
+      const { artifact: optConflict, result: resConflict } = await superoptimizeArtifact(baseConflict, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resConflict.outlinedSubroutines.length).toBeGreaterThanOrEqual(1);
+      // Because the outlined chunk contains OP_VERIFY with conflicting require messages, debug is safely stripped
+      expect(optConflict.debug).toBeUndefined();
+
+      // 5. Outlined OP_VERIFY with IDENTICAL require messages moves require into `__superopt_outline_*` DebugFrame!
+      const sameVerifySrc = [
+        'pragma cashscript >=0.14.0;',
+        'contract OutlineSharedVerify(int limit) {',
+        '  function spend(int x, bool c) {',
+        '    if (c) {',
+        '      require(x + 1 + 2 >= 3, "Shared check 1");',
+        '      require(x + 3 + 4 <= limit, "Shared check 2");',
+        '    } else {',
+        '      require(x + 1 + 2 >= 3, "Shared check 1");',
+        '      require(x + 3 + 4 <= limit, "Shared check 2");',
+        '    }',
+        '    require(x + 1 + 2 >= 3, "Shared check 1");',
+        '    require(x + 3 + 4 <= limit, "Shared check 2");',
+        '    require(x != 0, "Non-zero");',
+        '  }',
+        '}',
+      ].join('\n');
+      const baseSameVerify = compileString(sameVerifySrc);
+      const { artifact: optSameVerify, result: resSameVerify } = await superoptimizeArtifact(baseSameVerify, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resSameVerify.outlinedSubroutines.length).toBeGreaterThanOrEqual(1);
+      expect(optSameVerify.debug).toBeDefined();
+      const outlineFrame = optSameVerify.debug!.functions!.find((f) => f.name.startsWith('__superopt_outline_'))!;
+      expect(outlineFrame).toBeDefined();
+      expect(outlineFrame.id).toBe(0);
+      expect(outlineFrame.requires.length).toBeGreaterThanOrEqual(1);
+      const sharedFail = debugFailingIp(optSameVerify, [bigIntToVmNumber(20n)], [bigIntToVmNumber(-5n), Uint8Array.of(1)]);
+      expect(sharedFail.frameBytecodeHex).toBe(outlineFrame.bytecode);
+      const sharedReq = outlineFrame.requires.find((r) => r.ip === sharedFail.errorIp);
+      expect(sharedReq?.message).toBe('Shared check 1');
+
+      // 6. console.log at mainBody index 0 shifts BOTH log.ip AND StackItem.ip by +3 on chunk-outline insertion!
+      const logAtZeroSrc = [
+        'pragma cashscript >=0.14.0;',
+        'contract OutlineLogAtZero(int limit) {',
+        '  function spend(int x, int c) {',
+        '    console.log("entry x:", x);',
+        '    if (c == 1) {',
+        '      require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Bound");',
+        '    } else {',
+        '      require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Bound");',
+        '    }',
+        '    require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Bound");',
+        '    require(x > 0);',
+        '  }',
+        '}',
+      ].join('\n');
+      const baseLogZero = compileString(logAtZeroSrc);
+      const origLog = baseLogZero.debug!.logs[0];
+      const origItem = origLog.data.find((d): d is Exclude<typeof d, string> => typeof d !== 'string')!;
+      expect(origLog.ip).toBe(baseLogZero.constructorInputs.length);
+      expect(origItem.ip).toBe(baseLogZero.constructorInputs.length);
+      const { artifact: optLogZero, result: resLogZero } = await superoptimizeArtifact(baseLogZero, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resLogZero.outlinedSubroutines.length).toBe(1);
+      expect(optLogZero.debug).toBeDefined();
+      const newLog = optLogZero.debug!.logs[0];
+      const newItem = newLog.data.find((d): d is Exclude<typeof d, string> => typeof d !== 'string')!;
+      expect(newLog.ip).toBe(origLog.ip + 3);
+      expect(newItem.ip).toBe(origItem.ip + 3);
+
+      // 7. Dedup of identical OP_DEFINE bodies with conflicting require messages strips debug cleanly!
+      const dedupConflictSrc = [
+        'pragma cashscript >=0.14.0;',
+        'function checkA(int x) {',
+        '  require(x + 1 + 2 + 3 + 4 >= 10, "From checkA");',
+        '  require(x <= 1000, "From checkA hi");',
+        '}',
+        'function checkB(int x) {',
+        '  require(x + 1 + 2 + 3 + 4 >= 10, "From checkB");',
+        '  require(x <= 1000, "From checkB hi");',
+        '}',
+        'contract DedupConflict() {',
+        '  function spend(int x) {',
+        '    checkA(x);',
+        '    checkA(x + 1);',
+        '    checkB(x);',
+        '    checkB(x + 1);',
+        '    require(x > 0);',
+        '  }',
+        '}',
+      ].join('\n');
+      const baseDedupConflict = compileString(dedupConflictSrc);
+      const { artifact: optDedupConflict, result: resDedupConflict } = await superoptimizeArtifact(baseDedupConflict, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resDedupConflict.outlinedSubroutines.some((s) => s.kind === 'dedup')).toBe(true);
+      expect(optDedupConflict.debug).toBeUndefined();
+
+      // 8. Inline range strictly enclosing an outlined chunk strips debug cleanly!
+      const inlineEnclosingSrc = [
+        'pragma cashscript >=0.14.0;',
+        'function checkTwice(int x, int limit, bool c) {',
+        '  if (c) {',
+        '    require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Inner bound");',
+        '  } else {',
+        '    require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Inner bound");',
+        '  }',
+        '  require(x + 1 + 2 + 3 + 4 + 5 >= limit, "Inner bound");',
+        '}',
+        'contract InlineEnclosing(int limit) {',
+        '  function spend(int x, bool c) {',
+        '    checkTwice(x, limit, c);',
+        '    require(x > 0);',
+        '  }',
+        '}',
+      ].join('\n');
+      const baseInlineEnc = compileString(inlineEnclosingSrc);
+      expect(baseInlineEnc.debug!.inlineRanges).toBeDefined();
+      const { artifact: optInlineEnc, result: resInlineEnc } = await superoptimizeArtifact(baseInlineEnc, {
+        verifyWithCashproof: true,
+        proofOracle: mockExactOracle,
+        enableStackSynth: false,
+        enablePeephole: false,
+        enableOutliner: true,
+        allowOutlineCostOverhead: true,
+      });
+      expect(resInlineEnc.outlinedSubroutines.length).toBeGreaterThanOrEqual(1);
+      expect(optInlineEnc.debug).toBeUndefined();
     });
   });
 });

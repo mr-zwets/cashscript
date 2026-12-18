@@ -1,4 +1,5 @@
 import {
+  bigIntToCompactUint,
   binToHex,
   decodeTransaction,
   decodeTransactionUnsafe,
@@ -313,8 +314,16 @@ export class TransactionBuilder {
 
   // Placeholder unlockers serialise as an empty unlocking script, so their eventual signed size is added here
   private getEncodedTransactionSize(transaction: LibauthTransaction): number {
-    const placeholderInputCount = this.inputs.filter((input) => isPlaceholderUnlocker(input.unlocker)).length;
-    return encodeTransaction(transaction).byteLength + placeholderInputCount * PLACEHOLDER_P2PKH_UNLOCKING_SIZE;
+    const placeholderExtraBytes = this.inputs.reduce((sum, input, index) => {
+      if (!isPlaceholderUnlocker(input.unlocker)) return sum;
+      const expectedSize = input.unlocker.unlockingBytecodeSize ?? PLACEHOLDER_P2PKH_UNLOCKING_SIZE;
+      const currentSize = transaction.inputs[index].unlockingBytecode.byteLength;
+      if (expectedSize <= currentSize) return sum;
+      const expectedEncoded = expectedSize + bigIntToCompactUint(BigInt(expectedSize)).byteLength;
+      const currentEncoded = currentSize + bigIntToCompactUint(BigInt(currentSize)).byteLength;
+      return sum + (expectedEncoded - currentEncoded);
+    }, 0);
+    return encodeTransaction(transaction).byteLength + placeholderExtraBytes;
   }
 
   /**

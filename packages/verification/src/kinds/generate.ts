@@ -10,10 +10,11 @@
 // holder-side shape and the identity of an immutable NFT by its commitment length. In an open category users may hold
 // look-alikes the declarations say nothing about, and assuming them away would exclude real states.
 
-import type { SystemKinds, TokenShape } from './kinds.js';
+import { KindsError, type CompanionSpec, type SystemKinds, type TokenShape } from './kinds.js';
 import {
   and,
   category,
+  commitmentLength,
   implies,
   not,
   on,
@@ -74,6 +75,18 @@ export function generateSpecification(kinds: SystemKinds, options: GeneratorOpti
       });
       add(`${where}.id`, 'assumption', [id]);
     }
+    if (facts.adversarial) {
+      const id = `adversarial:${facts.name}`;
+      assumptions.push({
+        id,
+        statement:
+          `category ${facts.name} is adversarial (untrusted): the attacker may hold any capability, commitment, and ` +
+          `script of ${facts.name}; ownership constraints on ${facts.name} are omitted while its contracts remain active`,
+        sources: [`${where}.adversarial`],
+      });
+      add(`${where}.adversarial`, 'assumption', [id]);
+      continue;
+    }
     const placement = placementInvariant(kinds, facts.name, options);
     invariants.push(placement);
     if (facts.closed) {
@@ -106,12 +119,18 @@ export function generateSpecification(kinds: SystemKinds, options: GeneratorOpti
     }
     contract.holds.forEach((shape, index) => {
       const path = `${where}.holds[${index}]`;
-      classifyHolding(path, shape, contract.name, { invariants, assumptions, properties, unsupported, add });
+      const adversarial = kinds.categories.get(shape.category)?.adversarial === true;
+      classifyHolding(path, shape, contract.name, adversarial, { invariants, assumptions, properties, unsupported, add });
     });
     if (contract.companion !== undefined) {
-      const paired = pairedInvariant(kinds, contract.name, contract.companion.contract, contract.companion.offset);
+      const paired = pairedInvariant(kinds, contract.name, contract.companion);
       invariants.push(paired);
       add(`${where}.companion`, 'invariant', [paired.id]);
+    }
+    if (contract.stateLengths !== undefined) {
+      const stateLen = stateLengthsInvariant(kinds, contract.name, contract.stateLengths);
+      invariants.push(stateLen);
+      add(`${where}.stateLengths`, 'invariant', [stateLen.id]);
     }
     for (const [fn, reason] of Object.entries(contract.excludeFunctions)) {
       const id = `excluded:${contract.name}.${fn}`;
@@ -126,11 +145,13 @@ export function generateSpecification(kinds: SystemKinds, options: GeneratorOpti
 
   for (const user of kinds.userTokens.values()) {
     const path = `userTokens.${user.name}`;
-    classifyUserToken(path, user.name, user.token, { invariants, assumptions, properties, unsupported, add });
+    const adversarial = kinds.categories.get(user.token.category)?.adversarial === true;
+    classifyUserToken(path, user.name, user.token, adversarial, { invariants, assumptions, properties, unsupported, add });
   }
 
   // every placement invariant is reported against the categories it covers
   for (const facts of kinds.categories.values()) {
+    if (facts.adversarial) continue;
     const entry = ledger.find((item) => item.declaration === `categories.${facts.name}`);
     entry?.becomes.push(`placement:${facts.name}`);
   }
@@ -154,7 +175,11 @@ interface Collectors {
   add: (declaration: string, classification: LedgerEntry['classification'], becomes: string[]) => void;
 }
 
-function classifyHolding(path: string, shape: TokenShape, contract: string, out: Collectors): void {
+function classifyHolding(path: string, shape: TokenShape, contract: string, adversarial: boolean, out: Collectors): void {
+  if (adversarial) {
+    out.add(path, 'assumption', [`adversarial:${shape.category}`]);
+    return;
+  }
   if (shape.capability === 'fungible') {
     const extras = [shape.unique ? 'unique' : '', shape.singleUse ? 'singleUse' : ''].filter(Boolean);
     const suffix = extras.length > 0 ? ` (including ${extras.join(' and ')})` : '';
@@ -199,7 +224,11 @@ function classifyHolding(path: string, shape: TokenShape, contract: string, out:
   out.add(path, becomes.some((id) => id.startsWith('consumed:')) ? 'property' : 'invariant', becomes);
 }
 
-function classifyUserToken(path: string, name: string, shape: TokenShape, out: Collectors): void {
+function classifyUserToken(path: string, name: string, shape: TokenShape, adversarial: boolean, out: Collectors): void {
+  if (adversarial) {
+    out.add(path, 'assumption', [`adversarial:${shape.category}`]);
+    return;
+  }
   if (shape.capability === 'fungible') {
     const reasons: string[] = [];
     if (shape.singleUse) reasons.push('single use of fungible tokens is not verified');
@@ -262,8 +291,14 @@ function globalAssumptions(): Assumption[] {
       id: 'base-case',
       statement:
         'where verification starts (genesis, or today), every UTXO satisfies the declared state invariants ' +
-        '(placement, closure, unique, companions)',
-      sources: ['contracts.*.holds', 'categories.*.closed', 'contracts.*.companion', 'userTokens'],
+        '(placement, closure, unique, companions, state-lengths)',
+      sources: [
+        'contracts.*.holds',
+        'categories.*.closed',
+        'contracts.*.companion',
+        'contracts.*.stateLengths',
+        'userTokens',
+      ],
     },
   ];
 }
@@ -331,19 +366,74 @@ function closureInvariant(kinds: SystemKinds, categoryName: string): Invariant {
 }
 
 /** COMPANION: a UTXO of the contract holding one of its declared tokens has the companion right after (or before) it. */
-function pairedInvariant(kinds: SystemKinds, contractName: string, companion: string, offset: 1 | -1): Invariant {
+function pairedInvariant(kinds: SystemKinds, contractName: string, companion: CompanionSpec): Invariant {
   const contract = kinds.contracts.get(contractName);
-  const tokens = (contract?.holds ?? []).filter((shape) => shape.capability !== 'fungible').map(toPattern);
+  const tokens = (contract?.holds ?? [])
+    .filter((shape) => shape.capability !== 'fungible' && kinds.categories.get(shape.category)?.adversarial !== true)
+    .map(toPattern);
   const holder = tokens.length === 0 ? on(contractName) : and(on(contractName), or(...tokens.map(token)));
+  const extras: string[] = [];
+  if (companion.holdsTokenId === true) extras.push('holding a 32-byte token id commitment');
+  if (companion.commitmentLengths !== undefined) {
+    extras.push(`with commitment length in (${companion.commitmentLengths.join(', ')})`);
+  }
+  const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
   return {
     id: `paired:${contractName}`,
     kind: 'paired',
     role: 'declared',
-    statement: `a ${contractName} UTXO${tokens.length === 0 ? '' : ' holding its token'} is created with a ${companion} UTXO at the ${offset === 1 ? 'next' : 'previous'} output index`,
+    statement:
+      `a ${contractName} UTXO${tokens.length === 0 ? '' : ' holding its token'} is created with a ` +
+      `${companion.contract} UTXO${suffix} at the ${companion.offset === 1 ? 'next' : 'previous'} output index`,
     sources: [`contracts.${contractName}.companion`],
     holder,
-    companion: on(companion),
-    offset,
+    companion: on(companion.contract),
+    offset: companion.offset,
+    ...(companion.holdsTokenId === true ? { companionHoldsTokenId: true } : {}),
+    ...(companion.commitmentLengths === undefined ? {} : { companionCommitmentLengths: [...companion.commitmentLengths] }),
+  };
+}
+
+/** STATE-LENGTHS: every declared-token NFT UTXO on the contract has a commitment length in `lengths`. */
+function stateLengthsInvariant(kinds: SystemKinds, contractName: string, lengths: number[]): Invariant {
+  const contract = kinds.contracts.get(contractName);
+  const heldPairs: Array<{ category: string; capability: NftCapability }> = [];
+  const seen = new Set<string>();
+  for (const shape of contract?.holds ?? []) {
+    if (shape.capability === 'fungible') continue;
+    if (kinds.categories.get(shape.category)?.adversarial === true) continue;
+    const key = `${shape.category}:${shape.capability}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    heldPairs.push({ category: shape.category, capability: shape.capability as NftCapability });
+  }
+  if ((contract?.holds.length ?? 0) > 0 && heldPairs.length === 0) {
+    throw new KindsError(
+      `contracts.${contractName}.stateLengths: cannot declare stateLengths on a contract whose holds only reference adversarial or fungible tokens`,
+    );
+  }
+  let premise: UtxoPredicate;
+  if (heldPairs.length > 0) {
+    premise = and(
+      on(contractName),
+      or(...heldPairs.map((pair) => token({ category: pair.category, capability: pair.capability }))),
+    );
+  } else {
+    const honestCats = [...kinds.categories.values()].filter((c) => !c.adversarial).map((c) => c.name);
+    if (honestCats.length === 0) {
+      throw new KindsError(
+        `contracts.${contractName}.stateLengths: requires at least one non-adversarial category or non-adversarial NFT holding`,
+      );
+    }
+    premise = and(on(contractName), NFT, or(...honestCats.map(category)));
+  }
+  return {
+    id: `state-lengths:${contractName}`,
+    kind: 'state-lengths',
+    role: 'declared',
+    statement: `every system NFT UTXO on ${contractName} has commitment length in (${lengths.join(', ')})`,
+    sources: [`contracts.${contractName}.stateLengths`],
+    holds: implies(premise, commitmentLength(...lengths)),
   };
 }
 
@@ -410,6 +500,7 @@ function immutableOfLength(pattern: TokenPattern, length: number): boolean {
   if (commitment === undefined) return true;
   if (commitment.length !== undefined) return commitment.length === length;
   if (commitment.minLength !== undefined) return commitment.minLength <= length;
+  if (commitment.lengths !== undefined) return commitment.lengths.includes(length);
   if (commitment.prefix !== undefined) return commitment.prefix.length / 2 <= length;
   return (commitment.exact?.length ?? 0) / 2 === length;
 }
@@ -428,7 +519,14 @@ export function toPattern(shape: TokenShape): TokenPattern {
   return {
     category: shape.category,
     capability: shape.capability as NftCapability,
-    ...(shape.commitment === undefined ? {} : { commitment: { ...shape.commitment } }),
+    ...(shape.commitment === undefined
+      ? {}
+      : {
+          commitment: {
+            ...shape.commitment,
+            ...(shape.commitment.lengths === undefined ? {} : { lengths: [...shape.commitment.lengths] }),
+          },
+        }),
   };
 }
 
@@ -444,6 +542,8 @@ export function describePattern(pattern: TokenPattern): string {
           ? ` ${commitment.prefix}..`
           : commitment.minLength !== undefined
             ? ` len >= ${commitment.minLength}`
-            : ` len ${commitment.length}`;
+            : commitment.lengths !== undefined
+              ? ` len in (${commitment.lengths.join(', ')})`
+              : ` len ${commitment.length}`;
   return `${pattern.category} ${capability}${detail}`;
 }

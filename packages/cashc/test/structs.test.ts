@@ -12,7 +12,16 @@
  */
 
 import { asmToScript, calculateBytesize, formatArtifact } from '@cashscript/utils';
-import { AssignTypeError, InvalidStructDefinitionError, RedefinitionError, TypeError } from '../src/index.js';
+import {
+  AssignTypeError,
+  CastTypeError,
+  compileStringWithIR,
+  InvalidStructDefinitionError,
+  InvalidStructOperationError,
+  RedefinitionError,
+  TypeError,
+  UndefinedReferenceError,
+} from '../src/index.js';
 import { compileString } from '../src/internal.js';
 
 const countOp = (bytecode: string, opcode: string): number =>
@@ -882,6 +891,494 @@ contract Test() {
           }
         `),
       ).toThrow(TypeError);
+    });
+  });
+
+  describe('unsafe_StructName escape hatch', () => {
+    it('lowers unsafe_StructName with zero OP_SIZE checks for both fixed-size and dynamic-tail structs', () => {
+      const fixedUnsafe = compileString(`
+        struct LoanState {
+          byte id;
+          bytes6 debt;
+          byte redeemed;
+        }
+
+        contract Test() {
+          function spend() {
+            LoanState { id, debt } = unsafe_LoanState(tx.inputs[0].nftCommitment);
+            require(id == 0x01);
+            require(int(debt) > 0);
+          }
+        }
+      `);
+
+      const fixedManual = compileString(`
+        contract Test() {
+          function spend() {
+            byte id, bytes rest = tx.inputs[0].nftCommitment.split(1);
+            bytes6 debt = rest.split(6)[0];
+            require(id == 0x01);
+            require(int(debt) > 0);
+          }
+        }
+      `);
+
+      expect(fixedUnsafe.bytecode).toEqual(fixedManual.bytecode);
+      expect(fixedUnsafe.bytecode).not.toContain('OP_SIZE');
+
+      const dynamicUnsafe = compileString(`
+        struct Packet {
+          byte kind;
+          bytes4 seq;
+          bytes payload;
+        }
+
+        contract Test() {
+          function spend() {
+            Packet { kind, payload } = unsafe_Packet(tx.inputs[0].nftCommitment);
+            require(kind == 0xaa);
+            require(payload.length > 0);
+          }
+        }
+      `);
+
+      const dynamicManual = compileString(`
+        contract Test() {
+          function spend() {
+            byte kind, bytes rest = tx.inputs[0].nftCommitment.split(1);
+            bytes payload = rest.split(4)[1];
+            require(kind == 0xaa);
+            require(payload.length > 0);
+          }
+        }
+      `);
+
+      expect(dynamicUnsafe.bytecode).toEqual(dynamicManual.bytecode);
+      // Only payload.length emits OP_SIZE; no runtime length check on input commitment
+      expect(countOp(dynamicUnsafe.bytecode, 'OP_SIZE')).toBe(1);
+    });
+
+    it('accepts bytes, bytesN, and other structs, works in loop headers, and respects user function shadowing', () => {
+      const valid = compileString(`
+        struct BoxA { bytes4 x; bytes4 y; }
+        struct BoxB { bytes8 raw; }
+
+        contract Test() {
+          function spend(bytes dyn, bytes8 fixed, BoxB other) {
+            BoxA a1 = unsafe_BoxA(dyn);
+            BoxA a2 = unsafe_BoxA(fixed);
+            BoxA a3 = unsafe_BoxA(other);
+            int i = 0;
+            while (i < 1 && unsafe_BoxA(dyn).x == a1.x) {
+              i++;
+            }
+            require(a1.x == a2.x);
+            require(a3.y == a2.y);
+          }
+        }
+      `);
+      expect(valid.bytecode.length).toBeGreaterThan(0);
+
+      // Regular function named `unsafe_BoxA` takes precedence over the escape hatch
+      const shadowed = compileString(`
+        struct BoxA { bytes4 x; }
+
+        function unsafe_BoxA(int n) returns (int) {
+          return n + 1;
+        }
+
+        contract Test() {
+          function spend(int n) {
+            require(unsafe_BoxA(n) == 42);
+          }
+        }
+      `);
+      expect(shadowed.bytecode.length).toBeGreaterThan(0);
+
+      // Rejects non-bytes arguments and wrong arity
+      expect(() =>
+        compileString(`
+          struct BoxA { bytes4 x; }
+          contract Test() {
+            function spend(int n) {
+              BoxA a = unsafe_BoxA(n);
+              require(a.x == 0x00000000);
+            }
+          }
+        `),
+      ).toThrow(CastTypeError);
+
+      expect(() =>
+        compileString(`
+          struct BoxA { bytes4 x; }
+          contract Test() {
+            function spend(bytes a, bytes b) {
+              BoxA x = unsafe_BoxA(a, b);
+              require(x.x == 0x00000000);
+            }
+          }
+        `),
+      ).toThrow(InvalidStructOperationError);
+
+      expect(() =>
+        compileString(`
+          contract Test() {
+            function spend(bytes raw) {
+              bytes x = unsafe_MissingStruct(raw);
+              require(x.length == 0);
+            }
+          }
+        `),
+      ).toThrow(UndefinedReferenceError);
+    });
+  });
+
+  describe('Nested structs', () => {
+    it('supports fixed-size nested structs, forward references, chained access, nested .with(), and artifact metadata', () => {
+      const source = `
+        // Forward reference: Outer declared before Inner
+        struct Outer {
+          Inner cfg;
+          bytes4 nonce;
+        }
+
+        struct Inner {
+          bytes2 minRate;
+          bytes2 maxRate;
+          byte flag;
+        }
+
+        contract NestedVault() {
+          function update(Outer cur, bytes2 nextMin) {
+            require(cur.cfg.minRate != nextMin);
+            Outer next = cur.with({ cfg: cur.cfg.with({ minRate: nextMin }) });
+            Outer { cfg, nonce } = next;
+            Inner { minRate, maxRate, flag } = cfg;
+            Outer rebuilt = Outer({ cfg: Inner({ minRate: minRate, maxRate: maxRate, flag: flag }), nonce: nonce });
+            require(tx.outputs[0].nftCommitment == rebuilt);
+          }
+        }
+      `;
+
+      const artifact = compileString(source);
+      const irArtifact = compileStringWithIR(source).artifact;
+
+      expect(artifact.structs).toEqual([
+        {
+          name: 'Outer',
+          fields: [
+            { name: 'cfg', type: 'bytes5', struct: 'Inner', size: 5, offset: 0 },
+            { name: 'nonce', type: 'bytes4', size: 4, offset: 5 },
+          ],
+          fixedSize: 9,
+          hasDynamicTail: false,
+        },
+        {
+          name: 'Inner',
+          fields: [
+            { name: 'minRate', type: 'bytes2', size: 2, offset: 0 },
+            { name: 'maxRate', type: 'bytes2', size: 2, offset: 2 },
+            { name: 'flag', type: 'bytes1', size: 1, offset: 4 },
+          ],
+          fixedSize: 5,
+          hasDynamicTail: false,
+        },
+      ]);
+      expect(irArtifact.structs).toEqual(artifact.structs);
+      expect(artifact.abi[0].inputs[0]).toEqual({ name: 'cur', type: 'bytes9', struct: 'Outer' });
+    });
+
+    it('supports dynamic-tail nested structs as the final field and propagates fixedSize', () => {
+      const artifact = compileString(`
+        struct InnerPacket {
+          byte kind;
+          bytes body;
+        }
+
+        struct Envelope {
+          bytes4 seq;
+          InnerPacket packet;
+        }
+
+        contract Gate() {
+          function accept(Envelope env) {
+            require(env.packet.kind == 0x01);
+            require(env.packet.body.length >= 0);
+          }
+        }
+      `);
+
+      expect(artifact.structs).toEqual([
+        {
+          name: 'InnerPacket',
+          fields: [
+            { name: 'kind', type: 'bytes1', size: 1, offset: 0 },
+            { name: 'body', type: 'bytes', offset: 1 },
+          ],
+          fixedSize: 1,
+          hasDynamicTail: true,
+        },
+        {
+          name: 'Envelope',
+          fields: [
+            { name: 'seq', type: 'bytes4', size: 4, offset: 0 },
+            { name: 'packet', type: 'bytes', struct: 'InnerPacket', offset: 4 },
+          ],
+          fixedSize: 5,
+          hasDynamicTail: true,
+        },
+      ]);
+      expect(artifact.bytecode).toContain('OP_SIZE OP_5 OP_GREATERTHANOREQUAL OP_VERIFY');
+    });
+
+    it('transitively includes imported nested structs when outer struct is used, and omits both when unused', () => {
+      const files = {
+        './nested.cash': `
+          struct Leaf { byte tag; }
+          struct Branch { Leaf leaf; bytes2 val; }
+          struct UnusedLeaf { byte z; }
+          struct UnusedBranch { UnusedLeaf leaf; }
+        `,
+      };
+
+      const artifact = compileString(
+        `
+          import "./nested.cash";
+          contract C() {
+            function spend(Branch b) {
+              require(b.leaf.tag == 0x01);
+            }
+          }
+        `,
+        { files },
+      );
+
+      expect(artifact.structs?.map((s) => s.name)).toEqual(['Leaf', 'Branch']);
+    });
+
+    it('rejects direct and indirect circular struct dependencies and non-final dynamic nested structs', () => {
+      expect(() =>
+        compileString(`
+          struct SelfLoop { SelfLoop next; }
+          contract C() { function f() { require(true); } }
+        `),
+      ).toThrow(InvalidStructDefinitionError);
+
+      expect(() =>
+        compileString(`
+          struct A { B b; }
+          struct B { C c; }
+          struct C { A a; }
+          contract Test() { function f() { require(true); } }
+        `),
+      ).toThrow(/Circular struct definition detected: A -> B -> C -> A/);
+
+      expect(() =>
+        compileString(`
+          struct Dyn { byte a; bytes rest; }
+          struct Bad { Dyn d; byte after; }
+          contract Test() { function f() { require(true); } }
+        `),
+      ).toThrow(InvalidStructDefinitionError);
+    });
+  });
+
+  describe('Fixed-width signed integer struct fields (int1..int8)', () => {
+    it('emits identical bytecode to manual int()/toPaddedBytes() and emits intN artifact metadata', () => {
+      const withIntStruct = compileString(`
+        struct LoanState {
+          byte id;
+          int6 debt;
+          int1 delta;
+        }
+
+        contract LoanCovenant() {
+          function repay(int payment) {
+            LoanState loan = unsafe_LoanState(tx.inputs[0].nftCommitment);
+            int nextDebt = loan.debt - payment + loan.delta;
+            require(nextDebt >= 0);
+            LoanState updated = loan.with({ debt: nextDebt });
+            require(tx.outputs[0].nftCommitment == updated);
+          }
+        }
+      `);
+
+      const manual = compileString(`
+        contract LoanCovenant() {
+          function repay(int payment) {
+            bytes8 loan = unsafe_bytes8(tx.inputs[0].nftCommitment);
+            int nextDebt = int(loan.slice(1, 7)) - payment + int(loan.split(7)[1]);
+            require(nextDebt >= 0);
+            bytes8 updated = loan.split(1)[0] + toPaddedBytes(nextDebt, 6) + loan.split(7)[1];
+            require(tx.outputs[0].nftCommitment == updated);
+          }
+        }
+      `);
+
+      expect(withIntStruct.bytecode).toEqual(manual.bytecode);
+      expect(withIntStruct.structs).toEqual([
+        {
+          name: 'LoanState',
+          fields: [
+            { name: 'id', type: 'bytes1', size: 1, offset: 0 },
+            { name: 'debt', type: 'int6', size: 6, offset: 1 },
+            { name: 'delta', type: 'int1', size: 1, offset: 7 },
+          ],
+          fixedSize: 8,
+          hasDynamicTail: false,
+        },
+      ]);
+    });
+
+    it('supports all int1..int8 widths across literals, field reads, .with(), and destructuring (stock & CashIR v2)', () => {
+      const source = `
+        struct AllWidths {
+          int1 a;
+          int2 b;
+          int3 c;
+          int4 d;
+          int5 e;
+          int6 f;
+          int7 g;
+          int8 h;
+        }
+
+        contract IntVault() {
+          function check(AllWidths w, int delta) {
+            AllWidths { a, b, g, h } = w;
+            int sum = a + b + w.c + w.d + w.e + w.f + g + h + delta;
+            AllWidths rebuilt = AllWidths({
+              a: a,
+              b: b,
+              c: w.c,
+              d: w.d,
+              e: w.e,
+              f: w.f,
+              g: g,
+              h: sum,
+            });
+            AllWidths tweaked = rebuilt.with({ a: -1, h: sum - 1 });
+            require(tweaked.a == -1);
+            require(tweaked.h == sum - 1);
+          }
+        }
+      `;
+
+      const stock = compileString(source);
+      const ir = compileStringWithIR(source).artifact;
+
+      expect(stock.structs?.[0].fixedSize).toBe(36);
+      expect(stock.structs?.[0].fields.map((f) => `${f.type}@${f.offset}`)).toEqual([
+        'int1@0',
+        'int2@1',
+        'int3@3',
+        'int4@6',
+        'int5@10',
+        'int6@15',
+        'int7@21',
+        'int8@28',
+      ]);
+      expect(ir.structs).toEqual(stock.structs);
+    });
+
+    it('rejects int1..int8 outside structs, invalid widths (int0/int9), struct named int4, and bytes assigned to intN fields', () => {
+      expect(() =>
+        compileString(`
+          contract Test() {
+            function spend(int8 x) {
+              require(x > 0);
+            }
+          }
+        `),
+      ).toThrow(UndefinedReferenceError);
+
+      for (const badWidth of ['int0', 'int9', 'int16']) {
+        expect(() =>
+          compileString(`
+            struct Bad { ${badWidth} x; }
+            contract Test() { function spend() { require(true); } }
+          `),
+        ).toThrow(InvalidStructDefinitionError);
+      }
+
+      expect(() =>
+        compileString(`
+          struct int4 { bytes4 x; }
+          contract Test() { function spend() { require(true); } }
+        `),
+      ).toThrow(InvalidStructDefinitionError);
+
+      expect(() =>
+        compileString(`
+          struct Box { int4 x; }
+          contract Test() {
+            function spend(bytes4 raw) {
+              Box b = Box({ x: raw });
+              require(b.x == 0);
+            }
+          }
+        `),
+      ).toThrow(TypeError);
+    });
+  });
+
+  describe('Post-DCE imported struct filtering', () => {
+    it('omits imported structs referenced only by unreachable dead global functions', () => {
+      const files = {
+        './lib.cash': `
+          struct UsedStruct { byte id; }
+          struct DeadStruct { bytes8 secret; }
+
+          function deadHelper(DeadStruct d) returns (bytes8) {
+            return d.secret;
+          }
+
+          function liveHelper(UsedStruct u) returns (byte) {
+            return u.id;
+          }
+        `,
+      };
+
+      const source = `
+        import "./lib.cash";
+        contract C() {
+          function spend(UsedStruct u) {
+            require(liveHelper(u) == 0x01);
+          }
+        }
+      `;
+
+      const stock = compileString(source, { files });
+      const ir = compileStringWithIR(source, { files }).artifact;
+
+      expect(stock.structs?.map((s) => s.name)).toEqual(['UsedStruct']);
+      expect(ir.structs?.map((s) => s.name)).toEqual(['UsedStruct']);
+    });
+
+    it('retains imported structs referenced only inside a contract body via destructuring or unsafe_StructName', () => {
+      const files = {
+        './types.cash': `
+          struct BodyDestructured { byte a; bytes3 b; }
+          struct BodyUnsafe { byte a; bytes3 b; }
+          struct DeadOnly { bytes4 x; }
+        `,
+      };
+
+      const artifact = compileString(
+        `
+          import "./types.cash";
+          contract C() {
+            function spend(bytes raw) {
+              BodyDestructured { a } = raw;
+              BodyUnsafe u = unsafe_BodyUnsafe(raw);
+              require(a == u.a);
+            }
+          }
+        `,
+        { files },
+      );
+
+      expect(artifact.structs?.map((s) => s.name)).toEqual(['BodyDestructured', 'BodyUnsafe']);
     });
   });
 });

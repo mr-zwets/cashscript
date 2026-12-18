@@ -1,5 +1,5 @@
 import { binToHex, decodeTransactionUnsafe, hexToBin } from '@bitauth/libauth';
-import { placeholder } from '@cashscript/utils';
+import { hash160, hash256, placeholder } from '@cashscript/utils';
 import {
   Contract,
   ElectrumNetworkProvider,
@@ -110,6 +110,31 @@ describe('Contract', () => {
       const P2SH32_ADDRESS_SIZE = 61;
       expect(p2sh20Instance.address.split(':')[1]).toHaveLength(P2SH20_ADDRESS_SIZE);
       expect(p2sh32Instance.address.split(':')[1]).toHaveLength(P2SH32_ADDRESS_SIZE);
+    });
+
+    it('should expose scriptHash matching hash160 for p2sh20, hash256 for p2sh32, and undefined for p2s', () => {
+      const provider = new MockNetworkProvider();
+      const defaultInstance = new Contract(p2pkhArtifact, [alicePkh], { provider });
+      const p2sh32Instance = new Contract(p2pkhArtifact, [alicePkh], { provider, contractType: 'p2sh32' });
+      const p2sh20Instance = new Contract(p2pkhArtifact, [alicePkh], { provider, contractType: 'p2sh20' });
+      const p2sInstance = new Contract(p2pkhArtifact, [alicePkh], { provider, contractType: 'p2s' });
+
+      const redeemBytes = hexToBin(defaultInstance.bytecode);
+      const expectedHash256 = binToHex(hash256(redeemBytes));
+      const expectedHash160 = binToHex(hash160(redeemBytes));
+
+      expect(defaultInstance.scriptHash).toBe(expectedHash256);
+      expect(defaultInstance.scriptHash).toHaveLength(64);
+      expect(defaultInstance.lockingBytecode).toBe(`aa20${defaultInstance.scriptHash}87`);
+
+      expect(p2sh32Instance.scriptHash).toBe(expectedHash256);
+      expect(p2sh32Instance.lockingBytecode).toBe(`aa20${p2sh32Instance.scriptHash}87`);
+
+      expect(p2sh20Instance.scriptHash).toBe(expectedHash160);
+      expect(p2sh20Instance.scriptHash).toHaveLength(40);
+      expect(p2sh20Instance.lockingBytecode).toBe(`a914${p2sh20Instance.scriptHash}87`);
+
+      expect((p2sInstance as unknown as Record<string, unknown>).scriptHash).toBeUndefined();
     });
   });
 

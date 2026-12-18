@@ -9,8 +9,10 @@ export {
   encodeFunctionArgument,
 } from './Argument.js';
 export { evalPureFunction, createPureEvaluator, PureFunctionEvaluationError, type PureFunctionSource } from './pure-eval.js';
+export { createStructCodecs, type StructCodecSource } from './struct-codecs.js';
 export {
   createStructCodec,
+  reverseHex,
   type Artifact,
   type AbiFunction,
   type AbiInput,
@@ -33,9 +35,14 @@ export { type NetworkProvider, ElectrumNetworkProvider, MockNetworkProvider } fr
 export { calculateDust, randomUtxo, randomToken, randomNFT } from './utils.js';
 export * from './walletconnect-utils.js';
 export {
+  continueOutput,
   gatherBchUtxos,
   gatherFungibleTokenUtxos,
   toTxid,
   getOutputsAsUtxos,
+  type ContinueOutputNftOverride,
+  type ContinueOutputOverrides,
+  type ContinueOutputTokenOverride,
+  type GatherBchUtxosOptions,
   type GatherUtxosResult,
 } from './transaction-utils.js';

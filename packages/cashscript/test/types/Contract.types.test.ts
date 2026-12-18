@@ -5,6 +5,7 @@ import {
   MockNetworkProvider,
   SignatureTemplate,
   createPureEvaluator,
+  createStructCodecs,
   evalPureFunction,
 } from 'cashscript';
 import p2pkhArtifact from '../fixture/p2pkh.artifact';
@@ -261,11 +262,13 @@ const provider = new MockNetworkProvider();
       contractType: 'p2s',
     });
 
-    // it('should give type errors when accessing address and tokenAddress')
+    // it('should give type errors when accessing address, tokenAddress, and scriptHash')
     // @ts-expect-error
     console.log(contract.address);
     // @ts-expect-error
     console.log(contract.tokenAddress);
+    // @ts-expect-error
+    console.log(contract.scriptHash);
 
     // it('should give type errors when trying to compare contractType to p2sh32)
     // @ts-expect-error
@@ -277,11 +280,13 @@ const provider = new MockNetworkProvider();
     const options = { provider, contractType: 'p2s' } as const;
     const contract = new Contract(transferWithTimeoutArtifact, [alicePub, bobPub, 100_000n], options);
 
-    // it('should give type errors when accessing address and tokenAddress')
+    // it('should give type errors when accessing address, tokenAddress, and scriptHash')
     // @ts-expect-error
     console.log(contract.address);
     // @ts-expect-error
     console.log(contract.tokenAddress);
+    // @ts-expect-error
+    console.log(contract.scriptHash);
 
     // it('should give type errors when trying to compare contractType to p2sh32)
     // @ts-expect-error
@@ -292,9 +297,11 @@ const provider = new MockNetworkProvider();
   {
     const contract = new Contract(transferWithTimeoutArtifact, [alicePub, bobPub, 100_000n], { provider });
 
-    // it('should NOT give type errors when accessing address and tokenAddress (default contractType is p2sh32)')
+    // it('should NOT give type errors when accessing address, tokenAddress, and scriptHash (default contractType is p2sh32)')
     console.log(contract.address);
     console.log(contract.tokenAddress);
+    const scriptHash: string = contract.scriptHash;
+    console.log(scriptHash);
 
     // it('should NOT give type errors when trying to compare contractType to p2sh32)
     console.log(contract.contractType == 'p2sh32');
@@ -453,4 +460,74 @@ const provider = new MockNetworkProvider();
   widenedContract.eval.divmod(10n, 3n);
   evalPureFunction(widenedArtifact, 'divmod', [10n, 3n]);
   evalPureFunction(widenedArtifact, 'zeroArgConst');
+
+  // Standalone createStructCodecs and nested struct type inference
+  const nestedArtifact = {
+    contractName: 'NestedTypedVault',
+    constructorInputs: [{ name: 'initial', type: 'bytes10', struct: 'Outer' }],
+    abi: [{ name: 'step', inputs: [{ name: 'next', type: 'bytes10', struct: 'Outer' }] }],
+    structs: [
+      {
+        name: 'Inner',
+        fields: [
+          { name: 'minRate', type: 'int2', size: 2, offset: 0 },
+          { name: 'maxRate', type: 'int2', size: 2, offset: 2 },
+        ],
+        fixedSize: 4,
+        hasDynamicTail: false,
+      },
+      {
+        name: 'Outer',
+        fields: [
+          { name: 'cfg', type: 'bytes4', struct: 'Inner', size: 4, offset: 0 },
+          { name: 'balance', type: 'int6', size: 6, offset: 4 },
+        ],
+        fixedSize: 10,
+        hasDynamicTail: false,
+      },
+    ],
+    pureFunctions: [
+      {
+        name: 'bump',
+        inputs: [{ name: 'state', type: 'bytes10', struct: 'Outer' }],
+        returns: [{ type: 'bytes10', struct: 'Outer' }],
+        bytecode: '',
+      },
+    ],
+    bytecode: 'OP_1',
+    source: '',
+    compiler: { name: 'cashc', version: '0.14.0' },
+    updatedAt: '2026-12-18T00:00:00.000Z',
+  } as const;
+
+  const standaloneCodecs = createStructCodecs(nestedArtifact);
+  const encodedNested: Uint8Array = standaloneCodecs.Outer.encode({
+    cfg: { minRate: 5n, maxRate: 10n },
+    balance: 100n,
+  });
+  standaloneCodecs.Outer.encode({ cfg: '05000a00', balance: 100n });
+  const decodedNested = standaloneCodecs.Outer.decode(encodedNested);
+  const decodedMinRate: bigint = decodedNested.cfg.minRate;
+  const decodedBalance: bigint = decodedNested.balance;
+  console.log(decodedMinRate, decodedBalance);
+
+  // @ts-expect-error wrong nested field type in createStructCodecs
+  standaloneCodecs.Outer.encode({ cfg: { minRate: '0500', maxRate: 10n }, balance: 100n });
+  // @ts-expect-error unknown struct in createStructCodecs
+  standaloneCodecs.Missing;
+
+  const nestedContract = new Contract(nestedArtifact, [{ cfg: { minRate: 5n, maxRate: 10n }, balance: 100n }], {
+    provider,
+  });
+  nestedContract.unlock.step({ cfg: { minRate: 6n, maxRate: 10n }, balance: 100n });
+  const evalNested: { cfg: { minRate: bigint; maxRate: bigint }; balance: bigint } = nestedContract.eval.bump({
+    cfg: { minRate: 5n, maxRate: 10n },
+    balance: 100n,
+  });
+  console.log(evalNested.cfg.maxRate);
+
+  // @ts-expect-error missing nested field in contract.unlock
+  nestedContract.unlock.step({ cfg: { minRate: 6n }, balance: 100n });
+  // @ts-expect-error wrong nested field type in contract.eval
+  nestedContract.eval.bump({ cfg: { minRate: '0500', maxRate: 10n }, balance: 100n });
 }

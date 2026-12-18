@@ -125,24 +125,48 @@ private def parseCapability (s : String) : Option (Option Capability) :=
   | "mint" => some (some .minting)
   | _      => none
 
+private def parseIntStr (s : String) : Option Int :=
+  let t := s.trim
+  if t.startsWith "-" then
+    (t.drop 1).toNat?.map (fun n => -(n : Int))
+  else
+    t.toNat?.map (fun n => (n : Int))
+
+private def parseTokenSpec (tokStr : String) : Option (Option TokenData) :=
+  let t := tokStr.trim
+  if t == "none" then
+    some none
+  else
+    match t.splitOn ";" with
+    | [catStr, amtStr, capStr] => do
+      let cat ← catStr.trim.toNat?
+      let amt ← amtStr.trim.toNat?
+      let cap ← parseCapability capStr
+      some (some { category := cat, ftAmount := amt, nftCap := cap })
+    | [catStr, amtStr, capStr, commitStr] => do
+      let cat ← catStr.trim.toNat?
+      let amt ← amtStr.trim.toNat?
+      let cap ← parseCapability capStr
+      let commit ← if commitStr.trim == "-" then some [] else parseHexBytes commitStr
+      some (some { category := cat, ftAmount := amt, nftCap := cap, nftCommitment := commit })
+    | _ => none
+
 private def parseUtxo (s : String) : Option Utxo := do
   let parts := s.trim.splitOn ":"
   match parts with
   | [skStr, valStr, tokStr] =>
     let sk ← parseScriptKind skStr
     let val ← valStr.trim.toNat?
-    let tok ←
-      if tokStr.trim == "none" then
-        some none
-      else
-        match tokStr.trim.splitOn ";" with
-        | [catStr, amtStr, capStr] => do
-          let cat ← catStr.trim.toNat?
-          let amt ← amtStr.trim.toNat?
-          let cap ← parseCapability capStr
-          some (some { category := cat, ftAmount := amt, nftCap := cap })
-        | _ => none
+    let tok ← parseTokenSpec tokStr
     some { script := sk, value := val, token := tok }
+  | [skStr, valStr, tokStr, txidStr, voutStr, seqStr] =>
+    let sk ← parseScriptKind skStr
+    let val ← valStr.trim.toNat?
+    let tok ← parseTokenSpec tokStr
+    let txid ← if txidStr.trim == "-" then some [] else parseHexBytes txidStr
+    let vout ← voutStr.trim.toNat?
+    let seq ← seqStr.trim.toNat?
+    some { script := sk, value := val, token := tok, outpointTxid := txid, outpointVout := vout, sequence := seq }
   | _ => none
 
 private def parseUtxoList (s : String) : Option (List Utxo) :=
@@ -192,48 +216,73 @@ private def parseOp (tok : String) : Option Op :=
     | "OP_DEPTH"                => some .OP_DEPTH
     | "OP_TOALTSTACK"           => some .OP_TOALTSTACK
     | "OP_FROMALTSTACK"         => some .OP_FROMALTSTACK
-    | "OP_CAT"                  => some .OP_CAT
-    | "OP_SPLIT"                => some .OP_SPLIT
-    | "OP_NUM2BIN"              => some .OP_NUM2BIN
-    | "OP_BIN2NUM"              => some .OP_BIN2NUM
-    | "OP_SIZE"                 => some .OP_SIZE
-    | "OP_1ADD"                 => some .OP_1ADD
-    | "OP_1SUB"                 => some .OP_1SUB
-    | "OP_NEGATE"               => some .OP_NEGATE
-    | "OP_ADD"                  => some .OP_ADD
-    | "OP_SUB"                  => some .OP_SUB
-    | "OP_NOT"                  => some .OP_NOT
-    | "OP_0NOTEQUAL"            => some .OP_0NOTEQUAL
-    | "OP_BOOLAND"              => some .OP_BOOLAND
-    | "OP_BOOLOR"               => some .OP_BOOLOR
-    | "OP_EQUAL"                => some .OP_EQUAL
-    | "OP_EQUALVERIFY"          => some .OP_EQUALVERIFY
-    | "OP_NUMEQUAL"             => some .OP_NUMEQUAL
-    | "OP_NUMEQUALVERIFY"       => some .OP_NUMEQUALVERIFY
-    | "OP_NUMNOTEQUAL"          => some .OP_NUMNOTEQUAL
-    | "OP_LESSTHAN"             => some .OP_LESSTHAN
-    | "OP_GREATERTHAN"          => some .OP_GREATERTHAN
-    | "OP_LESSTHANOREQUAL"      => some .OP_LESSTHANOREQUAL
-    | "OP_GREATERTHANOREQUAL"   => some .OP_GREATERTHANOREQUAL
-    | "OP_VERIFY"               => some .OP_VERIFY
-    | "OP_INPUTINDEX"           => some .OP_INPUTINDEX
-    | "OP_TXINPUTCOUNT"         => some .OP_TXINPUTCOUNT
-    | "OP_TXOUTPUTCOUNT"        => some .OP_TXOUTPUTCOUNT
-    | "OP_UTXOBYTECODE"         => some .OP_UTXOBYTECODE
-    | "OP_OUTPUTBYTECODE"       => some .OP_OUTPUTBYTECODE
-    | "OP_UTXOTOKENCATEGORY"    => some .OP_UTXOTOKENCATEGORY
-    | "OP_OUTPUTTOKENCATEGORY"  => some .OP_OUTPUTTOKENCATEGORY
-    | "OP_UTXOVALUE"            => some .OP_UTXOVALUE
-    | "OP_OUTPUTVALUE"          => some .OP_OUTPUTVALUE
-    | "OP_UTXOTOKENAMOUNT"      => some .OP_UTXOTOKENAMOUNT
-    | "OP_OUTPUTTOKENAMOUNT"    => some .OP_OUTPUTTOKENAMOUNT
-    | "OP_IF"                   => some .OP_IF
-    | "OP_NOTIF"                => some .OP_NOTIF
-    | "OP_ELSE"                 => some .OP_ELSE
-    | "OP_ENDIF"                => some .OP_ENDIF
-    | "OP_BEGIN"                => some .OP_BEGIN
-    | "OP_UNTIL"                => some .OP_UNTIL
-    | _                         => none
+    | "OP_CAT"                    => some .OP_CAT
+    | "OP_SPLIT"                  => some .OP_SPLIT
+    | "OP_NUM2BIN"                => some .OP_NUM2BIN
+    | "OP_BIN2NUM"                => some .OP_BIN2NUM
+    | "OP_SIZE"                   => some .OP_SIZE
+    | "OP_REVERSEBYTES"           => some .OP_REVERSEBYTES
+    | "OP_INVERT"                 => some .OP_INVERT
+    | "OP_AND"                    => some .OP_AND
+    | "OP_OR"                     => some .OP_OR
+    | "OP_XOR"                    => some .OP_XOR
+    | "OP_LSHIFTNUM"              => some .OP_LSHIFTNUM
+    | "OP_RSHIFTNUM"              => some .OP_RSHIFTNUM
+    | "OP_LSHIFTBIN"              => some .OP_LSHIFTBIN
+    | "OP_RSHIFTBIN"              => some .OP_RSHIFTBIN
+    | "OP_1ADD"                   => some .OP_1ADD
+    | "OP_1SUB"                   => some .OP_1SUB
+    | "OP_NEGATE"                 => some .OP_NEGATE
+    | "OP_ABS"                    => some .OP_ABS
+    | "OP_ADD"                    => some .OP_ADD
+    | "OP_SUB"                    => some .OP_SUB
+    | "OP_MUL"                    => some .OP_MUL
+    | "OP_DIV"                    => some .OP_DIV
+    | "OP_MOD"                    => some .OP_MOD
+    | "OP_MIN"                    => some .OP_MIN
+    | "OP_MAX"                    => some .OP_MAX
+    | "OP_WITHIN"                 => some .OP_WITHIN
+    | "OP_NOT"                    => some .OP_NOT
+    | "OP_0NOTEQUAL"              => some .OP_0NOTEQUAL
+    | "OP_BOOLAND"                => some .OP_BOOLAND
+    | "OP_BOOLOR"                 => some .OP_BOOLOR
+    | "OP_EQUAL"                  => some .OP_EQUAL
+    | "OP_EQUALVERIFY"            => some .OP_EQUALVERIFY
+    | "OP_NUMEQUAL"               => some .OP_NUMEQUAL
+    | "OP_NUMEQUALVERIFY"         => some .OP_NUMEQUALVERIFY
+    | "OP_NUMNOTEQUAL"            => some .OP_NUMNOTEQUAL
+    | "OP_LESSTHAN"               => some .OP_LESSTHAN
+    | "OP_GREATERTHAN"            => some .OP_GREATERTHAN
+    | "OP_LESSTHANOREQUAL"        => some .OP_LESSTHANOREQUAL
+    | "OP_GREATERTHANOREQUAL"     => some .OP_GREATERTHANOREQUAL
+    | "OP_VERIFY"                 => some .OP_VERIFY
+    | "OP_INPUTINDEX"             => some .OP_INPUTINDEX
+    | "OP_TXVERSION"              => some .OP_TXVERSION
+    | "OP_TXINPUTCOUNT"           => some .OP_TXINPUTCOUNT
+    | "OP_TXOUTPUTCOUNT"          => some .OP_TXOUTPUTCOUNT
+    | "OP_TXLOCKTIME"             => some .OP_TXLOCKTIME
+    | "OP_UTXOVALUE"              => some .OP_UTXOVALUE
+    | "OP_UTXOBYTECODE"           => some .OP_UTXOBYTECODE
+    | "OP_OUTPOINTTXHASH"         => some .OP_OUTPOINTTXHASH
+    | "OP_OUTPOINTINDEX"          => some .OP_OUTPOINTINDEX
+    | "OP_INPUTSEQUENCENUMBER"    => some .OP_INPUTSEQUENCENUMBER
+    | "OP_OUTPUTVALUE"            => some .OP_OUTPUTVALUE
+    | "OP_OUTPUTBYTECODE"         => some .OP_OUTPUTBYTECODE
+    | "OP_UTXOTOKENCATEGORY"      => some .OP_UTXOTOKENCATEGORY
+    | "OP_UTXOTOKENCOMMITMENT"    => some .OP_UTXOTOKENCOMMITMENT
+    | "OP_UTXOTOKENAMOUNT"        => some .OP_UTXOTOKENAMOUNT
+    | "OP_OUTPUTTOKENCATEGORY"    => some .OP_OUTPUTTOKENCATEGORY
+    | "OP_OUTPUTTOKENCOMMITMENT"  => some .OP_OUTPUTTOKENCOMMITMENT
+    | "OP_OUTPUTTOKENAMOUNT"      => some .OP_OUTPUTTOKENAMOUNT
+    | "OP_DEFINE"                 => some .OP_DEFINE
+    | "OP_INVOKE"                 => some .OP_INVOKE
+    | "OP_IF"                     => some .OP_IF
+    | "OP_NOTIF"                  => some .OP_NOTIF
+    | "OP_ELSE"                   => some .OP_ELSE
+    | "OP_ENDIF"                  => some .OP_ENDIF
+    | "OP_BEGIN"                  => some .OP_BEGIN
+    | "OP_UNTIL"                  => some .OP_UNTIL
+    | _                           => none
 
 private def parseOps (s : String) : Option (List Op) :=
   let t := s.trim
@@ -242,39 +291,47 @@ private def parseOps (s : String) : Option (List Op) :=
     let toks := (t.splitOn " ").filter (fun x => !x.isEmpty)
     toks.mapM parseOp
 
+private def evalCaseFields
+    (id idxStr scriptsStr catsStr insStr outsStr initStkStr opsStr verStr lockStr : String) : String :=
+  match (do
+    let activeIdx ← idxStr.trim.toNat?
+    let scripts ← parseHexList scriptsStr
+    let cats ← parseHexList catsStr
+    let ins ← parseUtxoList insStr
+    let outs ← parseUtxoList outsStr
+    let initStk ← parseHexList initStkStr
+    let ops ← parseOps opsStr
+    let ver ← parseIntStr verStr
+    let lock ← parseIntStr lockStr
+    let s0 := scripts.getD 0 (canonicalScriptBytes .mintGuard)
+    let s1 := scripts.getD 1 (canonicalScriptBytes .minter)
+    let s2 := scripts.getD 2 (canonicalScriptBytes .vault)
+    let s3 := scripts.getD 3 (canonicalScriptBytes .proof)
+    let s4 := scripts.getD 4 (canonicalScriptBytes .external)
+    pure (cats.toArray, s0, s1, s2, s3, s4, activeIdx, ins, outs, initStk, ops, ver, lock)) with
+  | none => s!"{id}|ERROR|PARSE_FAILED|-|0"
+  | some (catsArr, s0, s1, s2, s3, s4, activeIdx, ins, outs, initStk, ops, ver, lock) =>
+    match mkRuntimeEncoding catsArr s0 s1 s2 s3 s4 with
+    | none => s!"{id}|ERROR|DUPLICATE_SCRIPT_BYTES|-|0"
+    | some enc =>
+      let tx : Tx := { genesisCategory := 9999, inputs := ins, outputs := outs, version := ver, locktime := lock }
+      let ctx : EvalCtx := { enc := enc, tx := tx, activeIdx := activeIdx }
+      match execFuel 20000 ctx ops { stack := initStk } with
+      | none => s!"{id}|REJECT|EXEC_FAIL|-|0"
+      | some st =>
+        if acceptsStack st.stack then
+          s!"{id}|ACCEPT|{stackToCsv st.stack}|{st.opCost}"
+        else
+          s!"{id}|REJECT|CLEANSTACK_OR_FALSE|{stackToCsv st.stack}|{st.opCost}"
+
 private def evalCaseLine (line : String) : String :=
   let parts := line.splitOn "|"
   match parts with
   | [id, idxStr, scriptsStr, catsStr, insStr, outsStr, initStkStr, opsStr] =>
-    match (do
-      let activeIdx ← idxStr.trim.toNat?
-      let scripts ← parseHexList scriptsStr
-      let cats ← parseHexList catsStr
-      let ins ← parseUtxoList insStr
-      let outs ← parseUtxoList outsStr
-      let initStk ← parseHexList initStkStr
-      let ops ← parseOps opsStr
-      let s0 := scripts.getD 0 (canonicalScriptBytes .mintGuard)
-      let s1 := scripts.getD 1 (canonicalScriptBytes .minter)
-      let s2 := scripts.getD 2 (canonicalScriptBytes .vault)
-      let s3 := scripts.getD 3 (canonicalScriptBytes .proof)
-      let s4 := scripts.getD 4 (canonicalScriptBytes .external)
-      pure (cats.toArray, s0, s1, s2, s3, s4, activeIdx, ins, outs, initStk, ops)) with
-    | none => s!"{id}|ERROR|PARSE_FAILED|-"
-    | some (catsArr, s0, s1, s2, s3, s4, activeIdx, ins, outs, initStk, ops) =>
-      match mkRuntimeEncoding catsArr s0 s1 s2 s3 s4 with
-      | none => s!"{id}|ERROR|DUPLICATE_SCRIPT_BYTES|-"
-      | some enc =>
-        let tx : Tx := { genesisCategory := 9999, inputs := ins, outputs := outs }
-        let ctx : EvalCtx := { enc := enc, tx := tx, activeIdx := activeIdx }
-        match execFuel 5000 ctx ops { stack := initStk } with
-        | none => s!"{id}|REJECT|EXEC_FAIL|-"
-        | some st =>
-          if acceptsStack st.stack then
-            s!"{id}|ACCEPT|{stackToCsv st.stack}"
-          else
-            s!"{id}|REJECT|CLEANSTACK_OR_FALSE|{stackToCsv st.stack}"
-  | _ => s!"UNKNOWN|ERROR|BAD_FIELD_COUNT|-"
+    evalCaseFields id idxStr scriptsStr catsStr insStr outsStr initStkStr opsStr "2" "0"
+  | [id, idxStr, scriptsStr, catsStr, insStr, outsStr, initStkStr, opsStr, verStr, lockStr] =>
+    evalCaseFields id idxStr scriptsStr catsStr insStr outsStr initStkStr opsStr verStr lockStr
+  | _ => s!"UNKNOWN|ERROR|BAD_FIELD_COUNT|-|0"
 
 end CashTokens.DiffMain
 

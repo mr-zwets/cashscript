@@ -22,7 +22,7 @@ import { assumptionHypothesis, encodePredicate, invariantHypothesis } from '../s
 import { token } from '../spec/spec.js';
 import type { Bound } from '../verify/result.js';
 import { loadContracts, makeUniverse, type SystemUniverse } from '../verify/system.js';
-import { DEFAULT_BOUND, DEFAULT_TIMEOUT_SECONDS, type VerifyOptions } from '../verify/verify.js';
+import { assertExpectedCutSites, checkBound, DEFAULT_TIMEOUT_SECONDS, type VerifyOptions } from '../verify/verify.js';
 import {
   readSystemCashFile,
   type ParsedSystemCash,
@@ -73,22 +73,27 @@ export async function checkSystemCashLayouts(
   options: VerifyOptions = {},
 ): Promise<SystemLayoutReport> {
   const started = Date.now();
-  const bound: Bound = {
-    inputs: options.inputs ?? DEFAULT_BOUND.inputs,
-    outputs: options.outputs ?? DEFAULT_BOUND.outputs,
-  };
+  const bound: Bound = checkBound(options);
   const { kinds, layouts } = parsed;
   const spec = generateSpecification(kinds, options.generator);
   const universe = makeUniverse(kinds);
   const contracts = await loadContracts(kinds, universe, { allowJsArtifacts: options.allowJsArtifacts });
   const z3 = await getContext();
+  const adversarialCategories = [...kinds.categories.values()]
+    .filter((facts) => facts.adversarial)
+    .map((facts) => universe.categoryId(facts.name));
   const built = buildSystem(z3, {
     nInputs: bound.inputs,
     nOutputs: bound.outputs,
     categories: [...universe.categories.values()],
+    adversarialCategories,
     contracts,
     trackReads: spec.properties.some((property) => property.trigger.kind === 'read'),
+    ...(options.walksOutputs === undefined ? {} : { walksOutputs: options.walksOutputs }),
+    ...(options.maxLoopIterations === undefined ? {} : { maxLoopIterations: options.maxLoopIterations }),
+    ...(options.maxPathsPerFunction === undefined ? {} : { maxPathsPerFunction: options.maxPathsPerFunction }),
   });
+  assertExpectedCutSites(built.cutSites, options.expectedCutSites);
 
   // Assume every declared invariant & assumption on the inputs (the system's declared state invariants).
   const hypotheses: Bool[] = [

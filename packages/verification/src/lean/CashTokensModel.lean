@@ -18,9 +18,10 @@ inductive Capability where
   deriving DecidableEq, Repr
 
 structure TokenData where
-  category : Category
-  ftAmount : Nat
-  nftCap   : Option Capability
+  category      : Category
+  ftAmount      : Nat
+  nftCap        : Option Capability
+  nftCommitment : List UInt8 := []
   deriving DecidableEq, Repr
 
 inductive ScriptKind where
@@ -32,15 +33,20 @@ inductive ScriptKind where
   deriving DecidableEq, Repr
 
 structure Utxo where
-  script : ScriptKind
-  value  : Nat
-  token  : Option TokenData
+  script       : ScriptKind
+  value        : Nat
+  token        : Option TokenData
+  outpointTxid : List UInt8 := []
+  outpointVout : Nat := 0
+  sequence     : Nat := 0xffffffff
   deriving DecidableEq, Repr
 
 structure Tx where
   genesisCategory : Category
   inputs          : List Utxo
   outputs         : List Utxo
+  version         : Int := 2
+  locktime        : Int := 0
   deriving Repr
 
 /-- True iff `u` carries any token (fungible or NFT) of category `cat`. -/

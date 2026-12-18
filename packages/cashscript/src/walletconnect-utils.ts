@@ -1,6 +1,20 @@
-import { type LibauthOutput, isContractUnlocker, type PlaceholderP2PKHUnlocker, type UnlockableUtxo } from './interfaces.js';
+import {
+  type LibauthOutput,
+  isContractUnlocker,
+  type PlaceholderP2PKHUnlocker,
+  type PlaceholderUnlocker,
+  type UnlockableUtxo,
+} from './interfaces.js';
+import { PLACEHOLDER_P2PKH_UNLOCKING_SIZE } from './constants.js';
 import { type AbiFunction, type Artifact } from '@cashscript/utils';
-import { binToHex, cashAddressToLockingBytecode, hexToBin, type Input, type TransactionCommon } from '@bitauth/libauth';
+import {
+  binToHex,
+  cashAddressToLockingBytecode,
+  hexToBin,
+  isHex,
+  type Input,
+  type TransactionCommon,
+} from '@bitauth/libauth';
 
 // Wallet Connect interfaces according to the spec
 // see https://github.com/mainnet-pat/wc2-bch-bcr
@@ -83,6 +97,39 @@ export const placeholderP2PKHUnlocker = (userAddress: string): PlaceholderP2PKHU
   return {
     generateUnlockingBytecode: () => Uint8Array.from(Array(0)),
     placeholder: true,
+    address: userAddress,
     lockingBytecode: binToHex(decodeAddressResult.bytecode),
+    unlockingBytecodeSize: PLACEHOLDER_P2PKH_UNLOCKING_SIZE,
+  };
+};
+
+/**
+ * Create a generic placeholder `Unlocker` for any locking bytecode and expected signed unlocking
+ * bytecode size (in bytes). Useful when building transactions whose inputs will be signed
+ * externally with a non-P2PKH script of known final size.
+ *
+ * @param lockingBytecode - Locking bytecode of the UTXO as a hex string or `Uint8Array`.
+ * @param unlockingBytecodeSize - Expected byte length of the final unlocking script.
+ * @returns A placeholder unlocker that can be passed to `TransactionBuilder.addInput`.
+ * @throws If `lockingBytecode` is not valid even-length hex or `unlockingBytecodeSize` is not a
+ *   non-negative integer.
+ */
+export const placeholderUnlocker = (
+  lockingBytecode: string | Uint8Array,
+  unlockingBytecodeSize: number,
+): PlaceholderUnlocker => {
+  if (typeof lockingBytecode === 'string' && !isHex(lockingBytecode)) {
+    throw new Error(`Invalid locking bytecode hex: '${lockingBytecode}'`);
+  }
+
+  if (!Number.isSafeInteger(unlockingBytecodeSize) || unlockingBytecodeSize < 0) {
+    throw new Error(`unlockingBytecodeSize must be a non-negative safe integer, got ${unlockingBytecodeSize}`);
+  }
+
+  return {
+    generateUnlockingBytecode: () => new Uint8Array(),
+    placeholder: true,
+    lockingBytecode: typeof lockingBytecode === 'string' ? lockingBytecode : binToHex(lockingBytecode),
+    unlockingBytecodeSize,
   };
 };

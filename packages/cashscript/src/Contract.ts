@@ -2,12 +2,11 @@ import { binToHex, hexToBin } from '@bitauth/libauth';
 import {
   AbiFunction,
   Artifact,
-  StructCodec,
   asmToScript,
   calculateBytesize,
   countOpcodes,
-  createStructCodec,
   generateContractBytecodeScript,
+  hash160,
   hash256,
   scriptToBytecode,
 } from '@cashscript/utils';
@@ -38,6 +37,7 @@ import {
   StructsToCodecMap,
 } from './types/type-inference.js';
 import { createPureEvaluator } from './pure-eval.js';
+import { createStructCodecs } from './struct-codecs.js';
 import semver from 'semver';
 
 type ResolvedConstraint = {
@@ -67,6 +67,13 @@ class ContractBase {
 
   /** The token-aware CashAddress of the contract. Not available for `p2s` contracts. */
   tokenAddress: string;
+
+  /**
+   * Hex-encoded script hash of the contract's redeem bytecode: 20-byte `hash160(redeemScript)` for
+   * `p2sh20` contracts, or 32-byte `hash256(redeemScript)` for `p2sh32` contracts. Not available for
+   * `p2s` contracts.
+   */
+  scriptHash: string;
 
   /** Hex-encoded locking bytecode of the contract. */
   lockingBytecode: string;
@@ -196,25 +203,23 @@ class ContractInternal<
       });
     }
 
-    const structsMap: Record<string, StructCodec> = Object.create(null);
-    for (const schema of artifact.structs ?? []) {
-      structsMap[schema.name] = createStructCodec(schema);
-    }
-    this.structs = structsMap as TResolved['structs'];
+    this.structs = createStructCodecs(artifact) as TResolved['structs'];
     this.eval = createPureEvaluator(artifact) as TResolved['eval'];
 
     const contractBytecodeScript = generateContractBytecodeScript(
       asmToScript(this.artifact.bytecode),
       this.encodedConstructorArgs,
     );
+    const contractBytecode = scriptToBytecode(contractBytecodeScript);
 
     if (this.contractType !== 'p2s') {
       this.address = scriptToAddress(contractBytecodeScript, this.provider.network, this.contractType, false);
       this.tokenAddress = scriptToAddress(contractBytecodeScript, this.provider.network, this.contractType, true);
+      this.scriptHash = binToHex(this.contractType === 'p2sh20' ? hash160(contractBytecode) : hash256(contractBytecode));
     }
 
     this.name = artifact.contractName;
-    this.bytecode = binToHex(scriptToBytecode(contractBytecodeScript));
+    this.bytecode = binToHex(contractBytecode);
     this.lockingBytecode = this.contractType === 'p2s' ? this.bytecode : binToHex(addressToLockScript(this.address));
     this.bytesize = calculateBytesize(contractBytecodeScript);
     this.opcount = countOpcodes(contractBytecodeScript);
@@ -258,8 +263,8 @@ class ContractInternal<
   }
 }
 
-// The public Contract type conditionally removes address/tokenAddress for p2s contracts.
-// For 'p2sh20' and 'p2sh32', the full ContractInternal type (with address & tokenAddress) is exposed.
+// The public Contract type conditionally removes address/tokenAddress/scriptHash for p2s contracts.
+// For 'p2sh20' and 'p2sh32', the full ContractInternal type (with address, tokenAddress & scriptHash) is exposed.
 // For 'p2s', these properties are Omit'd so they are truly inaccessible at the type level.
 export type Contract<
   TArtifact extends Artifact = Artifact,
@@ -267,9 +272,9 @@ export type Contract<
   // The default of the Contract type is unspecified
   TContractType extends ContractType = ContractType,
   // We opt out of the distributive conditional type behavior so users of generic 'Contract' types can access
-  // 'address' and 'tokenAddress' (even if they are not 'p2s')
+  // 'address', 'tokenAddress', and 'scriptHash' (even if they are not 'p2s')
 > = [TContractType] extends ['p2s']
-  ? Omit<ContractInternal<TArtifact, TResolved, TContractType>, 'address' | 'tokenAddress'>
+  ? Omit<ContractInternal<TArtifact, TResolved, TContractType>, 'address' | 'tokenAddress' | 'scriptHash'>
   : ContractInternal<TArtifact, TResolved, TContractType>;
 
 // In order to export the Contract type as a value (constructor), we need to define a type for the

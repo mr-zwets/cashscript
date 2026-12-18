@@ -29,6 +29,18 @@ abbrev ByteVec := List UInt8
 /-- Maximum stack item size in BCH_2026_05 (VM Limits CHIP: 10,000 bytes). -/
 def maxStackItemSize : Nat := 10000
 
+/-- Maximum combined memory slots (`stack + altstack + fnTable`) in BCH_2026_05. -/
+def maxMemorySlots : Nat := 1000
+
+/-- Maximum unified control & call-stack depth (`OP_IF` / `OP_BEGIN` / `OP_INVOKE`) in BCH_2026_05. -/
+def maxControlStackDepth : Nat := 100
+
+/-- Maximum `OP_DEFINE` function identifier byte length in BCH_2026_05. -/
+def maxFunctionIdLength : Nat := 7
+
+/-- Base per-instruction operation cost in BCHN / BCH_2026_05 consensus. -/
+def baseInstructionCost : Nat := 100
+
 /-! ### BCH Boolean Conversion (`CastToBool`) -/
 
 /--
@@ -401,6 +413,15 @@ def encodeTokenAmount (u : Utxo) : ByteVec :=
   | none    => []
   | some td => encodeInt (td.ftAmount : Int)
 
+/-- Exact CHIP-2022-02 `OP_UTXOTOKENCOMMITMENT` / `OP_OUTPUTTOKENCOMMITMENT` byte serialization. -/
+def encodeTokenCommitment (u : Utxo) : ByteVec :=
+  match u.token with
+  | some td =>
+    match td.nftCap with
+    | some _ => td.nftCommitment
+    | none   => []
+  | none => []
+
 /-- Minimally encode an arbitrary BCH byte vector as a ScriptNum (`OP_BIN2NUM`). -/
 def bin2num (bs : ByteVec) : ByteVec :=
   match bs.reverse with
@@ -673,12 +694,29 @@ inductive Op where
   | OP_NUM2BIN
   | OP_BIN2NUM
   | OP_SIZE
+  | OP_REVERSEBYTES
+  -- Bitwise & shifts (BCH_2026_05)
+  | OP_INVERT
+  | OP_AND
+  | OP_OR
+  | OP_XOR
+  | OP_LSHIFTNUM
+  | OP_RSHIFTNUM
+  | OP_LSHIFTBIN
+  | OP_RSHIFTBIN
   -- Arithmetic / logic / comparison / verify
   | OP_1ADD
   | OP_1SUB
   | OP_NEGATE
+  | OP_ABS
   | OP_ADD
   | OP_SUB
+  | OP_MUL
+  | OP_DIV
+  | OP_MOD
+  | OP_MIN
+  | OP_MAX
+  | OP_WITHIN
   | OP_NOT
   | OP_0NOTEQUAL
   | OP_BOOLAND
@@ -695,23 +733,36 @@ inductive Op where
   | OP_VERIFY
   -- Native introspection (CHIP-2021-02 + CHIP-2022-02)
   | OP_INPUTINDEX
+  | OP_TXVERSION
   | OP_TXINPUTCOUNT
   | OP_TXOUTPUTCOUNT
+  | OP_TXLOCKTIME
+  | OP_UTXOVALUE
   | OP_UTXOBYTECODE
+  | OP_OUTPOINTTXHASH
+  | OP_OUTPOINTINDEX
+  | OP_INPUTSEQUENCENUMBER
+  | OP_OUTPUTVALUE
   | OP_OUTPUTBYTECODE
   | OP_UTXOTOKENCATEGORY
-  | OP_OUTPUTTOKENCATEGORY
-  | OP_UTXOVALUE
-  | OP_OUTPUTVALUE
+  | OP_UTXOTOKENCOMMITMENT
   | OP_UTXOTOKENAMOUNT
+  | OP_OUTPUTTOKENCATEGORY
+  | OP_OUTPUTTOKENCOMMITMENT
   | OP_OUTPUTTOKENAMOUNT
-  -- Control flow & loops (BCH_2026_05)
+  -- Functions, control flow & loops (BCH_2026_05)
+  | OP_DEFINE
+  | OP_INVOKE
   | OP_IF
   | OP_NOTIF
   | OP_ELSE
   | OP_ENDIF
   | OP_BEGIN
   | OP_UNTIL
+  -- Decoded non-minimal pushes & unsupported/disabled opcodes (valid in untaken IF branches,
+  -- rejected if executed in an active branch — matching BCH_2026_05 `OP_INVOKE` semantics)
+  | OP_NONMINIMAL_PUSH (bs : ByteVec)
+  | OP_UNSUPPORTED (code : UInt8)
   deriving Repr
 
 structure EvalCtx where
@@ -721,65 +772,387 @@ structure EvalCtx where
 
 /-- CashVM stack machine state (head of list = top of stack). -/
 structure VmState where
-  stack    : List ByteVec
-  altstack : List ByteVec := []
+  stack        : List ByteVec
+  altstack     : List ByteVec := []
+  fnTable      : List (ByteVec × ByteVec) := []
+  opCost       : Nat := 0
+  controlDepth : Nat := 0
   deriving DecidableEq, Repr
 
-/-- Execute one atomic (non-control-flow) BCH_2026_05 opcode. -/
+/-- Combined BCH_2026_05 memory slot count (`stack + altstack + fnTable ≤ 1000`). -/
+def VmState.memorySlots (st : VmState) : Nat :=
+  st.stack.length + st.altstack.length + st.fnTable.length
+
+/-- Look up a function body by exact byte-vector identifier in `fnTable`. -/
+def lookupFn (table : List (ByteVec × ByteVec)) (id : ByteVec) : Option ByteVec :=
+  match table with
+  | [] => none
+  | (k, v) :: rest => if k == id then some v else lookupFn rest id
+
+/-- Elementwise byte-vector combiner, failing on mismatched lengths (`OP_AND`/`OP_OR`/`OP_XOR`). -/
+def zipBytesWith (f : UInt8 → UInt8 → UInt8) : ByteVec → ByteVec → Option ByteVec
+  | [], [] => some []
+  | a :: as, b :: bs =>
+    match zipBytesWith f as bs with
+    | some rest => some (f a b :: rest)
+    | none      => none
+  | _, _ => none
+
+private def residualLeftShiftAux (bitShift : Nat) : ByteVec → UInt8 × ByteVec
+  | [] => (0x00, [])
+  | b :: rest =>
+    let (carry, shiftedRest) := residualLeftShiftAux bitShift rest
+    let shl : UInt8 := UInt8.ofNat ((b.toNat <<< bitShift) % 256)
+    let outByte : UInt8 := shl ||| carry
+    let nextCarry : UInt8 := UInt8.ofNat (b.toNat >>> (8 - bitShift))
+    (nextCarry, outByte :: shiftedRest)
+
+private def residualRightShiftAux (bitShift : Nat) (carry : UInt8) : ByteVec → ByteVec
+  | [] => []
+  | b :: rest =>
+    let shr : UInt8 := UInt8.ofNat (b.toNat >>> bitShift)
+    let outByte : UInt8 := shr ||| carry
+    let nextCarry : UInt8 := UInt8.ofNat ((b.toNat <<< (8 - bitShift)) % 256)
+    outByte :: residualRightShiftAux bitShift nextCarry rest
+
+/-- Exact BCH_2026_05 fixed-length logical left shift (`OP_LSHIFTBIN`). -/
+def binaryShiftLeft (src : ByteVec) (bitCount : Nat) : ByteVec :=
+  if bitCount == 0 || src.isEmpty then src
+  else if bitCount ≥ src.length * 8 then List.replicate src.length 0x00
+  else
+    let byteShift := bitCount / 8
+    let bitShift := bitCount % 8
+    let whole := src.drop byteShift ++ List.replicate byteShift 0x00
+    if bitShift == 0 then whole
+    else (residualLeftShiftAux bitShift whole).2
+
+/-- Exact BCH_2026_05 fixed-length logical right shift (`OP_RSHIFTBIN`). -/
+def binaryShiftRight (src : ByteVec) (bitCount : Nat) : ByteVec :=
+  if bitCount == 0 || src.isEmpty then src
+  else if bitCount ≥ src.length * 8 then List.replicate src.length 0x00
+  else
+    let byteShift := bitCount / 8
+    let bitShift := bitCount % 8
+    let whole := List.replicate byteShift 0x00 ++ src.take (src.length - byteShift)
+    if bitShift == 0 then whole
+    else residualRightShiftAux bitShift 0x00 whole
+
+/-! ### BCH_2026_05 Bytecode Wire Codec (`decodeScript` / `encodeScript`, used by `OP_INVOKE`) -/
+
+private def isMinimalDirectPush (n : Nat) (payload : ByteVec) : Bool :=
+  match n, payload with
+  | 1, [b] => !(b == 0x81 || (0x01 ≤ b && b ≤ 0x10))
+  | _, _   => true
+
+private def decodeSingleOpByte (b : UInt8) : Option Op :=
+  match b.toNat with
+  | 0x00 => some .OP_0
+  | 0x4f => some .OP_1NEGATE
+  | 0x51 => some .OP_1  | 0x52 => some .OP_2  | 0x53 => some .OP_3  | 0x54 => some .OP_4
+  | 0x55 => some .OP_5  | 0x56 => some .OP_6  | 0x57 => some .OP_7  | 0x58 => some .OP_8
+  | 0x59 => some .OP_9  | 0x5a => some .OP_10 | 0x5b => some .OP_11 | 0x5c => some .OP_12
+  | 0x5d => some .OP_13 | 0x5e => some .OP_14 | 0x5f => some .OP_15 | 0x60 => some .OP_16
+  | 0x63 => some .OP_IF
+  | 0x64 => some .OP_NOTIF
+  | 0x65 => some .OP_BEGIN
+  | 0x66 => some .OP_UNTIL
+  | 0x67 => some .OP_ELSE
+  | 0x68 => some .OP_ENDIF
+  | 0x69 => some .OP_VERIFY
+  | 0x6b => some .OP_TOALTSTACK
+  | 0x6c => some .OP_FROMALTSTACK
+  | 0x6d => some .OP_2DROP
+  | 0x74 => some .OP_DEPTH
+  | 0x75 => some .OP_DROP
+  | 0x76 => some .OP_DUP
+  | 0x77 => some .OP_NIP
+  | 0x78 => some .OP_OVER
+  | 0x79 => some .OP_PICK
+  | 0x7a => some .OP_ROLL
+  | 0x7b => some .OP_ROT
+  | 0x7c => some .OP_SWAP
+  | 0x7d => some .OP_TUCK
+  | 0x7e => some .OP_CAT
+  | 0x7f => some .OP_SPLIT
+  | 0x80 => some .OP_NUM2BIN
+  | 0x81 => some .OP_BIN2NUM
+  | 0x82 => some .OP_SIZE
+  | 0x83 => some .OP_INVERT
+  | 0x84 => some .OP_AND
+  | 0x85 => some .OP_OR
+  | 0x86 => some .OP_XOR
+  | 0x87 => some .OP_EQUAL
+  | 0x88 => some .OP_EQUALVERIFY
+  | 0x89 => some .OP_DEFINE
+  | 0x8a => some .OP_INVOKE
+  | 0x8b => some .OP_1ADD
+  | 0x8c => some .OP_1SUB
+  | 0x8d => some .OP_LSHIFTNUM
+  | 0x8e => some .OP_RSHIFTNUM
+  | 0x8f => some .OP_NEGATE
+  | 0x90 => some .OP_ABS
+  | 0x91 => some .OP_NOT
+  | 0x92 => some .OP_0NOTEQUAL
+  | 0x93 => some .OP_ADD
+  | 0x94 => some .OP_SUB
+  | 0x95 => some .OP_MUL
+  | 0x96 => some .OP_DIV
+  | 0x97 => some .OP_MOD
+  | 0x98 => some .OP_LSHIFTBIN
+  | 0x99 => some .OP_RSHIFTBIN
+  | 0x9a => some .OP_BOOLAND
+  | 0x9b => some .OP_BOOLOR
+  | 0x9c => some .OP_NUMEQUAL
+  | 0x9d => some .OP_NUMEQUALVERIFY
+  | 0x9e => some .OP_NUMNOTEQUAL
+  | 0x9f => some .OP_LESSTHAN
+  | 0xa0 => some .OP_GREATERTHAN
+  | 0xa1 => some .OP_LESSTHANOREQUAL
+  | 0xa2 => some .OP_GREATERTHANOREQUAL
+  | 0xa3 => some .OP_MIN
+  | 0xa4 => some .OP_MAX
+  | 0xa5 => some .OP_WITHIN
+  | 0xbc => some .OP_REVERSEBYTES
+  | 0xc0 => some .OP_INPUTINDEX
+  | 0xc2 => some .OP_TXVERSION
+  | 0xc3 => some .OP_TXINPUTCOUNT
+  | 0xc4 => some .OP_TXOUTPUTCOUNT
+  | 0xc5 => some .OP_TXLOCKTIME
+  | 0xc6 => some .OP_UTXOVALUE
+  | 0xc7 => some .OP_UTXOBYTECODE
+  | 0xc8 => some .OP_OUTPOINTTXHASH
+  | 0xc9 => some .OP_OUTPOINTINDEX
+  | 0xcb => some .OP_INPUTSEQUENCENUMBER
+  | 0xcc => some .OP_OUTPUTVALUE
+  | 0xcd => some .OP_OUTPUTBYTECODE
+  | 0xce => some .OP_UTXOTOKENCATEGORY
+  | 0xcf => some .OP_UTXOTOKENCOMMITMENT
+  | 0xd0 => some .OP_UTXOTOKENAMOUNT
+  | 0xd1 => some .OP_OUTPUTTOKENCATEGORY
+  | 0xd2 => some .OP_OUTPUTTOKENCOMMITMENT
+  | 0xd3 => some .OP_OUTPUTTOKENAMOUNT
+  | _    => none
+
+private def decodeScriptAux : Nat → ByteVec → List Op → Option (List Op)
+  | _, [], acc => some acc.reverse
+  | 0, _ :: _, _ => none
+  | fuel + 1, b :: rest, acc =>
+    let code := b.toNat
+    if 1 ≤ code && code ≤ 75 then
+      if rest.length < code then none
+      else
+        let payload := rest.take code
+        let op := if isMinimalDirectPush code payload then .OP_PUSHBYTES payload else .OP_NONMINIMAL_PUSH payload
+        decodeScriptAux fuel (rest.drop code) (op :: acc)
+    else if code == 0x4c then -- OP_PUSHDATA1
+      match rest with
+      | lenB :: tail =>
+        let n := lenB.toNat
+        if tail.length < n || n > maxStackItemSize then none
+        else
+          let payload := tail.take n
+          let op := if n ≤ 75 then .OP_NONMINIMAL_PUSH payload else .OP_PUSHBYTES payload
+          decodeScriptAux fuel (tail.drop n) (op :: acc)
+      | [] => none
+    else if code == 0x4d then -- OP_PUSHDATA2
+      match rest with
+      | lo :: hi :: tail =>
+        let n := lo.toNat + 256 * hi.toNat
+        if tail.length < n || n > maxStackItemSize then none
+        else
+          let payload := tail.take n
+          let op := if n ≤ 255 then .OP_NONMINIMAL_PUSH payload else .OP_PUSHBYTES payload
+          decodeScriptAux fuel (tail.drop n) (op :: acc)
+      | _ => none
+    else if code == 0x4e then -- OP_PUSHDATA4
+      match rest with
+      | b0 :: b1 :: b2 :: b3 :: tail =>
+        let n := b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat
+        if tail.length < n || n > maxStackItemSize then none
+        else
+          let payload := tail.take n
+          let op := if n ≤ 65535 then .OP_NONMINIMAL_PUSH payload else .OP_PUSHBYTES payload
+          decodeScriptAux fuel (tail.drop n) (op :: acc)
+      | _ => none
+    else
+      match decodeSingleOpByte b with
+      | some op => decodeScriptAux fuel rest (op :: acc)
+      | none    => decodeScriptAux fuel rest (.OP_UNSUPPORTED b :: acc)
+
+/-- Decode raw BCH_2026_05 bytecode bytes into `List Op` (used by `OP_INVOKE`). -/
+def decodeScript (bs : ByteVec) : Option (List Op) :=
+  decodeScriptAux bs.length bs []
+
+/-- Encode a byte vector as a minimal BCH_2026_05 data push (`OP_0`, `OP_1..16`, `OP_1NEGATE`, `1..75`, `PUSHDATA1/2/4`). -/
+def encodePushBytes (bs : ByteVec) : ByteVec :=
+  match bs with
+  | [] => [0x00]
+  | [b] =>
+    if b == 0x81 then [0x4f]
+    else if 0x01 ≤ b && b ≤ 0x10 then [UInt8.ofNat (0x50 + b.toNat)]
+    else [0x01, b]
+  | _ =>
+    let n := bs.length
+    if n ≤ 75 then UInt8.ofNat n :: bs
+    else if n ≤ 255 then [0x4c, UInt8.ofNat n] ++ bs
+    else if n ≤ 65535 then [0x4d, UInt8.ofNat (n % 256), UInt8.ofNat ((n / 256) % 256)] ++ bs
+    else
+      [ 0x4e,
+        UInt8.ofNat (n % 256),
+        UInt8.ofNat ((n / 256) % 256),
+        UInt8.ofNat ((n / 65536) % 256),
+        UInt8.ofNat ((n / 16777216) % 256) ] ++ bs
+
+/-- Encode a single `Op` into minimal BCH_2026_05 wire bytes. -/
+def encodeOp : Op → ByteVec
+  | .OP_0            => [0x00]
+  | .OP_1NEGATE      => [0x4f]
+  | .OP_1            => [0x51] | .OP_2  => [0x52] | .OP_3  => [0x53] | .OP_4  => [0x54]
+  | .OP_5            => [0x55] | .OP_6  => [0x56] | .OP_7  => [0x57] | .OP_8  => [0x58]
+  | .OP_9            => [0x59] | .OP_10 => [0x5a] | .OP_11 => [0x5b] | .OP_12 => [0x5c]
+  | .OP_13           => [0x5d] | .OP_14 => [0x5e] | .OP_15 => [0x5f] | .OP_16 => [0x60]
+  | .OP_PUSHBYTES bs => encodePushBytes bs
+  | .OP_NONMINIMAL_PUSH bs => encodePushBytes bs
+  | .OP_UNSUPPORTED code   => [code]
+  | .OP_IF                    => [0x63]
+  | .OP_NOTIF                 => [0x64]
+  | .OP_BEGIN                 => [0x65]
+  | .OP_UNTIL                 => [0x66]
+  | .OP_ELSE                  => [0x67]
+  | .OP_ENDIF                 => [0x68]
+  | .OP_VERIFY                => [0x69]
+  | .OP_TOALTSTACK            => [0x6b]
+  | .OP_FROMALTSTACK          => [0x6c]
+  | .OP_2DROP                 => [0x6d]
+  | .OP_DEPTH                 => [0x74]
+  | .OP_DROP                  => [0x75]
+  | .OP_DUP                   => [0x76]
+  | .OP_NIP                   => [0x77]
+  | .OP_OVER                  => [0x78]
+  | .OP_PICK                  => [0x79]
+  | .OP_ROLL                  => [0x7a]
+  | .OP_ROT                   => [0x7b]
+  | .OP_SWAP                  => [0x7c]
+  | .OP_TUCK                  => [0x7d]
+  | .OP_CAT                   => [0x7e]
+  | .OP_SPLIT                 => [0x7f]
+  | .OP_NUM2BIN               => [0x80]
+  | .OP_BIN2NUM               => [0x81]
+  | .OP_SIZE                  => [0x82]
+  | .OP_INVERT                => [0x83]
+  | .OP_AND                   => [0x84]
+  | .OP_OR                    => [0x85]
+  | .OP_XOR                   => [0x86]
+  | .OP_EQUAL                 => [0x87]
+  | .OP_EQUALVERIFY           => [0x88]
+  | .OP_DEFINE                => [0x89]
+  | .OP_INVOKE                => [0x8a]
+  | .OP_1ADD                  => [0x8b]
+  | .OP_1SUB                  => [0x8c]
+  | .OP_LSHIFTNUM             => [0x8d]
+  | .OP_RSHIFTNUM             => [0x8e]
+  | .OP_NEGATE                => [0x8f]
+  | .OP_ABS                   => [0x90]
+  | .OP_NOT                   => [0x91]
+  | .OP_0NOTEQUAL             => [0x92]
+  | .OP_ADD                   => [0x93]
+  | .OP_SUB                   => [0x94]
+  | .OP_MUL                   => [0x95]
+  | .OP_DIV                   => [0x96]
+  | .OP_MOD                   => [0x97]
+  | .OP_LSHIFTBIN             => [0x98]
+  | .OP_RSHIFTBIN             => [0x99]
+  | .OP_BOOLAND               => [0x9a]
+  | .OP_BOOLOR                => [0x9b]
+  | .OP_NUMEQUAL              => [0x9c]
+  | .OP_NUMEQUALVERIFY        => [0x9d]
+  | .OP_NUMNOTEQUAL           => [0x9e]
+  | .OP_LESSTHAN              => [0x9f]
+  | .OP_GREATERTHAN           => [0xa0]
+  | .OP_LESSTHANOREQUAL       => [0xa1]
+  | .OP_GREATERTHANOREQUAL    => [0xa2]
+  | .OP_MIN                   => [0xa3]
+  | .OP_MAX                   => [0xa4]
+  | .OP_WITHIN                => [0xa5]
+  | .OP_REVERSEBYTES          => [0xbc]
+  | .OP_INPUTINDEX            => [0xc0]
+  | .OP_TXVERSION             => [0xc2]
+  | .OP_TXINPUTCOUNT          => [0xc3]
+  | .OP_TXOUTPUTCOUNT         => [0xc4]
+  | .OP_TXLOCKTIME            => [0xc5]
+  | .OP_UTXOVALUE             => [0xc6]
+  | .OP_UTXOBYTECODE          => [0xc7]
+  | .OP_OUTPOINTTXHASH        => [0xc8]
+  | .OP_OUTPOINTINDEX         => [0xc9]
+  | .OP_INPUTSEQUENCENUMBER   => [0xcb]
+  | .OP_OUTPUTVALUE           => [0xcc]
+  | .OP_OUTPUTBYTECODE        => [0xcd]
+  | .OP_UTXOTOKENCATEGORY     => [0xce]
+  | .OP_UTXOTOKENCOMMITMENT   => [0xcf]
+  | .OP_UTXOTOKENAMOUNT       => [0xd0]
+  | .OP_OUTPUTTOKENCATEGORY   => [0xd1]
+  | .OP_OUTPUTTOKENCOMMITMENT => [0xd2]
+  | .OP_OUTPUTTOKENAMOUNT     => [0xd3]
+
+/-- Encode a flat `List Op` into minimal BCH_2026_05 wire bytes. -/
+def encodeScript (ops : List Op) : ByteVec :=
+  ops.flatMap encodeOp
+
+/-- Execute one atomic (non-control-flow, non-`OP_INVOKE`) BCH_2026_05 opcode with exact BCHN `opCost`. -/
 def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
   match op with
-  | .OP_0            => some { st with stack := [] :: st.stack }
-  | .OP_1NEGATE      => some { st with stack := [0x81] :: st.stack }
-  | .OP_1            => some { st with stack := [0x01] :: st.stack }
-  | .OP_2            => some { st with stack := [0x02] :: st.stack }
-  | .OP_3            => some { st with stack := [0x03] :: st.stack }
-  | .OP_4            => some { st with stack := [0x04] :: st.stack }
-  | .OP_5            => some { st with stack := [0x05] :: st.stack }
-  | .OP_6            => some { st with stack := [0x06] :: st.stack }
-  | .OP_7            => some { st with stack := [0x07] :: st.stack }
-  | .OP_8            => some { st with stack := [0x08] :: st.stack }
-  | .OP_9            => some { st with stack := [0x09] :: st.stack }
-  | .OP_10           => some { st with stack := [0x0a] :: st.stack }
-  | .OP_11           => some { st with stack := [0x0b] :: st.stack }
-  | .OP_12           => some { st with stack := [0x0c] :: st.stack }
-  | .OP_13           => some { st with stack := [0x0d] :: st.stack }
-  | .OP_14           => some { st with stack := [0x0e] :: st.stack }
-  | .OP_15           => some { st with stack := [0x0f] :: st.stack }
-  | .OP_16           => some { st with stack := [0x10] :: st.stack }
+  | .OP_0            => some { st with stack := [] :: st.stack, opCost := st.opCost + baseInstructionCost }
+  | .OP_1NEGATE      => some { st with stack := [0x81] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_1            => some { st with stack := [0x01] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_2            => some { st with stack := [0x02] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_3            => some { st with stack := [0x03] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_4            => some { st with stack := [0x04] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_5            => some { st with stack := [0x05] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_6            => some { st with stack := [0x06] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_7            => some { st with stack := [0x07] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_8            => some { st with stack := [0x08] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_9            => some { st with stack := [0x09] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_10           => some { st with stack := [0x0a] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_11           => some { st with stack := [0x0b] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_12           => some { st with stack := [0x0c] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_13           => some { st with stack := [0x0d] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_14           => some { st with stack := [0x0e] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_15           => some { st with stack := [0x0f] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
+  | .OP_16           => some { st with stack := [0x10] :: st.stack, opCost := st.opCost + baseInstructionCost + 1 }
   | .OP_PUSHBYTES bs =>
     if bs.length > maxStackItemSize then none
-    else some { st with stack := bs :: st.stack }
+    else some { st with stack := bs :: st.stack, opCost := st.opCost + baseInstructionCost + bs.length }
   | .OP_DUP =>
     match st.stack with
-    | a :: s => some { st with stack := a :: a :: s }
+    | a :: s => some { st with stack := a :: a :: s, opCost := st.opCost + baseInstructionCost + a.length }
     | _      => none
   | .OP_DROP =>
     match st.stack with
-    | _ :: s => some { st with stack := s }
+    | _ :: s => some { st with stack := s, opCost := st.opCost + baseInstructionCost }
     | _      => none
   | .OP_2DROP =>
     match st.stack with
-    | _ :: _ :: s => some { st with stack := s }
+    | _ :: _ :: s => some { st with stack := s, opCost := st.opCost + baseInstructionCost }
     | _           => none
   | .OP_SWAP =>
     match st.stack with
-    | a :: b :: s => some { st with stack := b :: a :: s }
+    | a :: b :: s => some { st with stack := b :: a :: s, opCost := st.opCost + baseInstructionCost }
     | _           => none
   | .OP_OVER =>
     match st.stack with
-    | a :: b :: s => some { st with stack := b :: a :: b :: s }
+    | a :: b :: s => some { st with stack := b :: a :: b :: s, opCost := st.opCost + baseInstructionCost + b.length }
     | _           => none
   | .OP_ROT =>
     match st.stack with
-    | a :: b :: c :: s => some { st with stack := c :: a :: b :: s }
+    | a :: b :: c :: s => some { st with stack := c :: a :: b :: s, opCost := st.opCost + baseInstructionCost }
     | _                => none
   | .OP_NIP =>
     match st.stack with
-    | a :: _ :: s => some { st with stack := a :: s }
+    | a :: _ :: s => some { st with stack := a :: s, opCost := st.opCost + baseInstructionCost }
     | _           => none
   | .OP_TUCK =>
     match st.stack with
-    | a :: b :: s => some { st with stack := a :: b :: a :: s }
+    | a :: b :: s => some { st with stack := a :: b :: a :: s, opCost := st.opCost + baseInstructionCost + a.length }
     | _           => none
   | .OP_PICK =>
     match st.stack with
@@ -789,7 +1162,7 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         if n < 0 then none
         else
           match s[n.toNat]? with
-          | some x => some { st with stack := x :: s }
+          | some x => some { st with stack := x :: s, opCost := st.opCost + baseInstructionCost + x.length }
           | none   => none
       | none => none
     | _ => none
@@ -802,26 +1175,30 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         else
           match s[n.toNat]? with
           | some x =>
-            some { st with stack := x :: (s.take n.toNat ++ s.drop (n.toNat + 1)) }
+            some { st with
+              stack  := x :: (s.take n.toNat ++ s.drop (n.toNat + 1)),
+              opCost := st.opCost + baseInstructionCost + x.length + n.toNat }
           | none => none
       | none => none
     | _ => none
   | .OP_DEPTH =>
-    some { st with stack := encodeInt (st.stack.length : Int) :: st.stack }
+    let res := encodeInt (st.stack.length : Int)
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
   | .OP_TOALTSTACK =>
     match st.stack with
-    | a :: s => some { stack := s, altstack := a :: st.altstack }
+    | a :: s => some { st with stack := s, altstack := a :: st.altstack, opCost := st.opCost + baseInstructionCost }
     | _      => none
   | .OP_FROMALTSTACK =>
     match st.altstack with
-    | a :: alt => some { stack := a :: st.stack, altstack := alt }
+    | a :: alt =>
+      some { st with stack := a :: st.stack, altstack := alt, opCost := st.opCost + baseInstructionCost + a.length }
     | _        => none
   | .OP_CAT =>
     match st.stack with
     | b :: a :: s =>
       let res := a ++ b
       if res.length > maxStackItemSize then none
-      else some { st with stack := res :: s }
+      else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
     | _ => none
   | .OP_SPLIT =>
     match st.stack with
@@ -829,7 +1206,10 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
       match decodeInt posBs with
       | some pos =>
         if pos < 0 || pos.toNat > bs.length then none
-        else some { st with stack := bs.drop pos.toNat :: bs.take pos.toNat :: s }
+        else
+          some { st with
+            stack  := bs.drop pos.toNat :: bs.take pos.toNat :: s,
+            opCost := st.opCost + baseInstructionCost + bs.length }
       | none => none
     | _ => none
   | .OP_NUM2BIN =>
@@ -837,31 +1217,128 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
     | sizeBs :: valBs :: s =>
       match decodeInt sizeBs with
       | some sz =>
-        if sz < 0 then none
+        if sz < 0 || valBs.length > maxStackItemSize then none
         else
           match num2bin valBs sz.toNat with
-          | some out => some { st with stack := out :: s }
+          | some out => some { st with stack := out :: s, opCost := st.opCost + baseInstructionCost + out.length }
           | none     => none
       | none => none
     | _ => none
   | .OP_BIN2NUM =>
     match st.stack with
     | a :: s =>
-      let res := bin2num a
-      if res.length > maxStackItemSize then none
-      else some { st with stack := res :: s }
+      if a.length > maxStackItemSize then none
+      else
+        let res := bin2num a
+        if res.length > maxStackItemSize then none
+        else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
     | _ => none
   | .OP_SIZE =>
     match st.stack with
-    | a :: s => some { st with stack := encodeInt (a.length : Int) :: a :: s }
+    | a :: s =>
+      let res := encodeInt (a.length : Int)
+      some { st with stack := res :: a :: s, opCost := st.opCost + baseInstructionCost + res.length }
     | _      => none
+  | .OP_REVERSEBYTES =>
+    match st.stack with
+    | a :: s =>
+      some { st with stack := a.reverse :: s, opCost := st.opCost + baseInstructionCost + a.length }
+    | _      => none
+  | .OP_INVERT =>
+    match st.stack with
+    | a :: s =>
+      some { st with stack := a.map (· ^^^ 0xff) :: s, opCost := st.opCost + baseInstructionCost + a.length }
+    | _      => none
+  | .OP_AND =>
+    match st.stack with
+    | b :: a :: s =>
+      match zipBytesWith (· &&& ·) a b with
+      | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | none     => none
+    | _ => none
+  | .OP_OR =>
+    match st.stack with
+    | b :: a :: s =>
+      match zipBytesWith (· ||| ·) a b with
+      | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | none     => none
+    | _ => none
+  | .OP_XOR =>
+    match st.stack with
+    | b :: a :: s =>
+      match zipBytesWith (· ^^^ ·) a b with
+      | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | none     => none
+    | _ => none
+  | .OP_LSHIFTNUM =>
+    match st.stack with
+    | bitCountBs :: valBs :: s =>
+      match decodeInt bitCountBs with
+      | some bitCount =>
+        if bitCount < 0 then none
+        else
+          match decodeInt valBs with
+          | some val =>
+            if val == 0 then
+              some { st with stack := [] :: s, opCost := st.opCost + baseInstructionCost }
+            else if bitCount > (maxStackItemSize * 8 : Int) then none
+            else
+              match encodeIntChecked (val * ((2 : Int) ^ bitCount.toNat)) with
+              | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+              | none     => none
+          | none => none
+      | none => none
+    | _ => none
+  | .OP_RSHIFTNUM =>
+    match st.stack with
+    | bitCountBs :: valBs :: s =>
+      match decodeInt bitCountBs with
+      | some bitCount =>
+        if bitCount < 0 then none
+        else
+          match decodeInt valBs with
+          | some val =>
+            if val == 0 then
+              some { st with stack := [] :: s, opCost := st.opCost + baseInstructionCost }
+            else if bitCount > (valBs.length * 8 : Int) then
+              let res := if val < 0 then [0x81] else []
+              some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+            else
+              match encodeIntChecked (Int.fdiv val ((2 : Int) ^ bitCount.toNat)) with
+              | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+              | none     => none
+          | none => none
+      | none => none
+    | _ => none
+  | .OP_LSHIFTBIN =>
+    match st.stack with
+    | bitCountBs :: bin :: s =>
+      match decodeInt bitCountBs with
+      | some bitCount =>
+        if bitCount < 0 then none
+        else
+          let res := binaryShiftLeft bin bitCount.toNat
+          some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | none => none
+    | _ => none
+  | .OP_RSHIFTBIN =>
+    match st.stack with
+    | bitCountBs :: bin :: s =>
+      match decodeInt bitCountBs with
+      | some bitCount =>
+        if bitCount < 0 then none
+        else
+          let res := binaryShiftRight bin bitCount.toNat
+          some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | none => none
+    | _ => none
   | .OP_1ADD =>
     match st.stack with
     | a :: s =>
       match decodeInt a with
       | some x =>
         match encodeIntChecked (x + 1) with
-        | some res => some { st with stack := res :: s }
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
         | none     => none
       | none => none
     | _ => none
@@ -871,7 +1348,7 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
       match decodeInt a with
       | some x =>
         match encodeIntChecked (x - 1) with
-        | some res => some { st with stack := res :: s }
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
         | none     => none
       | none => none
     | _ => none
@@ -881,7 +1358,17 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
       match decodeInt a with
       | some x =>
         match encodeIntChecked (-x) with
-        | some res => some { st with stack := res :: s }
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
+        | none     => none
+      | none => none
+    | _ => none
+  | .OP_ABS =>
+    match st.stack with
+    | a :: s =>
+      match decodeInt a with
+      | some x =>
+        match encodeIntChecked (if x < 0 then -x else x) with
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
         | none     => none
       | none => none
     | _ => none
@@ -891,7 +1378,7 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
       match decodeInt a, decodeInt b with
       | some x, some y =>
         match encodeIntChecked (x + y) with
-        | some res => some { st with stack := res :: s }
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
         | none     => none
       | _, _ => none
     | _ => none
@@ -901,153 +1388,212 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
       match decodeInt a, decodeInt b with
       | some x, some y =>
         match encodeIntChecked (x - y) with
-        | some res => some { st with stack := res :: s }
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
         | none     => none
       | _, _ => none
+    | _ => none
+  | .OP_MUL =>
+    match st.stack with
+    | b :: a :: s =>
+      match decodeInt a, decodeInt b with
+      | some x, some y =>
+        match encodeIntChecked (x * y) with
+        | some res =>
+          some { st with
+            stack  := res :: s,
+            opCost := st.opCost + baseInstructionCost + a.length * b.length + 2 * res.length }
+        | none => none
+      | _, _ => none
+    | _ => none
+  | .OP_DIV =>
+    match st.stack with
+    | b :: a :: s =>
+      match decodeInt a, decodeInt b with
+      | some x, some y =>
+        if y == 0 then none
+        else
+          match encodeIntChecked (Int.tdiv x y) with
+          | some res =>
+            some { st with
+              stack  := res :: s,
+              opCost := st.opCost + baseInstructionCost + a.length * b.length + 2 * res.length }
+          | none => none
+      | _, _ => none
+    | _ => none
+  | .OP_MOD =>
+    match st.stack with
+    | b :: a :: s =>
+      match decodeInt a, decodeInt b with
+      | some x, some y =>
+        if y == 0 then none
+        else
+          match encodeIntChecked (Int.tmod x y) with
+          | some res =>
+            some { st with
+              stack  := res :: s,
+              opCost := st.opCost + baseInstructionCost + a.length * b.length + 2 * res.length }
+          | none => none
+      | _, _ => none
+    | _ => none
+  | .OP_MIN =>
+    match st.stack with
+    | b :: a :: s =>
+      match decodeInt a, decodeInt b with
+      | some x, some y =>
+        match encodeIntChecked (if x < y then x else y) with
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
+        | none     => none
+      | _, _ => none
+    | _ => none
+  | .OP_MAX =>
+    match st.stack with
+    | b :: a :: s =>
+      match decodeInt a, decodeInt b with
+      | some x, some y =>
+        match encodeIntChecked (if x > y then x else y) with
+        | some res => some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + 2 * res.length }
+        | none     => none
+      | _, _ => none
+    | _ => none
+  | .OP_WITHIN =>
+    match st.stack with
+    | c :: b :: a :: s =>
+      match decodeInt a, decodeInt b, decodeInt c with
+      | some x, some lo, some hi =>
+        let res := boolToBytes (decide (lo ≤ x ∧ x < hi))
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+      | _, _, _ => none
     | _ => none
   | .OP_NOT =>
     match st.stack with
     | a :: s =>
       match decodeInt a with
-      | some x => some { st with stack := boolToBytes (x == 0) :: s }
+      | some x =>
+        let res := boolToBytes (x == 0)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | none   => none
     | _ => none
   | .OP_0NOTEQUAL =>
     match st.stack with
     | a :: s =>
       match decodeInt a with
-      | some x => some { st with stack := boolToBytes (x != 0) :: s }
+      | some x =>
+        let res := boolToBytes (x != 0)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | none   => none
     | _ => none
   | .OP_BOOLAND =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (x != 0 && y != 0) :: s }
+      | some x, some y =>
+        let res := boolToBytes (x != 0 && y != 0)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_BOOLOR =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (x != 0 || y != 0) :: s }
+      | some x, some y =>
+        let res := boolToBytes (x != 0 || y != 0)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_EQUAL =>
     match st.stack with
-    | b :: a :: s => some { st with stack := boolToBytes (a == b) :: s }
+    | b :: a :: s =>
+      let res := boolToBytes (a == b)
+      some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
     | _           => none
   | .OP_EQUALVERIFY =>
     match st.stack with
-    | b :: a :: s => if a == b then some { st with stack := s } else none
+    | b :: a :: s =>
+      if a == b then some { st with stack := s, opCost := st.opCost + baseInstructionCost + 1 }
+      else none
     | _           => none
   | .OP_NUMEQUAL =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (x == y) :: s }
+      | some x, some y =>
+        let res := boolToBytes (x == y)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_NUMEQUALVERIFY =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => if x == y then some { st with stack := s } else none
+      | some x, some y =>
+        if x == y then some { st with stack := s, opCost := st.opCost + baseInstructionCost + 1 }
+        else none
       | _, _           => none
     | _ => none
   | .OP_NUMNOTEQUAL =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (x != y) :: s }
+      | some x, some y =>
+        let res := boolToBytes (x != y)
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_LESSTHAN =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (decide (x < y)) :: s }
+      | some x, some y =>
+        let res := boolToBytes (decide (x < y))
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_GREATERTHAN =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (decide (x > y)) :: s }
+      | some x, some y =>
+        let res := boolToBytes (decide (x > y))
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_LESSTHANOREQUAL =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (decide (x ≤ y)) :: s }
+      | some x, some y =>
+        let res := boolToBytes (decide (x ≤ y))
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_GREATERTHANOREQUAL =>
     match st.stack with
     | b :: a :: s =>
       match decodeInt a, decodeInt b with
-      | some x, some y => some { st with stack := boolToBytes (decide (x ≥ y)) :: s }
+      | some x, some y =>
+        let res := boolToBytes (decide (x ≥ y))
+        some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
       | _, _           => none
     | _ => none
   | .OP_VERIFY =>
     match st.stack with
-    | a :: s => if castToBool a then some { st with stack := s } else none
+    | a :: s => if castToBool a then some { st with stack := s, opCost := st.opCost + baseInstructionCost } else none
     | _      => none
   | .OP_INPUTINDEX =>
-    some { st with stack := encodeInt (ctx.activeIdx : Int) :: st.stack }
+    let res := encodeInt (ctx.activeIdx : Int)
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
+  | .OP_TXVERSION =>
+    let res := encodeInt ctx.tx.version
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
   | .OP_TXINPUTCOUNT =>
-    some { st with stack := encodeInt (ctx.tx.inputs.length : Int) :: st.stack }
+    let res := encodeInt (ctx.tx.inputs.length : Int)
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
   | .OP_TXOUTPUTCOUNT =>
-    some { st with stack := encodeInt (ctx.tx.outputs.length : Int) :: st.stack }
-  | .OP_UTXOBYTECODE =>
-    match st.stack with
-    | idxBs :: s =>
-      match decodeInt idxBs with
-      | some n =>
-        if n < 0 then none
-        else
-          match ctx.tx.inputs[n.toNat]? with
-          | some u => some { st with stack := ctx.enc.scriptBytes u.script :: s }
-          | none   => none
-      | none => none
-    | _ => none
-  | .OP_OUTPUTBYTECODE =>
-    match st.stack with
-    | idxBs :: s =>
-      match decodeInt idxBs with
-      | some n =>
-        if n < 0 then none
-        else
-          match ctx.tx.outputs[n.toNat]? with
-          | some o => some { st with stack := ctx.enc.scriptBytes o.script :: s }
-          | none   => none
-      | none => none
-    | _ => none
-  | .OP_UTXOTOKENCATEGORY =>
-    match st.stack with
-    | idxBs :: s =>
-      match decodeInt idxBs with
-      | some n =>
-        if n < 0 then none
-        else
-          match ctx.tx.inputs[n.toNat]? with
-          | some u => some { st with stack := encodeTokenCategory ctx.enc u :: s }
-          | none   => none
-      | none => none
-    | _ => none
-  | .OP_OUTPUTTOKENCATEGORY =>
-    match st.stack with
-    | idxBs :: s =>
-      match decodeInt idxBs with
-      | some n =>
-        if n < 0 then none
-        else
-          match ctx.tx.outputs[n.toNat]? with
-          | some o => some { st with stack := encodeTokenCategory ctx.enc o :: s }
-          | none   => none
-      | none => none
-    | _ => none
+    let res := encodeInt (ctx.tx.outputs.length : Int)
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
+  | .OP_TXLOCKTIME =>
+    let res := encodeInt ctx.tx.locktime
+    some { st with stack := res :: st.stack, opCost := st.opCost + baseInstructionCost + res.length }
   | .OP_UTXOVALUE =>
     match st.stack with
     | idxBs :: s =>
@@ -1056,7 +1602,66 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         if n < 0 then none
         else
           match ctx.tx.inputs[n.toNat]? with
-          | some u => some { st with stack := encodeInt (u.value : Int) :: s }
+          | some u =>
+            let res := encodeInt (u.value : Int)
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_UTXOBYTECODE =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := ctx.enc.scriptBytes u.script
+            if res.length > maxStackItemSize then none
+            else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_OUTPOINTTXHASH =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := u.outpointTxid
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_OUTPOINTINDEX =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := encodeInt (u.outpointVout : Int)
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_INPUTSEQUENCENUMBER =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := encodeInt (u.sequence : Int)
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
           | none   => none
       | none => none
     | _ => none
@@ -1068,8 +1673,54 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         if n < 0 then none
         else
           match ctx.tx.outputs[n.toNat]? with
-          | some o => some { st with stack := encodeInt (o.value : Int) :: s }
+          | some o =>
+            let res := encodeInt (o.value : Int)
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
           | none   => none
+      | none => none
+    | _ => none
+  | .OP_OUTPUTBYTECODE =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.outputs[n.toNat]? with
+          | some o =>
+            let res := ctx.enc.scriptBytes o.script
+            if res.length > maxStackItemSize then none
+            else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_UTXOTOKENCATEGORY =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := encodeTokenCategory ctx.enc u
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_UTXOTOKENCOMMITMENT =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.inputs[n.toNat]? with
+          | some u =>
+            let res := encodeTokenCommitment u
+            if res.length > maxStackItemSize then none
+            else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none => none
       | none => none
     | _ => none
   | .OP_UTXOTOKENAMOUNT =>
@@ -1080,8 +1731,39 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         if n < 0 then none
         else
           match ctx.tx.inputs[n.toNat]? with
-          | some u => some { st with stack := encodeTokenAmount u :: s }
+          | some u =>
+            let res := encodeTokenAmount u
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
           | none   => none
+      | none => none
+    | _ => none
+  | .OP_OUTPUTTOKENCATEGORY =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.outputs[n.toNat]? with
+          | some o =>
+            let res := encodeTokenCategory ctx.enc o
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none   => none
+      | none => none
+    | _ => none
+  | .OP_OUTPUTTOKENCOMMITMENT =>
+    match st.stack with
+    | idxBs :: s =>
+      match decodeInt idxBs with
+      | some n =>
+        if n < 0 then none
+        else
+          match ctx.tx.outputs[n.toNat]? with
+          | some o =>
+            let res := encodeTokenCommitment o
+            if res.length > maxStackItemSize then none
+            else some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
+          | none => none
       | none => none
     | _ => none
   | .OP_OUTPUTTOKENAMOUNT =>
@@ -1092,61 +1774,87 @@ def stepAtomic (ctx : EvalCtx) (op : Op) (st : VmState) : Option VmState :=
         if n < 0 then none
         else
           match ctx.tx.outputs[n.toNat]? with
-          | some o => some { st with stack := encodeTokenAmount o :: s }
+          | some o =>
+            let res := encodeTokenAmount o
+            some { st with stack := res :: s, opCost := st.opCost + baseInstructionCost + res.length }
           | none   => none
       | none => none
     | _ => none
-  -- Control flow opcodes are handled by `execFuel`
-  | .OP_IF | .OP_NOTIF | .OP_ELSE | .OP_ENDIF | .OP_BEGIN | .OP_UNTIL => none
+  -- BCH_2026_05 function definition (`<bodyBytes> <id> OP_DEFINE`) with BCHN body-push opCost
+  | .OP_DEFINE =>
+    match st.stack with
+    | id :: body :: s =>
+      if id.length > maxFunctionIdLength then none
+      else
+        match lookupFn st.fnTable id with
+        | some _ => none
+        | none =>
+          some { st with
+            stack   := s,
+            fnTable := (id, body) :: st.fnTable,
+            opCost  := st.opCost + baseInstructionCost + body.length }
+    | _ => none
+  -- Non-minimal pushes & unsupported opcodes fail when executed in an active branch
+  | .OP_NONMINIMAL_PUSH _ | .OP_UNSUPPORTED _ => none
+  -- Control flow & invocation opcodes are handled by `execFuel`
+  | .OP_INVOKE | .OP_IF | .OP_NOTIF | .OP_ELSE | .OP_ENDIF | .OP_BEGIN | .OP_UNTIL => none
 
 /-! ### Flat-Bytecode Control-Flow Scanners (`splitIf` / `splitLoop`) -/
 
 /--
   Unified BCH_2026_05 control-flow scanner for `OP_IF` / `OP_NOTIF` / `OP_ELSE` / `OP_ENDIF`.
   Tracks a unified nesting stack (`frames : List Bool`, where `true` = nested `IF`/`NOTIF` and
-  `false` = nested `BEGIN`) so mismatched `OP_BEGIN`/`OP_UNTIL` inside taken or untaken branches
-  are rejected identically to Bitcoin Cash consensus, and supports Bitcoin Script's multi-`OP_ELSE`
-  branch-toggle semantics.
+  `false` = nested `BEGIN`), counts top-level `OP_ELSE` toggles (`elseCount`), and tracks max
+  nested control depth in each branch (`thenMax`, `elseMax`) for exact BCHN `opCost` and
+  `maxControlStackDepth` accounting.
 -/
-def splitIfAux (frames : List Bool) (inElse : Bool) (thenAcc elseAcc : List Op) :
-    List Op → Option (List Op × List Op × List Op)
+def splitIfFullAux (frames : List Bool) (inElse : Bool) (elseCount thenMax elseMax : Nat)
+    (thenAcc elseAcc : List Op) :
+    List Op → Option (List Op × List Op × Nat × Nat × Nat × List Op)
   | [] => none
   | op :: rest =>
     match op with
     | .OP_IF | .OP_NOTIF =>
-      if inElse then splitIfAux (true :: frames) true thenAcc (op :: elseAcc) rest
-      else splitIfAux (true :: frames) false (op :: thenAcc) elseAcc rest
+      let d := frames.length + 1
+      if inElse then splitIfFullAux (true :: frames) true elseCount thenMax (max elseMax d) thenAcc (op :: elseAcc) rest
+      else splitIfFullAux (true :: frames) false elseCount (max thenMax d) elseMax (op :: thenAcc) elseAcc rest
     | .OP_BEGIN =>
-      if inElse then splitIfAux (false :: frames) true thenAcc (op :: elseAcc) rest
-      else splitIfAux (false :: frames) false (op :: thenAcc) elseAcc rest
+      let d := frames.length + 1
+      if inElse then splitIfFullAux (false :: frames) true elseCount thenMax (max elseMax d) thenAcc (op :: elseAcc) rest
+      else splitIfFullAux (false :: frames) false elseCount (max thenMax d) elseMax (op :: thenAcc) elseAcc rest
     | .OP_ELSE =>
       match frames with
       | [] =>
-        splitIfAux [] (!inElse) thenAcc elseAcc rest
+        splitIfFullAux [] (!inElse) (elseCount + 1) thenMax elseMax thenAcc elseAcc rest
       | true :: _ =>
-        if inElse then splitIfAux frames true thenAcc (op :: elseAcc) rest
-        else splitIfAux frames false (op :: thenAcc) elseAcc rest
+        if inElse then splitIfFullAux frames true elseCount thenMax elseMax thenAcc (op :: elseAcc) rest
+        else splitIfFullAux frames false elseCount thenMax elseMax (op :: thenAcc) elseAcc rest
       | false :: _ => none
     | .OP_ENDIF =>
       match frames with
       | [] =>
-        some (thenAcc.reverse, elseAcc.reverse, rest)
+        some (thenAcc.reverse, elseAcc.reverse, elseCount, thenMax, elseMax, rest)
       | true :: restFrames =>
-        if inElse then splitIfAux restFrames true thenAcc (op :: elseAcc) rest
-        else splitIfAux restFrames false (op :: thenAcc) elseAcc rest
+        if inElse then splitIfFullAux restFrames true elseCount thenMax elseMax thenAcc (op :: elseAcc) rest
+        else splitIfFullAux restFrames false elseCount thenMax elseMax (op :: thenAcc) elseAcc rest
       | false :: _ => none
     | .OP_UNTIL =>
       match frames with
       | false :: restFrames =>
-        if inElse then splitIfAux restFrames true thenAcc (op :: elseAcc) rest
-        else splitIfAux restFrames false (op :: thenAcc) elseAcc rest
+        if inElse then splitIfFullAux restFrames true elseCount thenMax elseMax thenAcc (op :: elseAcc) rest
+        else splitIfFullAux restFrames false elseCount thenMax elseMax (op :: thenAcc) elseAcc rest
       | _ => none
     | _ =>
-      if inElse then splitIfAux frames true thenAcc (op :: elseAcc) rest
-      else splitIfAux frames false (op :: thenAcc) elseAcc rest
+      if inElse then splitIfFullAux frames true elseCount thenMax elseMax thenAcc (op :: elseAcc) rest
+      else splitIfFullAux frames false elseCount thenMax elseMax (op :: thenAcc) elseAcc rest
+
+def splitIfFull (ops : List Op) : Option (List Op × List Op × Nat × Nat × Nat × List Op) :=
+  splitIfFullAux [] false 0 0 0 [] [] ops
 
 def splitIf (ops : List Op) : Option (List Op × List Op × List Op) :=
-  splitIfAux [] false [] [] ops
+  match splitIfFull ops with
+  | some (thenOps, elseOps, _, _, _, afterOps) => some (thenOps, elseOps, afterOps)
+  | none => none
 
 /--
   Unified BCH_2026_05 control-flow scanner for `OP_BEGIN` / `OP_UNTIL`.
@@ -1181,6 +1889,11 @@ def splitLoopAux (frames : List Bool) (bodyAcc : List Op) :
 def splitLoop (ops : List Op) : Option (List Op × List Op) :=
   splitLoopAux [] [] ops
 
+/-- True iff `op` is a control-flow or call opcode dispatched directly by `execFuel`. -/
+def isSpecialOp : Op → Bool
+  | .OP_IF | .OP_NOTIF | .OP_ELSE | .OP_ENDIF | .OP_BEGIN | .OP_UNTIL | .OP_INVOKE => true
+  | _ => false
+
 /-! ### Executable Fuel-Indexed BCH_2026_05 Evaluator -/
 
 mutual
@@ -1188,41 +1901,94 @@ mutual
     | 0, _, _, _ => none
     | _ + 1, _, [], st => some st
     | fuel + 1, ctx, op :: rest, st =>
-      match op with
-      | .OP_IF =>
-        match st.stack with
-        | [] => none
-        | cond :: s =>
-          match splitIf rest with
+      if isSpecialOp op then
+        match op with
+        | .OP_IF =>
+          match st.stack with
+          | [] => none
+          | cond :: s =>
+            match splitIfFull rest with
+            | none => none
+            | some (thenOps, elseOps, elseCount, thenMax, elseMax, afterOps) =>
+              let taken := castToBool cond
+              let untakenDepth := if taken then elseMax else thenMax
+              if st.controlDepth + 1 + untakenDepth > maxControlStackDepth then none
+              else
+                let branchOps := if taken then thenOps else elseOps
+                let untakenLen := if taken then elseOps.length else thenOps.length
+                let stBranch : VmState := { st with
+                  stack        := s,
+                  opCost       := st.opCost + baseInstructionCost,
+                  controlDepth := st.controlDepth + 1 }
+                match execFuel fuel ctx branchOps stBranch with
+                | none => none
+                | some st' =>
+                  let stAfter : VmState := { st' with
+                    opCost       := st'.opCost + (untakenLen + elseCount + 1) * baseInstructionCost,
+                    controlDepth := st.controlDepth }
+                  execFuel fuel ctx afterOps stAfter
+        | .OP_NOTIF =>
+          match st.stack with
+          | [] => none
+          | cond :: s =>
+            match splitIfFull rest with
+            | none => none
+            | some (thenOps, elseOps, elseCount, thenMax, elseMax, afterOps) =>
+              let taken := !castToBool cond
+              let untakenDepth := if taken then elseMax else thenMax
+              if st.controlDepth + 1 + untakenDepth > maxControlStackDepth then none
+              else
+                let branchOps := if taken then thenOps else elseOps
+                let untakenLen := if taken then elseOps.length else thenOps.length
+                let stBranch : VmState := { st with
+                  stack        := s,
+                  opCost       := st.opCost + baseInstructionCost,
+                  controlDepth := st.controlDepth + 1 }
+                match execFuel fuel ctx branchOps stBranch with
+                | none => none
+                | some st' =>
+                  let stAfter : VmState := { st' with
+                    opCost       := st'.opCost + (untakenLen + elseCount + 1) * baseInstructionCost,
+                    controlDepth := st.controlDepth }
+                  execFuel fuel ctx afterOps stAfter
+        | .OP_BEGIN =>
+          match splitLoop rest with
           | none => none
-          | some (thenOps, elseOps, afterOps) =>
-            let branchOps := if castToBool cond then thenOps else elseOps
-            match execFuel fuel ctx branchOps { st with stack := s } with
-            | none     => none
-            | some st' => execFuel fuel ctx afterOps st'
-      | .OP_NOTIF =>
-        match st.stack with
-        | [] => none
-        | cond :: s =>
-          match splitIf rest with
-          | none => none
-          | some (thenOps, elseOps, afterOps) =>
-            let branchOps := if !castToBool cond then thenOps else elseOps
-            match execFuel fuel ctx branchOps { st with stack := s } with
-            | none     => none
-            | some st' => execFuel fuel ctx afterOps st'
-      | .OP_ELSE | .OP_ENDIF | .OP_UNTIL => none
-      | .OP_BEGIN =>
-        match splitLoop rest with
-        | none => none
-        | some (bodyOps, afterOps) =>
-          match execLoop fuel ctx bodyOps st with
-          | none     => none
-          | some st' => execFuel fuel ctx afterOps st'
-      | _ =>
+          | some (bodyOps, afterOps) =>
+            if st.controlDepth + 1 > maxControlStackDepth then none
+            else
+              let stLoopInit : VmState := { st with
+                opCost       := st.opCost + baseInstructionCost,
+                controlDepth := st.controlDepth + 1 }
+              match execLoop fuel ctx bodyOps stLoopInit with
+              | none     => none
+              | some st' => execFuel fuel ctx afterOps { st' with controlDepth := st.controlDepth }
+        | .OP_INVOKE =>
+          match st.stack with
+          | [] => none
+          | id :: s =>
+            match lookupFn st.fnTable id with
+            | none => none
+            | some bodyBytes =>
+              match decodeScript bodyBytes with
+              | none => none
+              | some bodyOps =>
+                if st.controlDepth + 1 > maxControlStackDepth then none
+                else
+                  let stCall : VmState := { st with
+                    stack        := s,
+                    opCost       := st.opCost + baseInstructionCost,
+                    controlDepth := st.controlDepth + 1 }
+                  match execFuel fuel ctx bodyOps stCall with
+                  | none     => none
+                  | some st' => execFuel fuel ctx rest { st' with controlDepth := st.controlDepth }
+        | _ => none
+      else
         match stepAtomic ctx op st with
-        | none     => none
-        | some st' => execFuel fuel ctx rest st'
+        | none => none
+        | some st' =>
+          if st'.memorySlots > maxMemorySlots then none
+          else execFuel fuel ctx rest st'
 
   def execLoop : Nat → EvalCtx → List Op → VmState → Option VmState
     | 0, _, _, _ => none
@@ -1233,11 +1999,15 @@ mutual
         match st1.stack with
         | [] => none
         | cond :: s =>
+          let stNext : VmState := { st1 with stack := s, opCost := st1.opCost + baseInstructionCost }
           if castToBool cond then
-            some { st1 with stack := s }
+            some stNext
           else
-            execLoop fuel ctx bodyOps { st1 with stack := s }
+            execLoop fuel ctx bodyOps stNext
 end
+
+/-- Alias for `execFuel` for compositional symbolic stepping lemmas. -/
+abbrev execOps := execFuel
 
 /-- BCH `CLEANSTACK` acceptance check: exactly one truthy item remains on the stack. -/
 def acceptsStack (stack : List ByteVec) : Bool :=
@@ -1256,7 +2026,11 @@ def EvalAccepts (enc : TxEncoding) (tx : Tx) (activeIdx : Nat)
     execFuel fuel { enc := enc, tx := tx, activeIdx := activeIdx } ops { stack := initStack } = some st ∧
     acceptsStack st.stack = true
 
-/-! ### Compositional Hoare / Inversion Lemmas (Including Unbounded `OP_BEGIN..OP_UNTIL`) -/
+/-- Predicate characterizing atomic opcodes handled directly by `stepAtomic`. -/
+def isAtomicOp (op : Op) : Prop :=
+  isSpecialOp op = false
+
+/-! ### Compositional Hoare / Inversion Lemmas (Including Unbounded `OP_BEGIN..OP_UNTIL` & `OP_INVOKE`) -/
 
 /--
   **General Unbounded Loop-Invariant Theorem for `OP_BEGIN ... OP_UNTIL`**:
@@ -1272,8 +2046,8 @@ theorem execLoop_invariant
       Inv st →
       execFuel fuel ctx bodyOps st = some st1 →
       st1.stack = cond :: s →
-      if castToBool cond then Exit { st1 with stack := s }
-      else Inv { st1 with stack := s }) :
+      if castToBool cond then Exit { st1 with stack := s, opCost := st1.opCost + baseInstructionCost }
+      else Inv { st1 with stack := s, opCost := st1.opCost + baseInstructionCost }) :
     ∀ fuel st stFinal,
       Inv st →
       execLoop fuel ctx bodyOps st = some stFinal →
@@ -1302,7 +2076,7 @@ theorem execLoop_invariant
           exact hPost
         | false =>
           simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hLoop hPost
-          exact ih { st1 with stack := s } stFinal hPost hLoop
+          exact ih { st1 with stack := s, opCost := st1.opCost + baseInstructionCost } stFinal hPost hLoop
 
 theorem execFuel_nil_inv {fuel : Nat} {ctx : EvalCtx} {st stFinal : VmState}
     (h : execFuel fuel ctx [] st = some stFinal) : st = stFinal := by
@@ -1314,59 +2088,163 @@ theorem execFuel_nil_inv {fuel : Nat} {ctx : EvalCtx} {st stFinal : VmState}
 
 theorem execFuel_atomic_inv {fuel : Nat} {ctx : EvalCtx} {op : Op} {rest : List Op}
     {st stFinal : VmState}
-    (hAtomic : op ≠ .OP_IF ∧ op ≠ .OP_NOTIF ∧ op ≠ .OP_ELSE ∧ op ≠ .OP_ENDIF ∧
-               op ≠ .OP_BEGIN ∧ op ≠ .OP_UNTIL)
+    (hAtomic : isAtomicOp op)
     (h : execFuel fuel ctx (op :: rest) st = some stFinal) :
-    ∃ fuel' st', stepAtomic ctx op st = some st' ∧ execFuel fuel' ctx rest st' = some stFinal := by
+    ∃ fuel' st', stepAtomic ctx op st = some st' ∧ st'.memorySlots ≤ maxMemorySlots ∧
+      execFuel fuel' ctx rest st' = some stFinal := by
   cases fuel with
   | zero => simp [execFuel] at h
   | succ n =>
-    cases op <;> simp only [ne_eq, not_true_eq_false, false_and, and_false] at hAtomic <;> (
-      unfold execFuel at h
-      cases hStep : stepAtomic ctx _ st with
-      | none => simp [hStep] at h
-      | some st' =>
-        simp only [hStep] at h
-        exact ⟨n, st', rfl, h⟩)
+    unfold isAtomicOp at hAtomic
+    unfold execFuel at h
+    simp only [hAtomic, Bool.false_eq_true, ↓reduceIte] at h
+    cases hStep : stepAtomic ctx op st with
+    | none => simp [hStep] at h
+    | some st' =>
+      simp only [hStep] at h
+      split at h
+      · cases h
+      · rename_i hMem
+        exact ⟨n, st', rfl, by omega, h⟩
 
 theorem execFuel_if_inv {fuel : Nat} {ctx : EvalCtx} {rest : List Op} {st stFinal : VmState}
-    {thenOps elseOps afterOps : List Op}
-    (hSplit : splitIf rest = some (thenOps, elseOps, afterOps))
+    {thenOps elseOps afterOps : List Op} {elseCount thenMax elseMax : Nat}
+    (hSplit : splitIfFull rest = some (thenOps, elseOps, elseCount, thenMax, elseMax, afterOps))
     (h : execFuel fuel ctx (.OP_IF :: rest) st = some stFinal) :
     ∃ fuel' cond s st',
       st.stack = cond :: s ∧
-      execFuel fuel' ctx (if castToBool cond then thenOps else elseOps) { st with stack := s } = some st' ∧
-      execFuel fuel' ctx afterOps st' = some stFinal := by
+      st.controlDepth + 1 + (if castToBool cond then elseMax else thenMax) ≤ maxControlStackDepth ∧
+      execFuel fuel' ctx (if castToBool cond then thenOps else elseOps)
+        { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } =
+        some st' ∧
+      execFuel fuel' ctx afterOps
+        { st' with
+          opCost := st'.opCost + ((if castToBool cond then elseOps.length else thenOps.length) + elseCount + 1) * baseInstructionCost,
+          controlDepth := st.controlDepth } =
+        some stFinal := by
   cases fuel with
   | zero => simp [execFuel] at h
   | succ n =>
     unfold execFuel at h
+    simp only [isSpecialOp, ↓reduceIte] at h
     cases hSt : st.stack with
     | nil => simp [hSt] at h
     | cons cond s =>
       simp only [hSt, hSplit] at h
-      cases hBr : execFuel n ctx (if castToBool cond then thenOps else elseOps) { st with stack := s } with
-      | none => simp [hBr] at h
-      | some st' =>
-        simp only [hBr] at h
-        exact ⟨n, cond, s, st', rfl, hBr, h⟩
+      by_cases hDepth : st.controlDepth + 1 + (if castToBool cond = true then elseMax else thenMax) > maxControlStackDepth
+      · simp [hDepth] at h
+      · simp only [hDepth, ↓reduceIte] at h
+        cases hBr : execFuel n ctx (if castToBool cond then thenOps else elseOps)
+            { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } with
+        | none => simp [hBr] at h
+        | some st' =>
+          simp only [hBr] at h
+          exact ⟨n, cond, s, st', rfl, by omega, hBr, h⟩
+
+theorem execFuel_notif_inv {fuel : Nat} {ctx : EvalCtx} {rest : List Op} {st stFinal : VmState}
+    {thenOps elseOps afterOps : List Op} {elseCount thenMax elseMax : Nat}
+    (hSplit : splitIfFull rest = some (thenOps, elseOps, elseCount, thenMax, elseMax, afterOps))
+    (h : execFuel fuel ctx (.OP_NOTIF :: rest) st = some stFinal) :
+    ∃ fuel' cond s st',
+      st.stack = cond :: s ∧
+      st.controlDepth + 1 + (if !castToBool cond then elseMax else thenMax) ≤ maxControlStackDepth ∧
+      execFuel fuel' ctx (if !castToBool cond then thenOps else elseOps)
+        { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } =
+        some st' ∧
+      execFuel fuel' ctx afterOps
+        { st' with
+          opCost := st'.opCost + ((if !castToBool cond then elseOps.length else thenOps.length) + elseCount + 1) * baseInstructionCost,
+          controlDepth := st.controlDepth } =
+        some stFinal := by
+  cases fuel with
+  | zero => simp [execFuel] at h
+  | succ n =>
+    unfold execFuel at h
+    simp only [isSpecialOp, ↓reduceIte] at h
+    cases hSt : st.stack with
+    | nil => simp [hSt] at h
+    | cons cond s =>
+      simp only [hSt, hSplit] at h
+      cases hb : castToBool cond <;> simp only [hb, Bool.not_false, Bool.not_true, ↓reduceIte, Bool.false_eq_true] at h ⊢
+      · by_cases hDepth : st.controlDepth + 1 + elseMax > maxControlStackDepth
+        · simp [hDepth] at h
+        · simp only [hDepth, ↓reduceIte] at h
+          cases hBr : execFuel n ctx thenOps
+              { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } with
+          | none => simp [hBr] at h
+          | some st' =>
+            simp only [hBr] at h
+            exact ⟨n, cond, s, st', rfl, by simp [hb]; omega, by simp [hb, hBr], by simp [hb, h]⟩
+      · by_cases hDepth : st.controlDepth + 1 + thenMax > maxControlStackDepth
+        · simp [hDepth] at h
+        · simp only [hDepth, ↓reduceIte] at h
+          cases hBr : execFuel n ctx elseOps
+              { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } with
+          | none => simp [hBr] at h
+          | some st' =>
+            simp only [hBr] at h
+            exact ⟨n, cond, s, st', rfl, by simp [hb]; omega, by simp [hb, hBr], by simp [hb, h]⟩
 
 theorem execFuel_begin_inv {fuel : Nat} {ctx : EvalCtx} {rest : List Op} {st stFinal : VmState}
     {bodyOps afterOps : List Op}
     (hSplit : splitLoop rest = some (bodyOps, afterOps))
     (h : execFuel fuel ctx (.OP_BEGIN :: rest) st = some stFinal) :
     ∃ fuel' st',
-      execLoop fuel' ctx bodyOps st = some st' ∧
-      execFuel fuel' ctx afterOps st' = some stFinal := by
+      st.controlDepth + 1 ≤ maxControlStackDepth ∧
+      execLoop fuel' ctx bodyOps
+        { st with opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } = some st' ∧
+      execFuel fuel' ctx afterOps { st' with controlDepth := st.controlDepth } = some stFinal := by
   cases fuel with
   | zero => simp [execFuel] at h
   | succ n =>
     unfold execFuel at h
-    simp only [hSplit] at h
-    cases hLp : execLoop n ctx bodyOps st with
-    | none => simp [hLp] at h
-    | some st' =>
-      simp only [hLp] at h
-      exact ⟨n, st', hLp, h⟩
+    simp only [isSpecialOp, ↓reduceIte, hSplit] at h
+    split at h
+    · cases h
+    · rename_i hDepth
+      cases hLp : execLoop n ctx bodyOps
+          { st with opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } with
+      | none => simp [hLp] at h
+      | some st' =>
+        simp only [hLp] at h
+        exact ⟨n, st', by omega, hLp, h⟩
+
+theorem execFuel_invoke_inv {fuel : Nat} {ctx : EvalCtx} {rest : List Op} {st stFinal : VmState}
+    (h : execFuel fuel ctx (.OP_INVOKE :: rest) st = some stFinal) :
+    ∃ fuel' id s bodyBytes bodyOps st',
+      st.stack = id :: s ∧
+      lookupFn st.fnTable id = some bodyBytes ∧
+      decodeScript bodyBytes = some bodyOps ∧
+      st.controlDepth + 1 ≤ maxControlStackDepth ∧
+      execFuel fuel' ctx bodyOps
+        { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } =
+        some st' ∧
+      execFuel fuel' ctx rest { st' with controlDepth := st.controlDepth } = some stFinal := by
+  cases fuel with
+  | zero => simp [execFuel] at h
+  | succ n =>
+    unfold execFuel at h
+    simp only [isSpecialOp, ↓reduceIte] at h
+    cases hSt : st.stack with
+    | nil => simp [hSt] at h
+    | cons id s =>
+      simp only [hSt] at h
+      cases hLk : lookupFn st.fnTable id with
+      | none => simp [hLk] at h
+      | some bodyBytes =>
+        simp only [hLk] at h
+        cases hDec : decodeScript bodyBytes with
+        | none => simp [hDec] at h
+        | some bodyOps =>
+          simp only [hDec] at h
+          split at h
+          · cases h
+          · rename_i hDepth
+            cases hCall : execFuel n ctx bodyOps
+                { st with stack := s, opCost := st.opCost + baseInstructionCost, controlDepth := st.controlDepth + 1 } with
+            | none => simp [hCall] at h
+            | some st' =>
+              simp only [hCall] at h
+              exact ⟨n, id, s, bodyBytes, bodyOps, st', rfl, hLk, hDec, by omega, hCall, h⟩
 
 end CashTokens.VM

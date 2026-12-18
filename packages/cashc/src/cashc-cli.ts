@@ -37,7 +37,10 @@ program
   .option('-s, --size', 'Display the size in bytes of the compiled bytecode.')
   .option('-S, --skip-enforce-function-parameter-types', 'Do not enforce function parameter types.')
   .option('-L, --skip-enforce-locktime-guard', 'Do not inject a tx.time guard when tx.locktime is used.')
-  .option('--export-pure', 'Export context-free pure global functions as executable bytecode in the artifact.')
+  .option(
+    '--export-pure [mode]',
+    'Export context-free pure global functions as executable bytecode in the artifact (used|all).',
+  )
   .option('--pure-library', 'Compile a standalone contract-less .cash library file to a pure-function library artifact.')
   .option('-m, --mast', 'Compile multi-arm contract into a May 2026 CashVM MAST artifact.')
   .option('--ir', 'Compile using the CashIR v2 SSA backend.')
@@ -88,9 +91,22 @@ async function run(): Promise<void> {
     }
   }
 
-  ensure(program.args.length === 1, 'Please provide exactly one source file');
+  const positionalArgs = [...program.args];
+  let exportPureMode: CompilerOptions['exportPureFunctions'];
+  if (opts.exportPure === true || opts.exportPure === 'used' || opts.exportPure === 'all') {
+    exportPureMode = opts.exportPure;
+  } else if (typeof opts.exportPure === 'string') {
+    if (process.argv.some((arg) => arg.startsWith('--export-pure='))) {
+      abort(`Invalid --export-pure mode '${opts.exportPure}' (expected 'used' or 'all')`);
+    }
+    // `--export-pure <source_file>` swallowed the positional file argument
+    positionalArgs.unshift(opts.exportPure);
+    exportPureMode = true;
+  }
 
-  const sourceFile = path.resolve(program.args[0]);
+  ensure(positionalArgs.length === 1, 'Please provide exactly one source file');
+
+  const sourceFile = path.resolve(positionalArgs[0]);
   ensure(fs.existsSync(sourceFile) && fs.statSync(sourceFile).isFile(), 'Please provide a valid source file');
 
   const outputFile = opts.output && opts.output !== '-' && path.resolve(opts.output);
@@ -98,7 +114,7 @@ async function run(): Promise<void> {
   const compilerOptions: CompilerOptions = {
     enforceFunctionParameterTypes: !opts.skipEnforceFunctionParameterTypes,
     enforceLocktimeGuard: !opts.skipEnforceLocktimeGuard,
-    ...(opts.exportPure ? { exportPureFunctions: true } : {}),
+    ...(exportPureMode ? { exportPureFunctions: exportPureMode } : {}),
   };
 
   try {

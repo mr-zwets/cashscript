@@ -81,6 +81,33 @@ export interface OutlinedSubroutineInfo {
   verdict: ProofVerdict;
 }
 
+export type SpliceScope = { kind: 'main' } | { kind: 'define'; idHex: string };
+
+export type OutlineSpliceMeta =
+  | {
+      kind: 'dedup';
+      removedIdHex: string;
+      keptIdHex: string;
+    }
+  | {
+      kind: 'chunk-outline';
+      functionIdHex: string;
+      functionIdNum?: number;
+      bodyScript: Script;
+      defineInsertAt: number;
+      occurrences: Array<{ start: number; end: number }>;
+    };
+
+export interface ScriptSplice {
+  scope: SpliceScope;
+  start: number;
+  deleteCount: number;
+  insertCount: number;
+  beforeOps: Script;
+  afterOps: Script;
+  outlineMeta?: OutlineSpliceMeta;
+}
+
 export interface SuperoptOptions {
   /**
    * When true, newly discovered candidates must be formally proved with `cashproof-ts`
@@ -140,6 +167,7 @@ export interface SuperoptResult {
   opsAfter: number;
   appliedRewrites: AppliedRewrite[];
   outlinedSubroutines: OutlinedSubroutineInfo[];
+  splices: ScriptSplice[];
   verifiedByOracle: number;
   cacheHits: number;
 }

@@ -45,6 +45,7 @@ export default class SymbolTableTraversal extends AstTraversal {
   private symbolTables: SymbolTable[] = [GLOBAL_SYMBOL_TABLE];
   private contractFunctionNames: Map<string, boolean> = new Map<string, boolean>();
   private currentFunction: FunctionDefinitionNode;
+  private currentStructRefOwner?: ContractNode | FunctionDefinitionNode;
   private expectedSymbolType: SymbolType = SymbolType.VARIABLE;
   private insideConsoleStatement: boolean = false;
 
@@ -53,9 +54,58 @@ export default class SymbolTableTraversal extends AstTraversal {
     node.symbolTable = globalFunctionTable;
     this.symbolTables.unshift(globalFunctionTable);
 
+    const structNodesByName = new Map<string, StructDefinitionNode>();
     node.structs.forEach((structNode) => {
-      if (globalFunctionTable.get(structNode.name)) throw new RedefinitionError(structNode, structNode.name);
-      const structType = buildStructType(structNode);
+      if (parseFixedIntWidth(structNode.name) !== undefined) {
+        throw new InvalidStructDefinitionError(
+          structNode,
+          `Struct name '${structNode.name}' is reserved for fixed-width integer struct fields`,
+        );
+      }
+      if (globalFunctionTable.get(structNode.name) || structNodesByName.has(structNode.name)) {
+        throw new RedefinitionError(structNode, structNode.name);
+      }
+      structNodesByName.set(structNode.name, structNode);
+    });
+
+    const resolvedStructs = new Map<string, StructType>();
+    const visitingStructs = new Set<string>();
+    const visitingStack: string[] = [];
+
+    const resolveStruct = (structNode: StructDefinitionNode): StructType => {
+      const existing = resolvedStructs.get(structNode.name);
+      if (existing) return existing;
+
+      visitingStructs.add(structNode.name);
+      visitingStack.push(structNode.name);
+
+      const structType = buildStructType(structNode, (field, targetName) => {
+        const targetNode = structNodesByName.get(targetName);
+        if (!targetNode) {
+          throw new InvalidStructDefinitionError(
+            field,
+            `Unsupported field type '${targetName}' for field '${field.name}' in struct '${structNode.name}'; ` +
+              'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8), nested structs, or a trailing bytes field',
+          );
+        }
+
+        if (visitingStructs.has(targetName)) {
+          const cycleStart = visitingStack.indexOf(targetName);
+          const cycle = [...visitingStack.slice(cycleStart), targetName].join(' -> ');
+          throw new InvalidStructDefinitionError(field, `Circular struct definition detected: ${cycle}`);
+        }
+
+        return resolveStruct(targetNode);
+      });
+
+      visitingStack.pop();
+      visitingStructs.delete(structNode.name);
+      resolvedStructs.set(structNode.name, structType);
+      return structType;
+    };
+
+    node.structs.forEach((structNode) => {
+      const structType = resolveStruct(structNode);
       structNode.structType = structType;
       structNode.symbol = Symbol.struct(structNode, structType);
       globalFunctionTable.set(structNode.symbol);
@@ -63,12 +113,15 @@ export default class SymbolTableTraversal extends AstTraversal {
 
     node.functions.forEach((functionNode) => {
       if (globalFunctionTable.get(functionNode.name)) throw new RedefinitionError(functionNode, functionNode.name);
+      const previousOwner = this.currentStructRefOwner;
+      this.currentStructRefOwner = functionNode;
       functionNode.parameters.forEach((parameter) => {
         parameter.type = this.resolveType(parameter.type, parameter);
       });
       if (functionNode.returnTypes) {
         functionNode.returnTypes = functionNode.returnTypes.map((returnType) => this.resolveType(returnType, functionNode));
       }
+      this.currentStructRefOwner = previousOwner;
       globalFunctionTable.set(Symbol.userFunction(functionNode));
     });
 
@@ -88,10 +141,13 @@ export default class SymbolTableTraversal extends AstTraversal {
   visitContract(node: ContractNode): Node {
     node.symbolTable = new SymbolTable(this.symbolTables[0]);
     this.symbolTables.unshift(node.symbolTable);
+    const previousOwner = this.currentStructRefOwner;
+    this.currentStructRefOwner = node;
 
     node.parameters = this.visitList(node.parameters) as ParameterNode[];
     node.functions = this.visitList(node.functions) as FunctionDefinitionNode[];
 
+    this.currentStructRefOwner = previousOwner;
     this.symbolTables.shift();
     return node;
   }
@@ -111,6 +167,10 @@ export default class SymbolTableTraversal extends AstTraversal {
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
     this.currentFunction = node;
+    const previousOwner = this.currentStructRefOwner;
+    if (node.kind === FunctionKind.GLOBAL) {
+      this.currentStructRefOwner = node;
+    }
 
     if (node.kind === FunctionKind.CONTRACT) {
       if (this.contractFunctionNames.get(node.name)) {
@@ -126,6 +186,7 @@ export default class SymbolTableTraversal extends AstTraversal {
     node.body = this.visit(node.body);
 
     this.symbolTables.shift();
+    this.currentStructRefOwner = previousOwner;
     return node;
   }
 
@@ -277,6 +338,19 @@ export default class SymbolTableTraversal extends AstTraversal {
 
   visitFunctionCall(node: FunctionCallNode): Node {
     const existingSymbol = this.symbolTables[0].get(node.identifier.name);
+    if (!existingSymbol && node.identifier.name.startsWith('unsafe_')) {
+      const structName = node.identifier.name.slice('unsafe_'.length);
+      const structSymbol = structName.length > 0 ? this.symbolTables[0].get(structName) : undefined;
+      if (structSymbol?.symbolType === SymbolType.STRUCT) {
+        node.isUnsafeStructCast = true;
+        node.identifier.symbol = structSymbol;
+        this.addReference(ReferenceKind.READ, node.identifier);
+        this.recordStructReference(structSymbol.name);
+        node.parameters = this.visitList(node.parameters);
+        return node;
+      }
+    }
+
     this.expectedSymbolType = existingSymbol?.symbolType === SymbolType.STRUCT ? SymbolType.STRUCT : SymbolType.FUNCTION;
     node.identifier = this.visit(node.identifier) as IdentifierNode;
     this.expectedSymbolType = SymbolType.VARIABLE;
@@ -343,6 +417,9 @@ export default class SymbolTableTraversal extends AstTraversal {
 
     node.symbol = symbol;
     this.addReference(ReferenceKind.READ, node);
+    if (symbol.symbolType === SymbolType.STRUCT) {
+      this.recordStructReference(symbol.name);
+    }
 
     // Keep track of final use of variables for code generation (excluding console statements and struct type references)
     if (!this.insideConsoleStatement && symbol.symbolType === SymbolType.VARIABLE) {
@@ -370,7 +447,14 @@ export default class SymbolTableTraversal extends AstTraversal {
 
     reference.symbol = symbol;
     this.addReference(ReferenceKind.READ, reference);
+    this.recordStructReference(symbol.name);
     return symbol.type;
+  }
+
+  private recordStructReference(structName: string): void {
+    if (!this.currentStructRefOwner) return;
+    this.currentStructRefOwner.referencedStructs ??= new Set();
+    this.currentStructRefOwner.referencedStructs.add(structName);
   }
 
   private addReference(kind: ReferenceKind, node: IdentifierNode): void {
@@ -425,8 +509,17 @@ function validateModifiers(node: ParameterNode | VariableDefinitionNode, modifie
 }
 
 const RESERVED_STRUCT_FIELD_NAMES = new Set(['length', 'reverse', 'split', 'slice', 'with']);
+const FIXED_INT_TYPE_REGEX = /^int([1-8])$/;
 
-function buildStructType(node: StructDefinitionNode): StructType {
+function parseFixedIntWidth(typeName: string): number | undefined {
+  const match = FIXED_INT_TYPE_REGEX.exec(typeName);
+  return match ? Number(match[1]) : undefined;
+}
+
+function buildStructType(
+  node: StructDefinitionNode,
+  resolveNestedStruct: (field: StructFieldNode, targetName: string) => StructType,
+): StructType {
   if (node.fields.length === 0) {
     throw new InvalidStructDefinitionError(node, `Struct '${node.name}' must define at least one field`);
   }
@@ -447,6 +540,36 @@ function buildStructType(node: StructDefinitionNode): StructType {
         field,
         `Struct field name '${field.name}' in struct '${node.name}' conflicts with built-in member '.${field.name}'`,
       );
+    }
+
+    if (field.type instanceof StructType) {
+      const intWidth = parseFixedIntWidth(field.type.name);
+      if (intWidth !== undefined) {
+        field.type = PrimitiveType.INT;
+        layoutFields.push({ name: field.name, type: PrimitiveType.INT, size: intWidth, offset, intWidth });
+        offset += intWidth;
+        return;
+      }
+
+      const nestedStructType = resolveNestedStruct(field, field.type.name);
+      field.type = nestedStructType;
+
+      if (nestedStructType.hasDynamicTail) {
+        if (index !== node.fields.length - 1) {
+          throw new InvalidStructDefinitionError(
+            field,
+            `Dynamic struct field '${field.name}' of type '${nestedStructType.name}' in struct '${node.name}' may only appear as the final field`,
+          );
+        }
+        hasDynamicTail = true;
+        layoutFields.push({ name: field.name, type: nestedStructType, size: undefined, offset });
+        offset += nestedStructType.fixedSize;
+        return;
+      }
+
+      layoutFields.push({ name: field.name, type: nestedStructType, size: nestedStructType.fixedSize, offset });
+      offset += nestedStructType.fixedSize;
+      return;
     }
 
     const size = getStructFieldSize(node, field, index);
@@ -483,7 +606,7 @@ function getStructFieldSize(structNode: StructDefinitionNode, field: StructField
   throw new InvalidStructDefinitionError(
     field,
     `Unsupported field type '${field.type}' for field '${field.name}' in struct '${structNode.name}'; ` +
-      'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig) or a trailing bytes field',
+      'structs only support fixed-size byte types (byte, bytesN, pubkey, sig, datasig), fixed-width integers (int1..int8), nested structs, or a trailing bytes field',
   );
 }
 

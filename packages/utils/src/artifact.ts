@@ -1,7 +1,7 @@
 export interface CompilerOptions {
   enforceFunctionParameterTypes?: boolean;
   enforceLocktimeGuard?: boolean;
-  exportPureFunctions?: boolean;
+  exportPureFunctions?: boolean | 'used' | 'all';
 }
 
 export interface AbiInput {
@@ -40,6 +40,7 @@ export interface AbiFunction {
 export interface ArtifactStructField {
   name: string;
   type: string;
+  struct?: string;
   size?: number;
   offset: number;
 }

@@ -8,6 +8,7 @@
 // `AllOutputsHonest`) over universal attacker unlocking stacks (`∃ unlock : List ByteVec`)
 // directly from `CashVmKernel.EvalAccepts` with ZERO Z3 trust and ZERO `sorryAx`.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +16,13 @@ import { fileURLToPath } from 'node:url';
 import { compileFile, compileString } from 'cashc';
 import type { Artifact } from '../../src/engine/script/wholeSystem.js';
 import { bytecodeAsmToLeanOps, certifyBytecodeWithLean, generateLiveBytecodeCertLean } from '../../src/lean/bytecodeCert.js';
-import { isLeanAvailable, resolveLeanBin } from '../../src/lean/leanRunner.js';
+import {
+  auditLeanAxioms,
+  compileLeanModules,
+  isLeanAvailable,
+  resolveLeanBin,
+  resolveLeanSourceDir,
+} from '../../src/lean/leanRunner.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROTOCOL_DIR = path.resolve(HERE, '../../examples/vault-protocol');
@@ -71,6 +78,20 @@ describe('Zero-Z3-Trust Lean 4 Bytecode Translator', () => {
     expect(source).toContain('.OP_UNTIL');
     expect(source).toContain('.OP_PUSHBYTES [0x20]');
   });
+
+  it('emits OP_DEFINE and OP_INVOKE verbatim without inlining functions', () => {
+    const ops = bytecodeAsmToLeanOps('7693 OP_0 OP_DEFINE OP_5 OP_0 OP_INVOKE OP_10 OP_NUMEQUAL');
+    expect(ops).toEqual([
+      '.OP_PUSHBYTES [0x76, 0x93]',
+      '.OP_0',
+      '.OP_DEFINE',
+      '.OP_5',
+      '.OP_0',
+      '.OP_INVOKE',
+      '.OP_10',
+      '.OP_NUMEQUAL',
+    ]);
+  });
 });
 
 describe.skipIf(!HAS_LEAN)('Zero-Z3-Trust End-to-End Lean 4.20.0 Bytecode Certification (#509)', () => {
@@ -97,7 +118,7 @@ describe.skipIf(!HAS_LEAN)('Zero-Z3-Trust End-to-End Lean 4.20.0 Bytecode Certif
       expect(report.standardAxiomsOnly).toBe(true);
       expect(report.axiomsOutput).not.toContain('sorryAx');
       expect(report.axiomsOutput).not.toContain('trustCompiler');
-      expect(report.axiomAudits).toHaveLength(7);
+      expect(report.axiomAudits).toHaveLength(10);
 
       for (const expected of [
         'CashTokens.LiveVaultProtocol.LiveVaultProtocol_vault_live_bytecode_sound',
@@ -107,6 +128,9 @@ describe.skipIf(!HAS_LEAN)('Zero-Z3-Trust End-to-End Lean 4.20.0 Bytecode Certif
         'CashTokens.LiveVaultProtocol.LiveVaultProtocol_authority_confinement_from_bytecode_unbounded',
         'CashTokens.LiveVaultProtocol.LiveVaultProtocol_single_use_proof_from_bytecode_unbounded',
         'CashTokens.LiveVaultProtocol.LiveVaultProtocol_all_outputs_honest_from_bytecode_unbounded',
+        'CashTokens.LiveVaultProtocol.LiveVaultProtocol_vault_policy_forever',
+        'CashTokens.LiveVaultProtocol.LiveVaultProtocol_vault_never_leaks_forever',
+        'CashTokens.LiveVaultProtocol.LiveVaultProtocol_vault_minter_cap_never_leaks_forever',
       ]) {
         expect(report.axiomAudits.some((a) => a.theorem === expected)).toBe(true);
       }
@@ -227,6 +251,54 @@ describe.skipIf(!HAS_LEAN)('Zero-Z3-Trust End-to-End Lean 4.20.0 Bytecode Certif
 
       expect(report.status).toBe('REJECTED');
       expect(report.error).toContain('liveMintGuardOps = mintGuardCompiledOps');
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('verifies CashTokensLedger.lean and VmTacticsTest.lean with 0 sorryAx and standard Lean core axioms only', () => {
+    const leanSrcDir = resolveLeanSourceDir('CashVmKernel.lean');
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lean-ledger-tactics-'));
+    try {
+      compileLeanModules(['CashTokensModel', 'CashTokensLedger', 'CashVmKernel', 'VmTactics'], {
+        leanBin: LEAN_BIN,
+        srcDir: leanSrcDir,
+        outDir,
+      });
+
+      const ledgerOut = execFileSync(LEAN_BIN, [path.join(leanSrcDir, 'CashTokensLedger.lean')], {
+        cwd: leanSrcDir,
+        env: { ...process.env, LEAN_PATH: outDir },
+        encoding: 'utf8',
+      });
+      const ledgerAudit = auditLeanAxioms(ledgerOut, [
+        'CashTokens.Ledger.ledger_step_preserves_policy',
+        'CashTokens.Ledger.invariant_forever',
+        'CashTokens.Ledger.never_leaks_forever',
+        'CashTokens.Ledger.no_unauthorized_holder_forever',
+      ]);
+      expect(ledgerAudit.sorryFree).toBe(true);
+      expect(ledgerAudit.standardAxiomsOnly).toBe(true);
+      expect(ledgerAudit.missingTheorems).toEqual([]);
+      expect(ledgerAudit.disallowedAxioms).toEqual([]);
+
+      const tacticsOut = execFileSync(LEAN_BIN, [path.join(leanSrcDir, 'VmTacticsTest.lean')], {
+        cwd: leanSrcDir,
+        env: { ...process.env, LEAN_PATH: outDir },
+        encoding: 'utf8',
+      });
+      const tacticsAudit = auditLeanAxioms(tacticsOut, [
+        'CashTokens.VM.TacticsTest.define_invoke_authority_subroutine_sound',
+        'CashTokens.VM.TacticsTest.mul_div_fee_floor_covenant_sound',
+        'CashTokens.VM.TacticsTest.output_value_floor_loop_sound',
+        'CashTokens.VM.TacticsTest.nonvacuity_define_invoke_authority_subroutine',
+        'CashTokens.VM.TacticsTest.nonvacuity_mul_div_fee_floor_covenant',
+        'CashTokens.VM.TacticsTest.nonvacuity_output_value_floor_loop',
+      ]);
+      expect(tacticsAudit.sorryFree).toBe(true);
+      expect(tacticsAudit.standardAxiomsOnly).toBe(true);
+      expect(tacticsAudit.missingTheorems).toEqual([]);
+      expect(tacticsAudit.disallowedAxioms).toEqual([]);
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }

@@ -1,10 +1,11 @@
 import { binToHex, flattenBinArray, padMinimallyEncodedVmNumber } from '@bitauth/libauth';
-import { BytesType, decodeInt, encodeInt, PrimitiveType } from '@cashscript/utils';
+import { BytesType, decodeInt, encodeInt, PrimitiveType, TupleType } from '@cashscript/utils';
 import { GlobalFunction } from '../ast/Globals.js';
 import { BinaryOperator, NullaryOperator, UnaryOperator } from '../ast/Operator.js';
 import { compileCast } from '../generation/utils.js';
 import {
   computeUseCounts,
+  constByteSize,
   ConstValue,
   encodeConstValue,
   estimateReemitCost,
@@ -56,8 +57,12 @@ export function optimizeIRFunction(fn: IRFunction): IRFunction {
   // Pass 2: Global Value Numbering / Pure CSE across the SSA DAG (LCSSA-safe)
   runPureCSE(fn);
 
-  // Pass 3: Second fold pass in case CSE exposed simplifications
+  // Pass 2.5: Split-Chain Fusion (fuse multiple constant-offset splits/slices on the same base)
+  fuseSplitChains(fn);
+
+  // Pass 3: Second fold + CSE pass in case CSE or split-chain fusion exposed simplifications
   foldConstantsAndSimplifications(fn);
+  runPureCSE(fn);
 
   // Pass 4: Dead-phi, dead-code & redundant KeepAlive elimination
   eliminateDeadCode(fn);
@@ -232,8 +237,12 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
           const encoded = encodeInt(c.value);
           if (encoded.byteLength <= node.to.bound) {
             const padded = padMinimallyEncodedVmNumber(encoded, node.to.bound);
-            replaceWithConst(id, node, { kind: 'bytes', value: padded });
-            continue;
+            const foldedBytes = constByteSize({ kind: 'bytes', value: padded });
+            const runtimeBytes = constByteSize(c) + constByteSize({ kind: 'int', value: BigInt(node.to.bound) }) + 1;
+            if (foldedBytes <= runtimeBytes) {
+              replaceWithConst(id, node, { kind: 'bytes', value: padded });
+              continue;
+            }
           }
         }
         if (node.from instanceof BytesType && node.to === PrimitiveType.INT && c.kind === 'bytes') {
@@ -412,8 +421,12 @@ function foldConstantsAndSimplifications(fn: IRFunction): void {
           const targetLen = Number(lenC.value);
           if (encoded.byteLength <= targetLen) {
             const padded = padMinimallyEncodedVmNumber(encoded, targetLen);
-            replaceWithConst(id, node, { kind: 'bytes', value: padded });
-            continue;
+            const foldedBytes = constByteSize({ kind: 'bytes', value: padded });
+            const runtimeBytes = constByteSize(valC) + constByteSize(lenC) + 1;
+            if (foldedBytes <= runtimeBytes) {
+              replaceWithConst(id, node, { kind: 'bytes', value: padded });
+              continue;
+            }
           }
         }
       }
@@ -680,6 +693,676 @@ function canonicalNodeKey(node: IRNode): string | undefined {
     case 'LockingBytecode':
       return `L:${node.className}:${node.arg ?? (node.chunks ?? []).join(',')}`;
   }
+}
+
+interface SliceInfo {
+  base: ValueId;
+  start: number;
+  end: number | null;
+  minReq: number;
+  isSlice: boolean;
+}
+
+interface SpanSlot {
+  id: ValueId;
+  start: number;
+  end: number | null;
+}
+
+interface SpanTarget {
+  key: string;
+  start: number;
+  end: number | null;
+  ids: ValueId[];
+}
+
+function spanKey(start: number, end: number | null): string {
+  return `${start}:${end ?? 'end'}`;
+}
+
+function spanContains(outer: SpanSlot, start: number, end: number | null): boolean {
+  if (outer.start > start) return false;
+  if (outer.end === null) return true;
+  return end !== null && end <= outer.end;
+}
+
+function isTighterSpan(cand: SpanSlot, current: SpanSlot): boolean {
+  if (cand.start !== current.start) return cand.start > current.start;
+  if (cand.end === null) return false;
+  if (current.end === null) return true;
+  return cand.end < current.end;
+}
+
+/**
+ * Split-Chain Fusion (SSA rewrite pass):
+ * Fuses multiple constant-offset `Split` / `Slice` operations on the same base value
+ * (such as struct field reads `s.a`, `s.b`, `s.c` and `.with(...)` prefix/suffix slices)
+ * into a single minimal sequential `OP_SPLIT` chain (or hierarchical tree when a spanning
+ * prefix like `s[0..9]` is also directly observed).
+ *
+ * Strictly preserves exact failure equivalence:
+ * - Only rewrites slices whose runtime length trap equals their span boundary
+ *   (`minReq === (end ?? start)`), never weakening a stronger length check.
+ * - Only fuses splits unconditionally evaluated within the same basic block or
+ *   strictly dominated by an enclosing unconditional split.
+ */
+function fuseSplitChains(fn: IRFunction): void {
+  const sliceMap = computeSliceInfos(fn);
+  const observed = collectObservedSliceIds(fn, sliceMap);
+
+  // Cache existing constant ints, splits, and split-parts so we reuse existing nodes when possible
+  const constIntCache = new Map<number, ValueId>();
+  const splitCache = new Map<string, ValueId>();
+  const partCache = new Map<string, ValueId>();
+
+  for (const [id, node] of fn.values) {
+    if (
+      node.kind === 'Const' &&
+      node.value.kind === 'int' &&
+      node.value.value >= 0n &&
+      node.value.value <= BigInt(MAX_STACK_ITEM_SIZE)
+    ) {
+      constIntCache.set(Number(node.value.value), id);
+    } else if (node.kind === 'Split') {
+      const c = getConst(fn, node.index);
+      if (c?.kind === 'int' && c.value > 0n && c.value <= BigInt(MAX_STACK_ITEM_SIZE)) {
+        splitCache.set(`${node.input}:${Number(c.value)}`, id);
+      }
+    } else if (node.kind === 'SplitPart') {
+      partCache.set(`${node.split}:${node.part}`, id);
+    }
+  }
+
+  const getOrCreateConstInt = (val: number, loc?: IRNode['location']): ValueId => {
+    const cached = constIntCache.get(val);
+    if (cached !== undefined) return cached;
+    const id = fn.nextValueId;
+    fn.nextValueId += 1;
+    fn.values.set(id, {
+      id,
+      kind: 'Const',
+      type: PrimitiveType.INT,
+      value: { kind: 'int', value: BigInt(val) },
+      location: loc,
+    });
+    constIntCache.set(val, id);
+    return id;
+  };
+
+  const splitAt = (
+    inputId: ValueId,
+    delta: number,
+    loc: IRNode['location'] | undefined,
+    localRemap: Map<ValueId, ValueId>,
+  ): { part0Id: ValueId; part1Id: ValueId } => {
+    const sKey = `${inputId}:${delta}`;
+    let splitId = splitCache.get(sKey);
+    if (splitId === undefined) {
+      const idxId = getOrCreateConstInt(delta, loc);
+      splitId = fn.nextValueId;
+      fn.nextValueId += 1;
+      fn.values.set(splitId, {
+        id: splitId,
+        kind: 'Split',
+        type: new TupleType([new BytesType(delta), new BytesType()]),
+        input: inputId,
+        index: idxId,
+        location: loc,
+      });
+      splitCache.set(sKey, splitId);
+    }
+
+    const p0Key = `${splitId}:0`;
+    let part0Id = partCache.get(p0Key);
+    if (part0Id === undefined || localRemap.has(part0Id)) {
+      part0Id = fn.nextValueId;
+      fn.nextValueId += 1;
+      fn.values.set(part0Id, {
+        id: part0Id,
+        kind: 'SplitPart',
+        type: new BytesType(delta),
+        split: splitId,
+        part: 0,
+        location: loc,
+      });
+      partCache.set(p0Key, part0Id);
+    }
+
+    const p1Key = `${splitId}:1`;
+    let part1Id = partCache.get(p1Key);
+    if (part1Id === undefined || localRemap.has(part1Id)) {
+      part1Id = fn.nextValueId;
+      fn.nextValueId += 1;
+      fn.values.set(part1Id, {
+        id: part1Id,
+        kind: 'SplitPart',
+        type: new BytesType(),
+        split: splitId,
+        part: 1,
+        location: loc,
+      });
+      partCache.set(p1Key, part1Id);
+    }
+
+    return { part0Id, part1Id };
+  };
+
+  const recordRemap = (oldId: ValueId, newId: ValueId, localRemap: Map<ValueId, ValueId>): void => {
+    if (oldId === newId || localRemap.has(oldId)) return;
+    if (exprReferencesAny(fn.values, newId, new Set([oldId]))) return;
+    // Preserve debug name metadata if the newly created SplitPart is anonymous
+    const oldNode = fn.values.get(oldId);
+    const newNode = fn.values.get(newId);
+    if (oldNode && newNode && !newNode.name && oldNode.name) {
+      newNode.name = oldNode.name;
+    }
+    localRemap.set(oldId, newId);
+  };
+
+  const recordSpan = (avail: Map<string, SpanSlot>, start: number, end: number | null, id: ValueId): void => {
+    const key = spanKey(start, end);
+    if (!avail.has(key)) {
+      avail.set(key, { id, start, end });
+    }
+  };
+
+  const findTightestEnclosing = (avail: Map<string, SpanSlot>, start: number, end: number | null): SpanSlot | undefined => {
+    let best: SpanSlot | undefined;
+    for (const slot of avail.values()) {
+      if (!spanContains(slot, start, end)) continue;
+      if (!best || isTighterSpan(slot, best)) {
+        best = slot;
+      }
+    }
+    return best;
+  };
+
+  const fuseTargetsInAvail = (
+    targets: SpanTarget[],
+    avail: Map<string, SpanSlot>,
+    loc: IRNode['location'] | undefined,
+    localRemap: Map<ValueId, ValueId>,
+  ): void => {
+    const unsatisfied: SpanTarget[] = [];
+    for (const t of targets) {
+      const existing = avail.get(t.key);
+      if (existing) {
+        for (const tid of t.ids) recordRemap(tid, existing.id, localRemap);
+      } else {
+        unsatisfied.push(t);
+      }
+    }
+    if (unsatisfied.length === 0) return;
+
+    // Group remaining targets by their tightest enclosing available span
+    const byEnclosing = new Map<string, { enc: SpanSlot; items: SpanTarget[] }>();
+    for (const t of unsatisfied) {
+      const enc = findTightestEnclosing(avail, t.start, t.end);
+      if (!enc) continue;
+      const eKey = spanKey(enc.start, enc.end);
+      let group = byEnclosing.get(eKey);
+      if (!group) {
+        group = { enc, items: [] };
+        byEnclosing.set(eKey, group);
+      }
+      group.items.push(t);
+    }
+
+    for (const { enc, items } of byEnclosing.values()) {
+      // Never rewrite a standalone single slice from the root [0, end] base
+      if (items.length === 1 && enc.start === 0 && enc.end === null) {
+        // Still CSE duplicate identical slice nodes if multiple ValueIds share the same span
+        const only = items[0];
+        if (only.ids.length >= 2) {
+          const canonical = only.ids[0];
+          for (let k = 1; k < only.ids.length; k += 1) {
+            recordRemap(only.ids[k], canonical, localRemap);
+          }
+        }
+        continue;
+      }
+
+      // Single slice inside a strictly tighter dominating span (reuses the shorter tail/prefix!)
+      if (items.length === 1) {
+        const t = items[0];
+        if (t.end === null) {
+          const delta = t.start - enc.start;
+          if (delta <= 0) continue;
+          const { part0Id, part1Id } = splitAt(enc.id, delta, loc, localRemap);
+          recordSpan(avail, enc.start, t.start, part0Id);
+          recordSpan(avail, t.start, null, part1Id);
+          for (const tid of t.ids) recordRemap(tid, part1Id, localRemap);
+        } else if (t.start === enc.start) {
+          const delta = t.end - enc.start;
+          if (delta <= 0) continue;
+          const { part0Id, part1Id } = splitAt(enc.id, delta, loc, localRemap);
+          recordSpan(avail, enc.start, t.end, part0Id);
+          recordSpan(avail, t.end, enc.end, part1Id);
+          for (const tid of t.ids) recordRemap(tid, part0Id, localRemap);
+        } else if (enc.end !== null && t.end === enc.end) {
+          const delta = t.start - enc.start;
+          if (delta <= 0) continue;
+          const { part0Id, part1Id } = splitAt(enc.id, delta, loc, localRemap);
+          recordSpan(avail, enc.start, t.start, part0Id);
+          recordSpan(avail, t.start, enc.end, part1Id);
+          for (const tid of t.ids) recordRemap(tid, part1Id, localRemap);
+        } else {
+          const dEnd = t.end - enc.start;
+          const dStart = t.start - enc.start;
+          if (dEnd <= 0 || dStart <= 0 || dStart >= dEnd) continue;
+          const { part0Id: prefId, part1Id: restId } = splitAt(enc.id, dEnd, loc, localRemap);
+          recordSpan(avail, enc.start, t.end, prefId);
+          recordSpan(avail, t.end, enc.end, restId);
+          const { part0Id: skipId, part1Id: midId } = splitAt(prefId, dStart, loc, localRemap);
+          recordSpan(avail, enc.start, t.start, skipId);
+          recordSpan(avail, t.start, t.end, midId);
+          for (const tid of t.ids) recordRemap(tid, midId, localRemap);
+        }
+        continue;
+      }
+
+      // Collect boundary offsets strictly inside (enc.start, enc.end)
+      const cutSet = new Set<number>();
+      const encLimit = enc.end ?? Number.POSITIVE_INFINITY;
+      for (const t of items) {
+        if (t.start > enc.start && t.start < encLimit) cutSet.add(t.start);
+        if (t.end !== null && t.end > enc.start && t.end < encLimit) cutSet.add(t.end);
+      }
+
+      // Keep only clean cuts not strictly crossed by any target in `items`
+      const cleanCuts = [...cutSet]
+        .filter((c) => !items.some((t) => t.start < c && c < (t.end ?? Number.POSITIVE_INFINITY)))
+        .sort((a, b) => a - b);
+
+      if (cleanCuts.length === 0) continue;
+
+      let curId = enc.id;
+      let curStart = enc.start;
+      for (const c of cleanCuts) {
+        const delta = c - curStart;
+        if (delta <= 0) continue;
+        const { part0Id, part1Id } = splitAt(curId, delta, loc, localRemap);
+        recordSpan(avail, curStart, c, part0Id);
+        recordSpan(avail, c, enc.end, part1Id);
+        curId = part1Id;
+        curStart = c;
+      }
+
+      // Recurse to satisfy both the newly created intervals and any nested sub-intervals
+      fuseTargetsInAvail(items, avail, loc, localRemap);
+    }
+  };
+
+  // Copy-on-write scoped expression rewriter: clones modified DAG ancestors so non-dominated
+  // blocks sharing CSE'd ValueIds are NEVER mutated (prevents leaking longer minReq traps!).
+  const rewriteExprScoped = (
+    rootId: ValueId,
+    localRemap: Map<ValueId, ValueId>,
+    cloneMemo: Map<ValueId, ValueId>,
+  ): ValueId => {
+    const direct = localRemap.get(rootId);
+    if (direct !== undefined) return direct;
+    const cached = cloneMemo.get(rootId);
+    if (cached !== undefined) return cached;
+    const node = fn.values.get(rootId);
+    if (!node) return rootId;
+    const ops = getNodeOperands(node);
+    if (ops.length === 0) return rootId;
+
+    let changed = false;
+    const mappedOps = ops.map((op) => {
+      const m = rewriteExprScoped(op, localRemap, cloneMemo);
+      if (m !== op) changed = true;
+      return m;
+    });
+    if (!changed) {
+      cloneMemo.set(rootId, rootId);
+      return rootId;
+    }
+
+    const newId = fn.nextValueId;
+    fn.nextValueId += 1;
+    let idx = 0;
+    const clonedNode = replaceNodeOperands(node, () => mappedOps[idx++]);
+    fn.values.set(newId, { ...clonedNode, id: newId });
+    const oldInfo = sliceMap.get(rootId);
+    if (oldInfo) sliceMap.set(newId, oldInfo);
+    if (observed.has(rootId)) observed.add(newId);
+    cloneMemo.set(rootId, newId);
+    return newId;
+  };
+
+  const rewriteStmtListScoped = (
+    stmts: IRStatement[],
+    startIdx: number,
+    localRemap: Map<ValueId, ValueId>,
+    cloneMemo: Map<ValueId, ValueId>,
+  ): void => {
+    const rw = (id: ValueId): ValueId => rewriteExprScoped(id, localRemap, cloneMemo);
+    for (let i = startIdx; i < stmts.length; i += 1) {
+      const stmt = stmts[i];
+      switch (stmt.kind) {
+        case 'Require':
+          stmt.condition = rw(stmt.condition);
+          break;
+        case 'TimeCheck':
+          stmt.value = rw(stmt.value);
+          break;
+        case 'ParamSizeCheck':
+          stmt.param = rw(stmt.param);
+          break;
+        case 'KeepAlive':
+          stmt.value = rw(stmt.value);
+          break;
+        case 'Log':
+          for (const arg of stmt.args) {
+            if (arg.kind === 'value') arg.value = rw(arg.value);
+          }
+          break;
+        case 'UserCallStmt':
+          stmt.args = stmt.args.map(rw);
+          break;
+        case 'Return':
+          stmt.values = stmt.values.map(rw);
+          break;
+        case 'Branch':
+          stmt.condition = rw(stmt.condition);
+          rewriteStmtListScoped(stmt.thenBlock.statements, 0, localRemap, cloneMemo);
+          if (stmt.elseBlock) rewriteStmtListScoped(stmt.elseBlock.statements, 0, localRemap, cloneMemo);
+          for (const phi of stmt.phis) {
+            phi.thenVal = rw(phi.thenVal);
+            phi.elseVal = rw(phi.elseVal);
+          }
+          break;
+        case 'Loop':
+          stmt.hoisted = stmt.hoisted.map(rw);
+          stmt.condition = rw(stmt.condition);
+          rewriteStmtListScoped(stmt.body.statements, 0, localRemap, cloneMemo);
+          for (const phi of stmt.phis) {
+            phi.initVal = rw(phi.initVal);
+            phi.nextVal = rw(phi.nextVal);
+          }
+          break;
+      }
+    }
+  };
+
+  const collectExprInto = (id: ValueId, target: Set<ValueId>): void => {
+    if (target.has(id)) return;
+    target.add(id);
+    const node = fn.values.get(id);
+    if (!node) return;
+    for (const opId of getNodeOperands(node)) collectExprInto(opId, target);
+  };
+
+  const collectStmtUncondPreControl = (stmt: IRStatement, out: Set<ValueId>): void => {
+    switch (stmt.kind) {
+      case 'Require':
+        collectExprInto(stmt.condition, out);
+        break;
+      case 'TimeCheck':
+        collectExprInto(stmt.value, out);
+        break;
+      case 'KeepAlive':
+        collectExprInto(stmt.value, out);
+        break;
+      case 'Log':
+        for (const arg of stmt.args) {
+          if (arg.kind === 'value') collectExprInto(arg.value, out);
+        }
+        break;
+      case 'UserCallStmt':
+        for (const a of stmt.args) collectExprInto(a, out);
+        break;
+      case 'Return':
+        for (const v of stmt.values) collectExprInto(v, out);
+        break;
+      case 'Branch':
+        collectExprInto(stmt.condition, out);
+        break;
+      case 'Loop':
+        for (const h of stmt.hoisted) collectExprInto(h, out);
+        for (const p of stmt.phis) collectExprInto(p.initVal, out);
+        if (stmt.loopKind === 'while') collectExprInto(stmt.condition, out);
+        break;
+      case 'ParamSizeCheck':
+        break;
+    }
+  };
+
+  const cloneDomSpans = (src: Map<ValueId, Map<string, SpanSlot>>): Map<ValueId, Map<string, SpanSlot>> => {
+    const copy = new Map<ValueId, Map<string, SpanSlot>>();
+    for (const [base, map] of src) {
+      copy.set(base, new Map(map));
+    }
+    return copy;
+  };
+
+  const processBlock = (
+    block: IRBlock,
+    parentDom: Map<ValueId, Map<string, SpanSlot>>,
+    rewriteExitVals?: (localRemap: Map<ValueId, ValueId>, cloneMemo: Map<ValueId, ValueId>) => void,
+  ): void => {
+    const dom = cloneDomSpans(parentDom);
+    const stmts = block.statements;
+
+    // Process straight-line segments separated by Branch/Loop barriers so child blocks only
+    // see spans from statements that strictly precede them in execution order!
+    let segStart = 0;
+    while (segStart <= stmts.length) {
+      let barrierIdx = segStart;
+      while (barrierIdx < stmts.length && stmts[barrierIdx].kind !== 'Branch' && stmts[barrierIdx].kind !== 'Loop') {
+        barrierIdx += 1;
+      }
+
+      // Collect unconditional slice refs from `stmts[segStart .. barrierIdx]` (including Branch.condition / Loop.init)
+      const segUncond = new Set<ValueId>();
+      for (let i = segStart; i < barrierIdx; i += 1) {
+        collectStmtUncondPreControl(stmts[i], segUncond);
+      }
+      if (barrierIdx < stmts.length) {
+        collectStmtUncondPreControl(stmts[barrierIdx], segUncond);
+      }
+
+      if (segUncond.size > 0) {
+        const localRemap = new Map<ValueId, ValueId>();
+        const byBase = new Map<ValueId, Map<string, SpanTarget>>();
+        for (const id of segUncond) {
+          if (!observed.has(id)) continue;
+          const info = sliceMap.get(id);
+          if (!info || !info.isSlice) continue;
+          const expectedReq = info.end ?? info.start;
+          if (info.minReq !== expectedReq) continue;
+
+          let spanMap = byBase.get(info.base);
+          if (!spanMap) {
+            spanMap = new Map<string, SpanTarget>();
+            byBase.set(info.base, spanMap);
+          }
+          const key = spanKey(info.start, info.end);
+          let entry = spanMap.get(key);
+          if (!entry) {
+            entry = { key, start: info.start, end: info.end, ids: [] };
+            spanMap.set(key, entry);
+          }
+          entry.ids.push(id);
+        }
+
+        for (const [base, spanMap] of byBase) {
+          let avail = dom.get(base);
+          if (!avail) {
+            avail = new Map<string, SpanSlot>();
+            avail.set(spanKey(0, null), { id: base, start: 0, end: null });
+            dom.set(base, avail);
+          }
+
+          const targets = [...spanMap.values()];
+          const baseLoc = fn.values.get(base)?.location;
+          fuseTargetsInAvail(targets, avail, baseLoc, localRemap);
+
+          // Record any single standalone exact-trap split on `base` into `dom` so dominated blocks/segments can chain off it!
+          if (targets.length === 1 && avail.size === 1) {
+            const only = targets[0];
+            const origNode = fn.values.get(only.ids[0]);
+            if (origNode?.kind === 'SplitPart') {
+              const splitNode = fn.values.get(origNode.split);
+              if (splitNode?.kind === 'Split' && splitNode.input === base) {
+                const idxC = getConst(fn, splitNode.index);
+                if (idxC?.kind === 'int' && idxC.value > 0n && idxC.value <= BigInt(MAX_STACK_ITEM_SIZE)) {
+                  const k = Number(idxC.value);
+                  const { part0Id, part1Id } = splitAt(base, k, baseLoc, localRemap);
+                  recordSpan(avail, 0, k, part0Id);
+                  recordSpan(avail, k, null, part1Id);
+                }
+              }
+            }
+          }
+        }
+
+        if (localRemap.size > 0) {
+          const cloneMemo = new Map<ValueId, ValueId>();
+          rewriteStmtListScoped(stmts, segStart, localRemap, cloneMemo);
+          if (rewriteExitVals) rewriteExitVals(localRemap, cloneMemo);
+        }
+      }
+
+      if (barrierIdx >= stmts.length) break;
+
+      // Recurse into Branch / Loop children using `dom` containing ONLY strictly preceding spans!
+      const barrier = stmts[barrierIdx];
+      if (barrier.kind === 'Branch') {
+        processBlock(barrier.thenBlock, dom, (localRemap, cloneMemo) => {
+          for (const phi of barrier.phis) {
+            phi.thenVal = rewriteExprScoped(phi.thenVal, localRemap, cloneMemo);
+          }
+        });
+        if (barrier.elseBlock) {
+          processBlock(barrier.elseBlock, dom, (localRemap, cloneMemo) => {
+            for (const phi of barrier.phis) {
+              phi.elseVal = rewriteExprScoped(phi.elseVal, localRemap, cloneMemo);
+            }
+          });
+        }
+      } else if (barrier.kind === 'Loop') {
+        processBlock(barrier.body, dom, (localRemap, cloneMemo) => {
+          for (const phi of barrier.phis) {
+            phi.nextVal = rewriteExprScoped(phi.nextVal, localRemap, cloneMemo);
+          }
+          if (barrier.loopKind === 'doWhile') {
+            barrier.condition = rewriteExprScoped(barrier.condition, localRemap, cloneMemo);
+          }
+        });
+      }
+
+      segStart = barrierIdx + 1;
+    }
+  };
+
+  processBlock(fn.body, new Map());
+}
+
+function computeSliceInfos(fn: IRFunction): Map<ValueId, SliceInfo> {
+  const sliceMap = new Map<ValueId, SliceInfo>();
+  const ids = [...fn.values.keys()].sort((a, b) => a - b);
+
+  for (const id of ids) {
+    sliceMap.set(id, { base: id, start: 0, end: null, minReq: 0, isSlice: false });
+    const node = fn.values.get(id);
+    if (!node || node.kind !== 'SplitPart') continue;
+    const splitNode = fn.values.get(node.split);
+    if (!splitNode || splitNode.kind !== 'Split') continue;
+    const idxC = getConst(fn, splitNode.index);
+    if (!idxC || idxC.kind !== 'int' || idxC.value <= 0n || idxC.value > BigInt(MAX_STACK_ITEM_SIZE)) continue;
+    const k = Number(idxC.value);
+    const parent = sliceMap.get(splitNode.input);
+    if (!parent) continue;
+    if (parent.end !== null && parent.start + k > parent.end) continue;
+
+    const minReq = Math.max(parent.minReq, parent.start + k);
+    if (node.part === 0) {
+      sliceMap.set(id, { base: parent.base, start: parent.start, end: parent.start + k, minReq, isSlice: true });
+    } else {
+      // Ignore empty slices (e.g. `s.slice(4, 4)` where start === end) so split-chain never emits `OP_0 OP_SPLIT`
+      if (parent.end !== null && parent.start + k >= parent.end) continue;
+      sliceMap.set(id, { base: parent.base, start: parent.start + k, end: parent.end, minReq, isSlice: true });
+    }
+  }
+
+  return sliceMap;
+}
+
+function collectObservedSliceIds(fn: IRFunction, sliceMap: Map<ValueId, SliceInfo>): Set<ValueId> {
+  const observed = new Set<ValueId>();
+
+  for (const node of fn.values.values()) {
+    if (node.kind === 'SplitPart') continue;
+    if (node.kind === 'Split') {
+      const idxC = getConst(fn, node.index);
+      const isConstChain = idxC?.kind === 'int' && idxC.value > 0n && idxC.value <= BigInt(MAX_STACK_ITEM_SIZE);
+      const parent = sliceMap.get(node.input);
+      if (isConstChain && parent && (parent.end === null || parent.start + Number(idxC.value) <= parent.end)) {
+        // Pure chain link: do NOT mark `node.input` as externally observed on account of this Split
+        continue;
+      }
+      observed.add(node.input);
+      observed.add(node.index);
+      continue;
+    }
+    for (const opId of getNodeOperands(node)) {
+      observed.add(opId);
+    }
+  }
+
+  const scanBlock = (block: IRBlock): void => {
+    for (const stmt of block.statements) {
+      switch (stmt.kind) {
+        case 'Require':
+          observed.add(stmt.condition);
+          break;
+        case 'TimeCheck':
+          observed.add(stmt.value);
+          break;
+        case 'ParamSizeCheck':
+          observed.add(stmt.param);
+          break;
+        case 'KeepAlive':
+          observed.add(stmt.value);
+          break;
+        case 'Log':
+          for (const arg of stmt.args) {
+            if (arg.kind === 'value') observed.add(arg.value);
+          }
+          break;
+        case 'UserCallStmt':
+          for (const a of stmt.args) observed.add(a);
+          break;
+        case 'Return':
+          for (const v of stmt.values) observed.add(v);
+          break;
+        case 'Branch':
+          observed.add(stmt.condition);
+          scanBlock(stmt.thenBlock);
+          if (stmt.elseBlock) scanBlock(stmt.elseBlock);
+          for (const p of stmt.phis) {
+            observed.add(p.thenVal);
+            observed.add(p.elseVal);
+          }
+          break;
+        case 'Loop':
+          for (const h of stmt.hoisted) observed.add(h);
+          observed.add(stmt.condition);
+          scanBlock(stmt.body);
+          for (const p of stmt.phis) {
+            observed.add(p.initVal);
+            observed.add(p.nextVal);
+          }
+          break;
+      }
+    }
+  };
+  scanBlock(fn.body);
+
+  return observed;
 }
 
 function eliminateDeadCode(fn: IRFunction): void {
@@ -1320,6 +2003,13 @@ function computeMaterializedHints(fn: IRFunction): void {
     scanStmt(stmt);
   }
 
+  const usedBySize = new Set<ValueId>();
+  for (const node of fn.values.values()) {
+    if (node.kind === 'Unary' && node.op === UnaryOperator.SIZE) {
+      usedBySize.add(node.operand);
+    }
+  }
+
   for (const [id, node] of fn.values) {
     if (node.kind === 'Param' || node.kind === 'Phi') continue;
     if (node.kind === 'Split') continue;
@@ -1336,6 +2026,13 @@ function computeMaterializedHints(fn: IRFunction): void {
     }
 
     if (isCheapReemit(id, fn.values)) continue;
+
+    // Values queried by `.length` (`OP_SIZE`) and also used elsewhere keep themselves on stack
+    // for FREE via `OP_DUP OP_SIZE OP_NIP => OP_SIZE`, saving both bytes and re-emission opCost!
+    if (usedBySize.has(id)) {
+      fn.materializedHints.add(id);
+      continue;
+    }
 
     const cost = estimateReemitCost(id, fn.values);
     const span = stmtUseSpans.get(id);

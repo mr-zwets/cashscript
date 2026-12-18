@@ -95,7 +95,7 @@ function describeUnlocker(unlocker: Unlocker): string {
   }
 
   if (isPlaceholderUnlocker(unlocker)) {
-    return 'placeholder P2PKH unlocker';
+    return 'address' in unlocker ? 'placeholder P2PKH unlocker' : 'placeholder unlocker';
   }
 
   return 'custom unlocker';
@@ -110,19 +110,6 @@ function formatLockingBytecode(lockingBytecode: string, network: Network): strin
 
 export function validateOutput(output: Output, network: Network, changeLocks: Record<string, boolean>): void {
   validateChangeLocks(changeLocks, output.token?.category);
-
-  if (isOpReturnOutput(output)) {
-    const OP_RETURN_MAX_SIZE = 223;
-    if (output.to.byteLength > OP_RETURN_MAX_SIZE) {
-      throw new OpReturnSizeTooLargeError(output.to.byteLength, OP_RETURN_MAX_SIZE);
-    }
-    return;
-  }
-
-  const minimumAmount = calculateDust(output);
-  if (output.amount < minimumAmount) {
-    throw new OutputSatoshisTooSmallError(output.amount, minimumAmount);
-  }
 
   if (output.token) {
     if (output.token.amount < 0n) {
@@ -141,6 +128,19 @@ export function validateOutput(output: Output, network: Network, changeLocks: Re
     if (output.token.nft && output.token.nft.commitment.length > NFT_COMMITMENT_MAX_SIZE * 2) {
       throw new OutputTokenCommitmentTooLongError(output.token.nft.commitment, NFT_COMMITMENT_MAX_SIZE);
     }
+  }
+
+  if (isOpReturnOutput(output)) {
+    const OP_RETURN_MAX_SIZE = 223;
+    if (output.to.byteLength > OP_RETURN_MAX_SIZE) {
+      throw new OpReturnSizeTooLargeError(output.to.byteLength, OP_RETURN_MAX_SIZE);
+    }
+    return;
+  }
+
+  const minimumAmount = calculateDust(output);
+  if (output.amount < minimumAmount) {
+    throw new OutputSatoshisTooSmallError(output.amount, minimumAmount);
   }
 
   // If the output is not an address (so it is P2S), then we don't need to do any address validation

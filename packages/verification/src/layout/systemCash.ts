@@ -7,10 +7,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   KindsError,
+  parseLengthList,
   type ArgumentValue,
   type Capability,
   type CategoryFacts,
   type CommitmentShape,
+  type CompanionSpec,
   type ContractKind,
   type ParameterRole,
   type SystemKinds,
@@ -352,6 +354,9 @@ function parseTokenDecl(p: Parser, file: string, categories: Map<string, Categor
   const name = p.expectKind('ident', 'token category name').value;
   let closed = false;
   let fungibleSupply = true;
+  let adversarial = false;
+  let advSet: boolean | undefined;
+  let untrustedSet: boolean | undefined;
   let id: string | undefined;
 
   if (p.match('{')) {
@@ -362,6 +367,10 @@ function parseTokenDecl(p: Parser, file: string, categories: Map<string, Categor
         closed = parseBool(p, file);
       } else if (key === 'fungibleSupply') {
         fungibleSupply = parseBool(p, file);
+      } else if (key === 'adversarial') {
+        advSet = parseBool(p, file);
+      } else if (key === 'untrusted') {
+        untrustedSet = parseBool(p, file);
       } else if (key === 'id') {
         const hex = p.expectKind('hex', '32-byte hex category id').value.slice(2);
         if (hex.length !== 64) throw new KindsError(`${file}: token ${name}.id must be 32 bytes`);
@@ -374,7 +383,17 @@ function parseTokenDecl(p: Parser, file: string, categories: Map<string, Categor
   } else {
     p.expect(';');
   }
-  categories.set(name, { name, closed, fungibleSupply, ...(id ? { id } : {}) });
+  if (advSet !== undefined && untrustedSet !== undefined && advSet !== untrustedSet) {
+    throw new KindsError(`${file}: token ${name}: adversarial and untrusted disagree`);
+  }
+  adversarial = advSet ?? untrustedSet ?? false;
+  if (closed && adversarial) {
+    throw new KindsError(`${file}: token ${name}: a category cannot be both closed and adversarial`);
+  }
+  if (adversarial && !fungibleSupply) {
+    throw new KindsError(`${file}: token ${name}: an adversarial category cannot declare fungibleSupply: false`);
+  }
+  categories.set(name, { name, closed, fungibleSupply, adversarial, ...(id ? { id } : {}) });
 }
 
 function parseUserDecl(
@@ -407,7 +426,12 @@ function parseContractDecl(
   const args: Record<string, ArgumentValue> = Object.create(null);
   const holds: TokenShape[] = [];
   const excludeFunctions: Record<string, string> = Object.create(null);
-  let companion: { contract: string; offset: 1 | -1 } | undefined;
+  let companion: CompanionSpec | undefined;
+  let inlineCompanionHoldsTokenId: boolean | undefined;
+  let inlineCompanionCommitmentLengths: number[] | undefined;
+  let stateLengths: number[] | undefined;
+  let topCompanionHoldsTokenId: boolean | undefined;
+  let topCompanionCommitmentLengths: number[] | undefined;
 
   if (p.match('{')) {
     while (!p.match('}')) {
@@ -416,10 +440,28 @@ function parseContractDecl(
         p.expect(':');
         holds.push(parseTokenShape(p, file, categories));
         p.expect(';');
+      } else if (key === 'stateLengths') {
+        p.expect(':');
+        stateLengths = parseIntListOrSingle(p, file, `${file}: contract ${name}.stateLengths`);
+        p.expect(';');
+      } else if (key === 'companionHoldsTokenId') {
+        p.expect(':');
+        topCompanionHoldsTokenId = parseBool(p, file);
+        p.expect(';');
+      } else if (key === 'companionCommitmentLengths') {
+        p.expect(':');
+        topCompanionCommitmentLengths = parseIntListOrSingle(
+          p,
+          file,
+          `${file}: contract ${name}.companionCommitmentLengths`,
+        );
+        p.expect(';');
       } else if (key === 'companion') {
         p.expect(':');
         const target = p.expectKind('ident', 'companion contract name').value;
         let offset: 1 | -1 = 1;
+        let holdsTokenId: boolean | undefined;
+        let commitmentLengths: number[] | undefined;
         if (p.match('(')) {
           const neg = p.match('-');
           const raw = Number(p.expectKind('number', 'offset').value);
@@ -428,8 +470,56 @@ function parseContractDecl(
           offset = n;
           p.expect(')');
         }
-        companion = { contract: target, offset };
-        p.expect(';');
+        if (p.match('{')) {
+          while (!p.match('}')) {
+            const cKey = p.expectKind('ident', 'companion property').value;
+            p.expect(':');
+            if (cKey === 'offset') {
+              const neg = p.match('-');
+              const raw = Number(p.expectKind('number', 'offset').value);
+              const n = neg ? -raw : raw;
+              if (n !== 1 && n !== -1) throw new KindsError(`${file}: companion offset must be 1 or -1`);
+              offset = n;
+            } else if (cKey === 'holdsTokenId' || cKey === 'companionHoldsTokenId') {
+              holdsTokenId = parseBool(p, file);
+            } else if (cKey === 'commitmentLengths' || cKey === 'companionCommitmentLengths') {
+              commitmentLengths = parseIntListOrSingle(p, file, `${file}: contract ${name}.companion.${cKey}`);
+            } else {
+              throw new KindsError(`${file}: unknown companion property "${cKey}"`);
+            }
+            p.match(';');
+          }
+          p.match(';');
+        } else {
+          while (p.peek().kind !== 'eof' && p.peek().value !== ';') {
+            const mod = p.next().value;
+            if (mod === 'holdsTokenId' || mod === 'companionHoldsTokenId') {
+              holdsTokenId = true;
+            } else if (mod === 'len') {
+              p.expect('in');
+              commitmentLengths = parseIntList(p, file, `${file}: contract ${name}.companion.commitmentLengths`);
+            } else if (mod === 'commitment') {
+              p.expect('.');
+              p.expect('length');
+              p.expect('in');
+              commitmentLengths = parseIntList(p, file, `${file}: contract ${name}.companion.commitmentLengths`);
+            } else if (mod === 'commitmentLengths' || mod === 'companionCommitmentLengths') {
+              p.match(':');
+              commitmentLengths = parseIntList(p, file, `${file}: contract ${name}.companion.commitmentLengths`);
+            } else {
+              throw new KindsError(`${file}: unexpected companion modifier "${mod}"`);
+            }
+          }
+          p.expect(';');
+        }
+        inlineCompanionHoldsTokenId = holdsTokenId;
+        inlineCompanionCommitmentLengths = commitmentLengths;
+        companion = {
+          contract: target,
+          offset,
+          ...(holdsTokenId === true ? { holdsTokenId: true } : {}),
+          ...(commitmentLengths === undefined ? {} : { commitmentLengths }),
+        };
       } else if (key === 'wire') {
         p.expect('{');
         while (!p.match('}')) {
@@ -478,6 +568,32 @@ function parseContractDecl(
     p.expect(';');
   }
 
+  if (topCompanionHoldsTokenId !== undefined || topCompanionCommitmentLengths !== undefined) {
+    if (companion === undefined) {
+      throw new KindsError(
+        `${file}: contract ${name}: companionHoldsTokenId/companionCommitmentLengths require companion to be declared`,
+      );
+    }
+    if (
+      topCompanionHoldsTokenId !== undefined &&
+      inlineCompanionHoldsTokenId !== undefined &&
+      topCompanionHoldsTokenId !== inlineCompanionHoldsTokenId
+    ) {
+      throw new KindsError(`${file}: contract ${name}: companion.holdsTokenId and companionHoldsTokenId disagree`);
+    }
+    if (topCompanionCommitmentLengths !== undefined && inlineCompanionCommitmentLengths !== undefined) {
+      throw new KindsError(`${file}: contract ${name}: specify companion commitment lengths in one place`);
+    }
+    const mergedHoldsTokenId = inlineCompanionHoldsTokenId ?? topCompanionHoldsTokenId;
+    const mergedCommitmentLengths = inlineCompanionCommitmentLengths ?? topCompanionCommitmentLengths;
+    companion = {
+      contract: companion.contract,
+      offset: companion.offset,
+      ...(mergedHoldsTokenId === true ? { holdsTokenId: true } : {}),
+      ...(mergedCommitmentLengths === undefined ? {} : { commitmentLengths: mergedCommitmentLengths }),
+    };
+  }
+
   contracts.set(name, {
     name,
     ...(isSource ? { source: refPath } : { artifact: refPath }),
@@ -485,8 +601,35 @@ function parseContractDecl(
     arguments: args,
     holds,
     ...(companion ? { companion } : {}),
+    ...(stateLengths ? { stateLengths } : {}),
     excludeFunctions,
   });
+}
+
+function parseIntList(p: Parser, file: string, where: string): number[] {
+  const open = p.peek().value;
+  if (open !== '(' && open !== '[') {
+    throw new KindsError(`${file}:${p.peek().line}: expected "(" or "[" for length list`);
+  }
+  const close = open === '(' ? ')' : ']';
+  p.next();
+  const nums: number[] = [];
+  while (!p.match(close)) {
+    nums.push(Number(p.expectKind('number', 'byte length').value));
+    if (!p.match(',')) {
+      p.expect(close);
+      break;
+    }
+  }
+  return parseLengthList(nums, where);
+}
+
+function parseIntListOrSingle(p: Parser, file: string, where: string): number[] {
+  if (p.peek().value === '(' || p.peek().value === '[') {
+    return parseIntList(p, file, where);
+  }
+  const single = Number(p.expectKind('number', 'byte length').value);
+  return parseLengthList([single], where);
 }
 
 function parseTokenShape(p: Parser, file: string, categories: Map<string, CategoryFacts>): TokenShape {
@@ -500,6 +643,24 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
   let commitment: CommitmentShape | undefined;
   let unique = false;
   let singleUse = false;
+
+  const setCommitment = (next: CommitmentShape): void => {
+    if (commitment !== undefined) {
+      throw new KindsError(
+        `${file}: give at most one commitment modifier (commitment, prefix, commitment.length, len in, commitmentLengths)`,
+      );
+    }
+    if (capability === 'fungible') {
+      throw new KindsError(`${file}: a fungible-only token has no commitment`);
+    }
+    commitment = next;
+  };
+  const checkCommitLength = (n: number, what: string): number => {
+    if (!Number.isInteger(n) || n < 0 || n > 128) {
+      throw new KindsError(`${file}: ${what}: expected an integer from 0 to 128`);
+    }
+    return n;
+  };
 
   while (
     p.peek().kind !== 'eof' &&
@@ -515,19 +676,32 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
       singleUse = true;
     } else if (mod === 'prefix') {
       const hex = p.expectKind('hex', 'commitment prefix hex').value.slice(2);
-      commitment = { ...(commitment ?? {}), prefix: hex };
+      if (hex === '') throw new KindsError(`${file}: empty commitment prefix; leave the commitment out instead`);
+      if (hex.length > 256) throw new KindsError(`${file}: commitment prefix longer than 128 bytes`);
+      setCommitment({ prefix: hex });
+    } else if (mod === 'len') {
+      p.expect('in');
+      setCommitment({ lengths: parseIntList(p, file, `${file}: commitment lengths`) });
+    } else if (mod === 'commitmentLengths') {
+      p.match(':');
+      setCommitment({ lengths: parseIntList(p, file, `${file}: commitmentLengths`) });
     } else if (mod === 'commitment') {
       if (p.match('==')) {
         const hex = p.expectKind('hex', 'exact commitment hex').value.slice(2);
-        commitment = { ...(commitment ?? {}), exact: hex };
+        if (hex.length > 256) throw new KindsError(`${file}: exact commitment longer than 128 bytes`);
+        setCommitment({ exact: hex });
       } else if (p.match('.')) {
         p.expect('length');
         if (p.match('==')) {
-          commitment = { ...(commitment ?? {}), length: Number(p.expectKind('number', 'length').value) };
+          setCommitment({ length: checkCommitLength(Number(p.expectKind('number', 'length').value), 'commitment.length') });
         } else if (p.match('>=')) {
-          commitment = { ...(commitment ?? {}), minLength: Number(p.expectKind('number', 'minLength').value) };
+          setCommitment({
+            minLength: checkCommitLength(Number(p.expectKind('number', 'minLength').value), 'commitment.length'),
+          });
+        } else if (p.match('in')) {
+          setCommitment({ lengths: parseIntList(p, file, `${file}: commitment.length`) });
         } else {
-          throw new KindsError(`${file}: expected == or >= after commitment.length`);
+          throw new KindsError(`${file}: expected ==, >=, or in after commitment.length`);
         }
       } else {
         throw new KindsError(`${file}: expected == or .length after commitment`);
@@ -535,6 +709,10 @@ function parseTokenShape(p: Parser, file: string, categories: Map<string, Catego
     } else {
       throw new KindsError(`${file}: unexpected token modifier "${mod}"`);
     }
+  }
+
+  if (categories.get(category)?.adversarial === true && (unique || singleUse)) {
+    throw new KindsError(`${file}: cannot declare unique or singleUse on adversarial category "${category}"`);
   }
 
   return { category, capability, ...(commitment ? { commitment } : {}), unique, singleUse };

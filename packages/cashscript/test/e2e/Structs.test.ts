@@ -1,6 +1,13 @@
 import { hexToBin } from '@bitauth/libauth';
 import { compileString } from 'cashc';
-import { Contract, MockNetworkProvider, TransactionBuilder, randomToken, randomUtxo } from '../../src/index.js';
+import {
+  Contract,
+  MockNetworkProvider,
+  TransactionBuilder,
+  createStructCodecs,
+  randomToken,
+  randomUtxo,
+} from '../../src/index.js';
 
 describe('Packed Commitment Structs (e2e)', () => {
   const loanVaultSource = `
@@ -497,5 +504,88 @@ describe('Packed Commitment Structs (e2e)', () => {
     `);
     const plainContract = new Contract(nonStructArtifact, [], { provider });
     expect(() => plainContract.unlock.check({ raw: '0000000000000000' })).toThrow(/not a struct/);
+  });
+
+  it('supports nested struct objects end-to-end across constructor, contract.unlock, contract.structs, createStructCodecs, and contract.eval', async () => {
+    const artifact = compileString(
+      `
+      struct InnerCfg {
+        int2 minFee;
+        int2 maxFee;
+      }
+
+      struct OuterState {
+        InnerCfg cfg;
+        int4 nonce;
+      }
+
+      function bumpState(OuterState state) returns (OuterState) {
+        return state.with({
+          cfg: state.cfg.with({ minFee: state.cfg.minFee + 1 }),
+          nonce: state.nonce + 1,
+        });
+      }
+
+      contract NestedVault(OuterState initial) {
+        function advance(OuterState expected) {
+          OuterState current = OuterState(tx.inputs[this.activeInputIndex].nftCommitment);
+          require(current.cfg == initial.cfg, "Unexpected cfg");
+          OuterState next = bumpState(current);
+          require(next == expected, "Expected mismatch");
+          require(tx.outputs[0].nftCommitment == next, "Output mismatch");
+        }
+      }
+    `,
+      { exportPureFunctions: true },
+    );
+
+    const provider = new MockNetworkProvider();
+    const codecs = createStructCodecs(artifact);
+
+    const initialState = { cfg: { minFee: 10n, maxFee: 500n }, nonce: 1n };
+    const contract = new Contract(artifact, [initialState], { provider });
+
+    // contract.eval accepts nested struct objects and returns recursively decoded nested objects
+    const nextState = contract.eval.bumpState(initialState) as {
+      cfg: { minFee: bigint; maxFee: bigint };
+      nonce: bigint;
+    };
+    expect(nextState).toEqual({ cfg: { minFee: 11n, maxFee: 500n }, nonce: 2n });
+
+    // Standalone createStructCodecs matches contract.structs byte-for-byte
+    const inputCommitment = codecs.OuterState.encodeHex(initialState);
+    const outputCommitment = contract.structs.OuterState.encodeHex(nextState);
+    expect(contract.structs.OuterState.encodeHex(initialState)).toBe(inputCommitment);
+    expect(codecs.OuterState.decode(outputCommitment)).toEqual(nextState);
+
+    const tokenCategory = randomToken().category;
+    provider.addUtxo(
+      contract.tokenAddress,
+      randomUtxo({
+        satoshis: 100_000n,
+        token: {
+          category: tokenCategory,
+          amount: 0n,
+          nft: { capability: 'mutable', commitment: inputCommitment },
+        },
+      }),
+    );
+    const [contractUtxo] = await contract.getUtxos();
+
+    // contract.unlock accepts the nested struct object directly
+    const validTx = new TransactionBuilder({ provider })
+      .addInput(contractUtxo, contract.unlock.advance(nextState))
+      .addOutput({
+        to: contract.tokenAddress,
+        amount: 99_000n,
+        token: {
+          category: tokenCategory,
+          amount: 0n,
+          nft: { capability: 'mutable', commitment: outputCommitment },
+        },
+      });
+
+    expect(() => validTx.debug()).not.toThrow();
+    await expect(validTx.send()).resolves.toBeDefined();
   });
 });

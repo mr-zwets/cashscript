@@ -114,13 +114,45 @@ export function encodeFunctionArgument(argument: FunctionArgument, typeStr: stri
   return argument;
 }
 
-const structCodecCache = new WeakMap<ArtifactStruct, StructCodec>();
+interface ScopedStructCodecEntry {
+  snapshot: readonly ArtifactStruct[];
+  codecs: WeakMap<ArtifactStruct, StructCodec>;
+}
 
-export const getCachedStructCodec = (schema: ArtifactStruct): StructCodec => {
-  let codec = structCodecCache.get(schema);
+const standaloneStructCodecCache = new WeakMap<ArtifactStruct, StructCodec>();
+const scopedStructCodecCache = new WeakMap<readonly ArtifactStruct[], ScopedStructCodecEntry>();
+
+function isSameStructSnapshot(snapshot: readonly ArtifactStruct[], current: readonly ArtifactStruct[]): boolean {
+  if (snapshot.length !== current.length) return false;
+  for (let i = 0; i < snapshot.length; i += 1) {
+    if (snapshot[i] !== current[i]) return false;
+  }
+  return true;
+}
+
+export const getCachedStructCodec = (schema: ArtifactStruct, structs?: readonly ArtifactStruct[]): StructCodec => {
+  if (!structs) {
+    let codec = standaloneStructCodecCache.get(schema);
+    if (!codec) {
+      codec = createStructCodec(schema);
+      standaloneStructCodecCache.set(schema, codec);
+    }
+    return codec;
+  }
+
+  let entry = scopedStructCodecCache.get(structs);
+  if (!entry || !isSameStructSnapshot(entry.snapshot, structs)) {
+    entry = {
+      snapshot: [...structs],
+      codecs: new WeakMap<ArtifactStruct, StructCodec>(),
+    };
+    scopedStructCodecCache.set(structs, entry);
+  }
+
+  let codec = entry.codecs.get(schema);
   if (!codec) {
-    codec = createStructCodec(schema);
-    structCodecCache.set(schema, codec);
+    codec = createStructCodec(schema, structs);
+    entry.codecs.set(schema, codec);
   }
   return codec;
 };
@@ -152,7 +184,7 @@ export const encodeAbiInputArgument = (
     throw new Error(`Struct schema '${input.struct}' for parameter '${input.name}' was not found in artifact.structs`);
   }
 
-  const encodedStruct = getCachedStructCodec(schema).encode(argument);
+  const encodedStruct = getCachedStructCodec(schema, structs).encode(argument);
   return encodeFunction(encodedStruct, input.type);
 };
 
