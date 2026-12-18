@@ -6,7 +6,9 @@ transaction the contracts accept move a token where the system says it must neve
 and a system manifest (which contract holds which token), it either proves, for every transaction up to a stated
 size, that no such transaction exists, or returns an abstract counterexample. It is a first prototype for
 [#528](https://github.com/CashScript/cashscript/issues/528) (whole-system bytecode verification with Z3). It is
-optional: nothing else in the monorepo depends on it, and it needs an external native z3.
+optional: nothing else in the monorepo depends on it. It emits SMT-LIB2 in pure TypeScript (`src/engine/smt.ts`),
+uses a native `z3` binary (`>= 4.12`, via `Z3_BIN` or `PATH`) when available with zero WASM overhead, and falls back
+lazily to the bundled `z3-solver` WASM build when no native binary is found.
 
 What you get, per property of the system:
 
@@ -25,7 +27,9 @@ locks are outside it.
 ## Usage
 
 ```bash
-export Z3_BIN=/path/to/z3                     # a native z3, 4.12 or later (tested with 5.1.0)
+# Optional: point to a native z3 (>= 4.12, tested with 5.1.0) for faster solving;
+# if omitted and `z3` is not on PATH, falls back lazily to the bundled z3-solver WASM build.
+export Z3_BIN=/path/to/z3
 cashcheck verify system.kinds.json            # text: the system line, then each property
 cashcheck verify system.kinds.json --json     # JSON, schemaVersion 1 (unstable while private/experimental)
 cashcheck verify system.kinds.json --inputs 6 --outputs 8 --timeout 120
@@ -78,7 +82,8 @@ symbolically executed at every input index. With the CashTokens consensus rules 
 invariants are assumed of the inputs and must hold of the outputs (induction; the base case is the deployment); a
 greatest-fixpoint pruning keeps only invariants that are discharged. Every witness has a positive control, every
 function must be alive under the hypotheses, and every transition property must be triggered by some transaction.
-Each query is SMT-LIB text decided by one native z3 process; anything but `sat` or `unsat` is UNKNOWN.
+Each query is pure-TS SMT-LIB2 text decided by native `z3` (persistent worker pool or one-shot process) when available,
+or lazily via `z3-solver` WASM as a fallback; anything but `sat` or `unsat` is UNKNOWN.
 
 It works on the bytecode, so the compiler is not trusted (only the artifact decoder of `@cashscript/utils`,
 cross-checked against libauth). Modelled: token categories and capabilities, locking-script identity, commitment
@@ -109,12 +114,16 @@ statuses are in `test/corpus/expected.json`; the corpus suite fails when one cha
 ## Tests
 
 ```bash
-pnpm test                      # unit, generator, composition, oracle tests (no native z3 needed); about a minute
-Z3_BIN=... pnpm test           # plus the solver smoke suite (7 tests on corpus systems, about 20 s)
+pnpm test                      # full unit, generator, composition, oracle, and solver tests (uses native z3 if found, else z3-solver WASM)
+Z3_BIN=... pnpm test           # same suite forced onto a specific native z3 binary
 Z3_BIN=... pnpm test:corpus    # the whole corpus, judged by the VM, with replay of counterexamples
 Z3_BIN=... VERIFY_EXAMPLE=1 pnpm vitest run examples   # the worked example below
 Z3_BIN=... pnpm mutants        # the mutation run over generator, encoding and composition
 ```
+
+## Unbounded Lean 4 CashVM verification (`#509`)
+
+Unbounded Lean 4 CashVM verification ([#509](https://github.com/CashScript/cashscript/issues/509)) lives in a dedicated sister repository rather than this JS monorepo.
 
 ## Worked example
 

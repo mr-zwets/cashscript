@@ -19,7 +19,7 @@ describe('Packed Commitment Structs (e2e)', () => {
 
     contract LoanVault(LoanState initialMarker) {
       function repayWithUpdate(int payment) {
-        LoanState loan = LoanState(tx.inputs[this.activeInputIndex].nftCommitment);
+        LoanState loan = LoanState.check(tx.inputs[this.activeInputIndex].nftCommitment);
         require(loan.id == initialMarker.id, "Invalid loan id");
         require(loan.redeemed == 0x00, "Loan already redeemed");
 
@@ -31,7 +31,7 @@ describe('Packed Commitment Structs (e2e)', () => {
       }
 
       function repayWithDestructuring(int payment) {
-        LoanState { id, debt, redeemed } = tx.inputs[this.activeInputIndex].nftCommitment;
+        LoanState { id, debt, redeemed } = LoanState.check(tx.inputs[this.activeInputIndex].nftCommitment);
         require(id == initialMarker.id, "Invalid loan id");
         require(redeemed == 0x00, "Loan already redeemed");
 
@@ -173,7 +173,7 @@ describe('Packed Commitment Structs (e2e)', () => {
 
       contract MemoVault() {
         function bumpNonce(MemoPacket expected) {
-          MemoPacket current = MemoPacket(tx.inputs[this.activeInputIndex].nftCommitment);
+          MemoPacket current = MemoPacket.check(tx.inputs[this.activeInputIndex].nftCommitment);
           require(current.tag == 0xaa);
           MemoPacket next = current.with({ nonce: toPaddedBytes(int(current.nonce) + 1, 2) });
           require(next == expected);
@@ -216,7 +216,7 @@ describe('Packed Commitment Structs (e2e)', () => {
     await expect(tx.send()).resolves.toBeDefined();
   });
 
-  it('rejects wrong-length unbounded bytes in LoanState(raw) cast and destructuring at runtime', async () => {
+  it('rejects wrong-length unbounded bytes in LoanState.check(raw) cast and destructuring at runtime', async () => {
     const artifact = compileString(loanVaultSource);
     const provider = new MockNetworkProvider();
     const initialMarker = hexToBin('0100000000000000');
@@ -411,7 +411,7 @@ describe('Packed Commitment Structs (e2e)', () => {
 
       contract MemoVault() {
         function bumpNonce(MemoPacket expected) {
-          MemoPacket current = MemoPacket(tx.inputs[this.activeInputIndex].nftCommitment);
+          MemoPacket current = MemoPacket.check(tx.inputs[this.activeInputIndex].nftCommitment);
           require(current.tag == 0xaa, "Wrong tag");
           MemoPacket next = current.with({ nonce: toPaddedBytes(int(current.nonce) + 1, 2) });
           require(next == expected, "Expected mismatch");
@@ -528,7 +528,7 @@ describe('Packed Commitment Structs (e2e)', () => {
 
       contract NestedVault(OuterState initial) {
         function advance(OuterState expected) {
-          OuterState current = OuterState(tx.inputs[this.activeInputIndex].nftCommitment);
+          OuterState current = OuterState.check(tx.inputs[this.activeInputIndex].nftCommitment);
           require(current.cfg == initial.cfg, "Unexpected cfg");
           OuterState next = bumpState(current);
           require(next == expected, "Expected mismatch");

@@ -337,7 +337,7 @@ export default class SymbolTableTraversal extends AstTraversal {
   }
 
   visitFunctionCall(node: FunctionCallNode): Node {
-    if (node.isUnsafeStructCast) {
+    if (node.isUnsafeStructCast || node.isCheckedStructCast) {
       this.expectedSymbolType = SymbolType.STRUCT;
       node.identifier = this.visit(node.identifier) as IdentifierNode;
       this.expectedSymbolType = SymbolType.VARIABLE;

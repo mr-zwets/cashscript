@@ -63,6 +63,7 @@ import type {
   StructDestructuringContext,
   StructLiteralContext,
   UnsafeStructCastContext,
+  CheckedStructCastContext,
   StructWithContext,
   FieldAccessContext,
   StructFieldInitContext,
@@ -505,6 +506,19 @@ export default class AstBuilder extends ParseTreeVisitor<Node> implements CashSc
       .map((e) => this.visit(e));
     const functionCall = new FunctionCallNode(identifier, parameters);
     functionCall.isUnsafeStructCast = true;
+    functionCall.location = Location.fromCtx(ctx);
+    return functionCall;
+  }
+
+  visitCheckedStructCast(ctx: CheckedStructCastContext): FunctionCallNode {
+    const identifier = new IdentifierNode(ctx.ident().getText());
+    identifier.location = Location.fromCtx(ctx.ident());
+    const parameters = ctx
+      .expressionList()
+      .expression_list()
+      .map((e) => this.visit(e));
+    const functionCall = new FunctionCallNode(identifier, parameters);
+    functionCall.isCheckedStructCast = true;
     functionCall.location = Location.fromCtx(ctx);
     return functionCall;
   }

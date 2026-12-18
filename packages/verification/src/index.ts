@@ -78,22 +78,3 @@ export type {
   WidthCheckSiteResult,
   WidthSiteStatus,
 } from './economic/economic.js';
-export { dischargeAndExportLean, generateDischargedLeanSpec } from './lean/exportLean.js';
-export type {
-  ContractDischargeResult,
-  DischargeAndExportLeanOptions,
-  DischargeAndExportLeanReport,
-  LeanCertificateResult,
-  LeanProtocolContracts,
-  ProtocolRole,
-} from './lean/exportLean.js';
-export { bytecodeAsmToLeanOps, certifyBytecodeWithLean, generateLiveBytecodeCertLean } from './lean/bytecodeCert.js';
-export type { CertifyBytecodeLeanOptions, CertifyBytecodeLeanReport } from './lean/bytecodeCert.js';
-export {
-  ALLOWED_LEAN_AXIOMS,
-  auditLeanAxioms,
-  isLeanAvailable,
-  parseAxiomAudits,
-  resolveLeanBin,
-} from './lean/leanRunner.js';
-export type { LeanAxiomAuditSummary, TheoremAxiomAudit } from './lean/leanRunner.js';

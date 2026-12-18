@@ -1576,7 +1576,7 @@ contract T(bytes32 cat) {
   function f(int delta) {
     require(this.activeInputIndex == 0);
     require(tx.outputs.length == 1);
-    VaultState cur = VaultState(tx.inputs[0].nftCommitment);
+    VaultState cur = VaultState.check(tx.inputs[0].nftCommitment);
     VaultState { nonce, balance, owner } = cur;
     require(delta > 0);
     require(owner != 0x0000000000000000000000000000000000000000);
@@ -1684,7 +1684,7 @@ asm function bumpStep(int n) returns (int) {
 contract T() {
   function f() {
     require(this.activeInputIndex == 0);
-    Counter c = Counter(tx.inputs[0].nftCommitment);
+    Counter c = Counter.check(tx.inputs[0].nftCommitment);
     Counter updated = c.with({ step: bumpStep(c.step) });
     require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
     require(tx.outputs[0].value == tx.inputs[0].value - 500);

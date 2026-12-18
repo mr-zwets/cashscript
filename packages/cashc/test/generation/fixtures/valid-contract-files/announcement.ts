@@ -23,7 +23,7 @@ export const fixtures: Fixture[] = [
         // int changeAmount = tx.inputs[this.activeInputIndex].value - minerFee
         + 'OP_INPUTINDEX OP_UTXOVALUE OP_OVER OP_SUB '
         // if (changeAmount >= minerFee)
-        + 'OP_DUP OP_ROT OP_GREATERTHANOREQUAL OP_IF '
+        + 'OP_TUCK OP_LESSTHANOREQUAL OP_IF '
         // require(
         //  tx.outputs[1].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode
         // )

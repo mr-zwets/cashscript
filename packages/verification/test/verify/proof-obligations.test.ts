@@ -530,3 +530,53 @@ describe.skipIf(Z3_BIN === undefined)('#548 End-to-End Proof-Obligation Discharg
     expect(unused?.reason).toMatch(/unreachable/i);
   });
 });
+
+describe('StructName.check(...) emits zero #548 proof obligations (Stock cashc & CashIR v2)', () => {
+  for (const backend of ['stock', 'cashir'] as const) {
+    it(`emits 0 proofObligations for StructName.check(...) while preserving StructName.unsafe(...) (${backend})`, () => {
+      const checkedOnlySrc = `
+        pragma cashscript ^0.14.0;
+        struct VaultState {
+          byte tag;
+          int32 amount;
+        }
+        struct DynReceipt {
+          byte tag;
+          int32 amount;
+          bytes memo;
+        }
+        contract CheckedOnly() {
+          function step(bytes rawA, bytes rawB) {
+            VaultState v = VaultState.check(rawA);
+            DynReceipt r = DynReceipt.check(rawB);
+            require(v.tag == r.tag && v.amount == r.amount);
+          }
+        }
+      `;
+      const checkedArtifact = compileWith(backend, checkedOnlySrc);
+      expect(checkedArtifact.debug?.proofObligations).toBeUndefined();
+
+      const mixedSrc = `
+        pragma cashscript ^0.14.0;
+        struct VaultState {
+          byte tag;
+          int32 amount;
+        }
+        contract Mixed() {
+          function step(bytes rawChecked, bytes rawUnsafe) {
+            VaultState a = VaultState.check(rawChecked);
+            VaultState b = VaultState.unsafe(rawUnsafe);
+            require(a.tag == b.tag && a.amount == b.amount);
+          }
+        }
+      `;
+      const mixedArtifact = compileWith(backend, mixedSrc);
+      expect(mixedArtifact.debug?.proofObligations).toHaveLength(1);
+      expect(mixedArtifact.debug?.proofObligations?.[0]).toMatchObject({
+        struct: 'VaultState',
+        kind: 'exactLength',
+        bytes: 5,
+      });
+    });
+  }
+});

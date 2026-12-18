@@ -364,6 +364,7 @@ export function isTotalNode(node: IRNode): boolean {
     case 'Binary':
       return !node.numeric && (node.op === BinaryOperator.EQ || node.op === BinaryOperator.NE);
     case 'Cast':
+      if (node.proofObligation) return false;
       if (node.isUnsafe) return true;
       if (node.from === PrimitiveType.INT && node.to === PrimitiveType.BOOL) return false;
       if (node.from === PrimitiveType.INT && node.to instanceof BytesType && node.to.bound !== undefined) return false;
@@ -390,6 +391,55 @@ export function isTotalNode(node: IRNode): boolean {
 }
 
 /**
+ * Returns true if `node` itself cannot abort/trap given that its operands have already
+ * been evaluated (including non-overflowing numeric/boolean ops whose operands are
+ * guaranteed to produce valid minimally-encoded VM numbers).
+ */
+export function isLocallyTotal(values: Map<ValueId, IRNode>, node: IRNode): boolean {
+  if (node.kind === 'Cast' && node.proofObligation) return false;
+  if (isTotalNode(node)) return true;
+  if (node.kind === 'BuiltinCall' && node.fn === GlobalFunction.TO_PADDED_BYTES && node.args.length === 2) {
+    const valNode = values.get(node.args[0]);
+    const lenNode = values.get(node.args[1]);
+    if (
+      valNode?.kind === 'Const' &&
+      valNode.value.kind === 'int' &&
+      lenNode?.kind === 'Const' &&
+      lenNode.value.kind === 'int' &&
+      lenNode.value.value >= 0n &&
+      lenNode.value.value <= 10000n &&
+      encodeInt(valNode.value.value).byteLength <= Number(lenNode.value.value)
+    ) {
+      return true;
+    }
+  }
+  const totalOnValidNums =
+    (node.kind === 'Unary' && (node.op === UnaryOperator.NOT || node.op === UnaryOperator.NEGATE)) ||
+    (node.kind === 'Binary' &&
+      node.numeric &&
+      (node.op === BinaryOperator.EQ ||
+        node.op === BinaryOperator.NE ||
+        node.op === BinaryOperator.LT ||
+        node.op === BinaryOperator.LE ||
+        node.op === BinaryOperator.GT ||
+        node.op === BinaryOperator.GE ||
+        node.op === BinaryOperator.AND ||
+        node.op === BinaryOperator.OR)) ||
+    (node.kind === 'Cast' && !node.isUnsafe && node.from === PrimitiveType.INT && node.to === PrimitiveType.BOOL) ||
+    (node.kind === 'BuiltinCall' &&
+      (node.fn === GlobalFunction.ABS ||
+        node.fn === GlobalFunction.MIN ||
+        node.fn === GlobalFunction.MAX ||
+        node.fn === GlobalFunction.WITHIN));
+  if (!totalOnValidNums) return false;
+  for (const opId of getNodeOperands(node)) {
+    const opNode = values.get(opId);
+    if (!opNode || !producesValidVmNumber(opNode)) return false;
+  }
+  return true;
+}
+
+/**
  * Returns true if evaluating `id` and all of its transitive operands is guaranteed
  * not to abort/trap on any inputs.
  */
@@ -398,7 +448,7 @@ export function isDeeplyTotal(values: Map<ValueId, IRNode>, id: ValueId, visited
   visited.add(id);
   const node = values.get(id);
   if (!node) return false;
-  if (!isTotalNode(node)) return false;
+  if (!isLocallyTotal(values, node)) return false;
   for (const opId of getNodeOperands(node)) {
     if (!isDeeplyTotal(values, opId, visited)) return false;
   }

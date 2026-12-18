@@ -24,10 +24,8 @@ const STRUCT_LOAN_VAULT_SRC = `
 
   contract StructLoanVault() {
     function borrow(int extraDebt, int collateralDelta) {
-      require(tx.inputs[0].nftCommitment.length == 18);
-      require(tx.inputs[1].nftCommitment.length == 9);
-      LoanVault loan = LoanVault(tx.inputs[0].nftCommitment);
-      PriceOracle oracle = PriceOracle(tx.inputs[1].nftCommitment);
+      LoanVault loan = LoanVault.check(tx.inputs[0].nftCommitment);
+      PriceOracle oracle = PriceOracle.check(tx.inputs[1].nftCommitment);
       require(loan.id == 0x01);
       require(oracle.id == 0x02);
       int curDebt = int(loan.debt);

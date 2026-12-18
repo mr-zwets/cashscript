@@ -407,7 +407,7 @@ describe('Packed Commitment Structs', () => {
 
         contract Test() {
           function spend(bytes6 newDebt) {
-            require(tx.outputs[0].nftCommitment == LoanState(tx.inputs[0].nftCommitment).with({ debt: newDebt }));
+            require(tx.outputs[0].nftCommitment == LoanState.check(tx.inputs[0].nftCommitment).with({ debt: newDebt }));
           }
         }
       `);
@@ -489,7 +489,7 @@ describe('Packed Commitment Structs', () => {
       expect(bytecodeSize(withStruct.bytecode)).toEqual(bytecodeSize(manual.bytecode));
     });
 
-    it('emits automatic runtime length check on unbounded bytes destructuring matching manual length guard byte-for-byte', () => {
+    it('emits explicit runtime length check on LoanState.check() destructuring matching manual length guard byte-for-byte', () => {
       const withStruct = compileString(`
         struct LoanState {
           byte id;
@@ -499,7 +499,7 @@ describe('Packed Commitment Structs', () => {
 
         contract LoanCovenant() {
           function repay(int payment) {
-            LoanState { id, debt, redeemed } = tx.inputs[0].nftCommitment;
+            LoanState { id, debt, redeemed } = LoanState.check(tx.inputs[0].nftCommitment);
             int newDebt = int(debt) - payment;
             require(newDebt >= 0);
             LoanState next = LoanState({
@@ -548,7 +548,7 @@ describe('Packed Commitment Structs', () => {
       expect(uncheckedCast.bytecode).not.toContain('OP_SIZE');
     });
 
-    it('stops destructuring early without slicing unreferenced trailing fields (with >= fixedSize guard on unbounded bytes)', () => {
+    it('stops destructuring early without slicing unreferenced trailing fields (with >= fixedSize guard on BigState.check())', () => {
       const withStruct = compileString(`
         struct BigState {
           byte id;
@@ -560,7 +560,7 @@ describe('Packed Commitment Structs', () => {
 
         contract Test() {
           function check() {
-            BigState { id, debt } = tx.inputs[0].nftCommitment;
+            BigState { id, debt } = BigState.check(tx.inputs[0].nftCommitment);
             require(id == 0x01);
             require(int(debt) > 0);
           }
@@ -1402,10 +1402,11 @@ contract Test() {
       expect(ir.structs?.map((s) => s.name)).toEqual(['UsedStruct']);
     });
 
-    it('retains imported structs referenced only inside a contract body via destructuring or StructName.unsafe', () => {
+    it('retains imported structs referenced only inside a contract body via destructuring, StructName.check, or StructName.unsafe', () => {
       const files = {
         './types.cash': `
           struct BodyDestructured { byte a; bytes3 b; }
+          struct BodyChecked { byte a; bytes3 b; }
           struct BodyUnsafe { byte a; bytes3 b; }
           struct DeadOnly { bytes4 x; }
         `,
@@ -1415,17 +1416,18 @@ contract Test() {
         `
           import "./types.cash";
           contract C() {
-            function spend(bytes raw) {
-              BodyDestructured { a } = raw;
+            function spend(bytes raw, bytes4 fixed) {
+              BodyDestructured { a } = fixed;
+              BodyChecked c = BodyChecked.check(raw);
               BodyUnsafe u = BodyUnsafe.unsafe(raw);
-              require(a == u.a);
+              require(a == c.a && c.a == u.a);
             }
           }
         `,
         { files },
       );
 
-      expect(artifact.structs?.map((s) => s.name)).toEqual(['BodyDestructured', 'BodyUnsafe']);
+      expect(artifact.structs?.map((s) => s.name)).toEqual(['BodyDestructured', 'BodyChecked', 'BodyUnsafe']);
     });
   });
 
@@ -1644,7 +1646,7 @@ contract Test() {
       ).toThrow(InvalidStructOperationError);
     });
 
-    it('elides redundant OP_SIZE on dynamic-tail destructuring reaching fixedSize while keeping guard for partial destructuring (Unlock 1)', () => {
+    it('allows zero-cost bare dynamic-tail destructuring reaching fixedSize (Unlock 1) while rejecting bare partial destructuring', () => {
       const reachingTailSrc = `
         struct Packet {
           byte kind;
@@ -1673,7 +1675,7 @@ contract Test() {
           }
         }
       `;
-      const partialEarlySrc = `
+      const barePartialEarlySrc = `
         struct Packet {
           byte kind;
           bytes4 seq;
@@ -1686,10 +1688,28 @@ contract Test() {
           }
         }
       `;
+      const checkedPartialEarlySrc = `
+        struct Packet {
+          byte kind;
+          bytes4 seq;
+          bytes payload;
+        }
+        contract PartialEarlyChecked() {
+          function spend(bytes raw) {
+            Packet { kind } = Packet.check(raw);
+            require(kind == 0x01);
+          }
+        }
+      `;
+
+      // Bare partial destructuring stopping at offset 1 (< fixedSize 5) MUST be rejected at compile time!
+      expect(() => compileString(barePartialEarlySrc)).toThrow(InvalidStructOperationError);
+      expect(() => compileString(barePartialEarlySrc)).toThrow(/Packet\.check\(\.\.\.\).*Packet\.unsafe\(\.\.\.\)/);
 
       for (const compile of [(src: string) => compileString(src), (src: string) => compileStringWithIR(src).artifact]) {
         const reachTail = compile(reachingTailSrc);
         expect(countOp(reachTail.bytecode, 'OP_SIZE')).toBe(0);
+        expect(reachTail.debug?.proofObligations).toBeUndefined();
         // Accepts 5 bytes (empty payload) and 6 bytes, rejects 4-byte input via OP_SPLIT!
         expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344')])).toBe(true);
         expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344aa')])).toBe(true);
@@ -1697,13 +1717,15 @@ contract Test() {
 
         const reachFixed = compile(reachLastFixedSrc);
         expect(countOp(reachFixed.bytecode, 'OP_SIZE')).toBe(0);
+        expect(reachFixed.debug?.proofObligations).toBeUndefined();
         expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344')])).toBe(true);
         expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344ff')])).toBe(true);
         expect(evalContractLive(reachFixed.bytecode, [hexToBin('01112233')])).toBe(false);
 
-        const partial = compile(partialEarlySrc);
-        // Partial destructuring stopping at offset 1 (< fixedSize 5) MUST keep OP_SIZE guard!
+        // Explicit Packet.check(raw) on partial destructuring emits OP_SIZE guard and 0 proofObligations!
+        const partial = compile(checkedPartialEarlySrc);
         expect(countOp(partial.bytecode, 'OP_SIZE')).toBe(1);
+        expect(partial.debug?.proofObligations).toBeUndefined();
         expect(evalContractLive(partial.bytecode, [hexToBin('0111223344')])).toBe(true);
         expect(evalContractLive(partial.bytecode, [hexToBin('01112233')])).toBe(false);
       }
@@ -1857,6 +1879,199 @@ contract Test() {
           expect(ob.bytes).toBe(4);
         }
       }
+    });
+
+    it('enforces explicit StructName.check(expr) on fixed-size and dynamic-tail structs with live VM validation and zero proofObligations', () => {
+      const fixedCheckedSrc = `
+        struct LoanState {
+          byte id;
+          bytes4 amount;
+        }
+        contract CheckedFixed() {
+          function spend(bytes raw) {
+            LoanState s = LoanState.check(raw);
+            require(s.id == 0x01 && s.amount == 0x11223344);
+          }
+        }
+      `;
+      const fixedChainedCheckedSrc = `
+        struct LoanState {
+          byte id;
+          bytes4 amount;
+        }
+        contract CheckedChained() {
+          function spend(bytes raw) {
+            require(LoanState.check(raw).amount == 0x11223344);
+          }
+        }
+      `;
+      const fixedDestructureCheckedSrc = `
+        struct LoanState {
+          byte id;
+          bytes4 amount;
+        }
+        contract CheckedDestructure() {
+          function spend(bytes raw) {
+            LoanState { id, amount } = LoanState.check(raw);
+            require(id == 0x01 && amount == 0x11223344);
+          }
+        }
+      `;
+      const dynCheckedSrc = `
+        struct Receipt {
+          byte tag;
+          bytes4 amount;
+          bytes memo;
+        }
+        contract CheckedDyn() {
+          function spend(bytes raw) {
+            Receipt r = Receipt.check(raw);
+            require(r.tag == 0xaa);
+          }
+        }
+      `;
+
+      for (const compile of [(src: string) => compileString(src), (src: string) => compileStringWithIR(src).artifact]) {
+        const fixedArt = compile(fixedCheckedSrc);
+        expect(fixedArt.bytecode).toContain('OP_SIZE OP_5 OP_NUMEQUALVERIFY');
+        expect(fixedArt.debug?.proofObligations).toBeUndefined();
+        expect(evalContractLive(fixedArt.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(fixedArt.bytecode, [hexToBin('01112233')])).toBe(false);
+        expect(evalContractLive(fixedArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+
+        const chainedArt = compile(fixedChainedCheckedSrc);
+        expect(chainedArt.bytecode).toContain('OP_SIZE OP_5 OP_NUMEQUALVERIFY');
+        expect(chainedArt.debug?.proofObligations).toBeUndefined();
+        expect(evalContractLive(chainedArt.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(chainedArt.bytecode, [hexToBin('01112233')])).toBe(false);
+        expect(evalContractLive(chainedArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+
+        const destrArt = compile(fixedDestructureCheckedSrc);
+        expect(countOp(destrArt.bytecode, 'OP_SIZE')).toBe(1);
+        expect(destrArt.debug?.proofObligations).toBeUndefined();
+        expect(evalContractLive(destrArt.bytecode, [hexToBin('0111223344')])).toBe(true);
+        expect(evalContractLive(destrArt.bytecode, [hexToBin('01112233')])).toBe(false);
+        expect(evalContractLive(destrArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+
+        const dynArt = compile(dynCheckedSrc);
+        expect(dynArt.bytecode).toContain('OP_SIZE OP_5 OP_GREATERTHANOREQUAL OP_VERIFY');
+        expect(dynArt.debug?.proofObligations).toBeUndefined();
+        expect(evalContractLive(dynArt.bytecode, [hexToBin('aa11223344')])).toBe(true);
+        expect(evalContractLive(dynArt.bytecode, [hexToBin('aa11223344ff')])).toBe(true);
+        expect(evalContractLive(dynArt.bytecode, [hexToBin('aa112233')])).toBe(false);
+      }
+    });
+
+    it('makes StructName.check(bytesN) and bare StructName(bytesN) zero-op pass-throughs, keeps `check` as a contextual identifier, and rejects invalid casts', () => {
+      const zeroOpSrc = `
+        struct Fixed5 {
+          byte check;
+          bytes4 data;
+        }
+        struct Dyn5 {
+          byte tag;
+          bytes4 data;
+          bytes tail;
+        }
+        struct OnlyTail {
+          bytes payload;
+        }
+        contract ZeroOpCasts() {
+          function check(bytes5 exact, bytes8 longer, bytes raw, int check) {
+            Fixed5 f1 = Fixed5(exact);
+            Fixed5 f2 = Fixed5.check(exact);
+            Fixed5 f3 = Fixed5.check(f1);
+            Dyn5 d1 = Dyn5(exact);
+            Dyn5 d2 = Dyn5(longer);
+            Dyn5 d3 = Dyn5.check(longer);
+            Dyn5 d4 = Dyn5.check(d1);
+            OnlyTail t = OnlyTail(raw);
+            require(f1.check == f2.check && f2.check == f3.check);
+            require(d1.tag == d2.tag && d3.tag == d4.tag);
+            require(t.payload == raw && check >= 0);
+          }
+        }
+      `;
+      const art = compileString(zeroOpSrc, { enforceFunctionParameterTypes: false });
+      expect(countOp(art.bytecode, 'OP_SIZE')).toBe(0);
+      expect(art.debug?.proofObligations).toBeUndefined();
+
+      // Flow-sensitive narrowing (`require(raw.length == 5)`) allows zero-op bare StructName(raw)
+      const narrowedSrc = `
+        struct Fixed5 { byte a; bytes4 b; }
+        contract Narrowed() {
+          function spend(bytes raw) {
+            require(raw.length == 5);
+            Fixed5 f = Fixed5(raw);
+            Fixed5 { a, b } = raw;
+            require(f.a == a && f.b == b);
+          }
+        }
+      `;
+      const narrowedArt = compileString(narrowedSrc);
+      // Only the user's explicit `require(raw.length == 5)` emits OP_SIZE (1 total, not 3!)
+      expect(countOp(narrowedArt.bytecode, 'OP_SIZE')).toBe(1);
+      expect(narrowedArt.debug?.proofObligations).toBeUndefined();
+
+      // Bare StructName(unboundedBytes) rejected for fixed-size & dynamic-tail structs
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(bytes raw) { Fixed5 f = Fixed5(raw); require(f.a == 0x01); } }
+        `),
+      ).toThrow(InvalidStructOperationError);
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(bytes raw) { Fixed5 f = Fixed5(raw); require(f.a == 0x01); } }
+        `),
+      ).toThrow(/Fixed5\.check\(\.\.\.\).*Fixed5\.unsafe\(\.\.\.\)/);
+
+      expect(() =>
+        compileString(`
+          struct Dyn5 { byte a; bytes4 b; bytes tail; }
+          contract Bad() { function spend(bytes raw) { Dyn5 d = Dyn5(raw); require(d.a == 0x01); } }
+        `),
+      ).toThrow(InvalidStructOperationError);
+
+      // Bare fixed-size destructuring on unbounded bytes rejected
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(bytes raw) { Fixed5 { a, b } = raw; require(a == 0x01 && b == 0x00000000); } }
+        `),
+      ).toThrow(InvalidStructOperationError);
+
+      // StructName.check(...) rejects mismatched bounded sizes, non-bytes, and wrong arity
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(bytes4 x) { Fixed5 f = Fixed5.check(x); require(f.a == 0x01); } }
+        `),
+      ).toThrow(CastTypeError);
+      expect(() =>
+        compileString(`
+          struct Dyn5 { byte a; bytes4 b; bytes tail; }
+          contract Bad() { function spend(bytes4 x) { Dyn5 d = Dyn5.check(x); require(d.a == 0x01); } }
+        `),
+      ).toThrow(CastTypeError);
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(int n) { Fixed5 f = Fixed5.check(n); require(f.a == 0x01); } }
+        `),
+      ).toThrow(CastTypeError);
+      expect(() =>
+        compileString(`
+          struct Fixed5 { byte a; bytes4 b; }
+          contract Bad() { function spend(bytes a, bytes b) { Fixed5 f = Fixed5.check(a, b); require(f.a == 0x01); } }
+        `),
+      ).toThrow(InvalidStructOperationError);
+      expect(() =>
+        compileString(`
+          contract Bad() { function spend(bytes raw) { bytes x = MissingStruct.check(raw); require(x == raw); } }
+        `),
+      ).toThrow(UndefinedReferenceError);
     });
   });
 });

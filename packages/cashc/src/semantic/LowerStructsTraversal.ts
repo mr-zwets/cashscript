@@ -269,21 +269,22 @@ export class LowerStructsTraversal extends AstTraversal {
   }
 
   visitFunctionCall(node: FunctionCallNode): Node {
-    // Explicit struct cast `StructName(bytesExpr)` or `StructName.unsafe(bytesExpr)`:
+    // Explicit struct cast `StructName(bytesExpr)`, `StructName.check(bytesExpr)`, or `StructName.unsafe(bytesExpr)`:
+    // - Bare `StructName(expr)` is only allowed for statically sized inputs (or `fixedSize === 0`) and emits 0 check opcodes.
+    // - `StructName.check(expr)` emits a runtime length guard (`== fixedSize` or `>= fixedSize`) for unbounded `bytes`
+    //   and is a 0-op pass-through when the static type already proves length.
     // - `StructName.unsafe(expr)` emits zero extra opcodes (no runtime length guard) and attaches a
     //   ProofObligation on the unsafe CastNode whenever the argument's static type does not prove length.
-    // - Statically sized inputs (`bytesN` or matching `StructType`) emit zero extra opcodes.
-    // - Unbounded `bytes` inputs on safe `StructName(expr)` emit a runtime length guard (`== fixedSize` or `>= fixedSize`).
     if (node.identifier.symbol?.symbolType === SymbolType.STRUCT) {
       const structType = node.identifier.symbol.type as StructType;
       const rawArgType = node.parameters[0].type;
       let loweredArg = this.visit(node.parameters[0]) as ExpressionNode;
 
-      if (!node.isUnsafeStructCast && needsRuntimeLengthCheck(rawArgType, structType)) {
+      if (node.isCheckedStructCast && needsRuntimeLengthCheck(rawArgType, structType)) {
         if (!this.canHoistStatements) {
           throw new InvalidStructOperationError(
             node,
-            `Cannot perform runtime-checked cast '${structType.name}(...)' inside a loop header; ` +
+            `Cannot perform runtime-checked cast '${structType.name}.check(...)' inside a loop header; ` +
               'narrow the bytes length first or bind it in a variable',
           );
         }
@@ -423,10 +424,11 @@ export class LowerStructsTraversal extends AstTraversal {
 
   // Lowers `StructName { f1, f2, ... } = expr;` into a minimal sequential OP_SPLIT chain that
   // stops at the rightmost destructured field and fuses the final split when extracting the last two
-  // adjacent fields. Unbounded `bytes` inputs receive a runtime length check before splitting.
+  // adjacent fields. TypeCheckTraversal guarantees no hidden `OP_SIZE` guard is ever needed here:
+  // `expr` is either statically sized, an explicit `StructName.check(...)` / `StructName.unsafe(...)`,
+  // or a dynamic-tail struct whose OP_SPLIT chain reaches `fixedSize` (Unlock 1).
   private lowerStructDestructuring(node: StructDestructuringNode): StatementNode[] {
     const structType = node.structIdentifier.symbol!.type as StructType;
-    const rawExprType = node.expression.type;
     const loweredExpr = this.visit(node.expression) as ExpressionNode;
 
     const selected = node.targets
@@ -446,27 +448,6 @@ export class LowerStructsTraversal extends AstTraversal {
 
     let cursor = 0;
     let currentExpr = loweredExpr;
-
-    // Unlock 1: When destructuring a checked dynamic-tail struct whose emitted OP_SPLIT chain reaches
-    // `fixedSize` (i.e. rightmost selected field is either the last fixed field or the dynamic tail
-    // starting at `fixedSize`), OP_SPLIT at cumulative offset `fixedSize` already aborts if length < fixedSize,
-    // making an explicit `OP_SIZE N OP_GREATERTHANOREQUAL OP_VERIFY` redundant!
-    const rightmost = selected[selected.length - 1];
-    const destructuringReachesFixedSize =
-      structType.hasDynamicTail &&
-      (rightmost.layout.offset === structType.fixedSize ||
-        (rightmost.layout.size !== undefined && rightmost.layout.offset + rightmost.layout.size === structType.fixedSize));
-
-    if (needsRuntimeLengthCheck(rawExprType, structType) && !destructuringReachesFixedSize) {
-      if (loweredExpr instanceof IdentifierNode) {
-        statements.push(createLengthRequire(cloneExpression(loweredExpr), structType, node.location));
-      } else {
-        const tempSymbol = this.createTempSymbol(structType.underlyingType, loweredExpr, node.location);
-        statements.push(createTempVarDef(tempSymbol, loweredExpr, node.location));
-        statements.push(createLengthRequire(createTempRef(tempSymbol, node.location), structType, node.location));
-        currentExpr = createTempRef(tempSymbol, node.location);
-      }
-    }
 
     for (let i = 0; i < selected.length; i += 1) {
       const { target, fieldIndex, layout } = selected[i];
@@ -693,8 +674,30 @@ function lowerType(type: Type): Type {
   return type;
 }
 
-function needsRuntimeLengthCheck(rawType: Type | undefined, structType: StructType): boolean {
+export function needsRuntimeLengthCheck(rawType: Type | undefined, structType: StructType): boolean {
   return rawType instanceof BytesType && rawType.bound === undefined && structType.fixedSize > 0;
+}
+
+// Unlock 1: When destructuring a dynamic-tail struct whose emitted OP_SPLIT chain reaches `fixedSize`
+// (i.e. rightmost selected field is either the last fixed field ending at `fixedSize` or the dynamic tail
+// starting at `fixedSize`), OP_SPLIT at cumulative offset `fixedSize` already aborts if length < fixedSize,
+// enforcing the minimum length with zero extra opcodes.
+export function destructuringReachesFixedSize(structType: StructType, targets: readonly { fieldName: string }[]): boolean {
+  if (!structType.hasDynamicTail || targets.length === 0) return false;
+  let rightmostIndex = -1;
+  let rightmostLayout: StructFieldLayout | undefined;
+  for (const target of targets) {
+    const fieldIndex = structType.fields.findIndex((field) => field.name === target.fieldName);
+    if (fieldIndex > rightmostIndex) {
+      rightmostIndex = fieldIndex;
+      rightmostLayout = structType.fields[fieldIndex];
+    }
+  }
+  if (!rightmostLayout) return false;
+  return (
+    rightmostLayout.offset === structType.fixedSize ||
+    (rightmostLayout.size !== undefined && rightmostLayout.offset + rightmostLayout.size === structType.fixedSize)
+  );
 }
 
 function needsProofObligation(rawType: Type | undefined, structType: StructType): boolean {
@@ -1111,6 +1114,8 @@ function cloneExpression(node: ExpressionNode): ExpressionNode {
     );
     clone.location = node.location;
     clone.type = node.type;
+    clone.isUnsafeStructCast = node.isUnsafeStructCast;
+    clone.isCheckedStructCast = node.isCheckedStructCast;
     return clone;
   }
 

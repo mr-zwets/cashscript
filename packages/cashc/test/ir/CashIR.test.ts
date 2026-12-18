@@ -985,7 +985,7 @@ describe('CashIR v2 optimising backend', () => {
       }
       contract StructChain() {
         function update(bytes packed, int delta, bytes expectedOut) {
-          State s = State(packed);
+          State s = State.check(packed);
           require(s.version == 0x01);
           int a = int(s.fieldA);
           int b = int(s.fieldB);
@@ -1052,7 +1052,7 @@ describe('CashIR v2 optimising backend', () => {
       }
       contract SpanPrefixChain() {
         function update(bytes packed, int delta, bytes expectedOut) {
-          State s = State(packed);
+          State s = State.check(packed);
           require(s.version == 0x01);
           int a = int(s.fieldA);
           int b = int(s.fieldB);
@@ -1590,5 +1590,290 @@ describe('CashIR v2 optimising backend', () => {
     // 4-byte `raw` succeeds in both Stock and CashIR v2
     expect(evalContract(stock.bytecode, [Uint8Array.of(0xff, 0xff, 0xff, 0xff)])).toBe(true);
     expect(evalContract(ir.bytecode, [Uint8Array.of(0xff, 0xff, 0xff, 0xff)])).toBe(true);
+  });
+
+  it('eliminates dead uintN/intN unpacks via bounded OP_BIN2NUM totality while preserving unbounded traps', () => {
+    const deadUintSrc = `
+      pragma cashscript ^0.14.0;
+      struct Packet {
+        uint32 header;
+        int32 payload;
+      }
+      contract DeadUintUnpack() {
+        function spend(Packet p) {
+          Packet { unused header, payload } = p;
+          require(payload > 0);
+        }
+      }
+    `;
+    const deadIr = compileStringWithIR(deadUintSrc).artifact;
+    const deadOps = asmToScript(deadIr.bytecode);
+    // Only ONE OP_BIN2NUM (for `payload`) and ZERO OP_CAT (dead `header + 0x00` unpack completely eliminated!)
+    expect(deadOps.filter((op) => op === Op.OP_BIN2NUM)).toHaveLength(1);
+    expect(deadOps.filter((op) => op === Op.OP_CAT)).toHaveLength(0);
+    expect(evalContract(deadIr.bytecode, [new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00])])).toBe(true);
+    expect(evalContract(deadIr.bytecode, [new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00])])).toBe(false);
+
+    // Dead uint32 unpack from UNBOUNDED bytes must drop `00 OP_CAT OP_BIN2NUM` while preserving `OP_SPLIT` length trap
+    const unboundedSrc = `
+      pragma cashscript ^0.14.0;
+      contract UnboundedDeadUint() {
+        function spend(bytes raw, int x) {
+          int unused u = int(raw.split(4)[0] + 0x00);
+          require(x > 0);
+        }
+      }
+    `;
+    const unbIr = compileStringWithIR(unboundedSrc).artifact;
+    const unbOps = asmToScript(unbIr.bytecode);
+    expect(unbOps.filter((op) => op === Op.OP_BIN2NUM)).toHaveLength(0);
+    expect(unbOps.filter((op) => op === Op.OP_CAT)).toHaveLength(0);
+    // Must still trap when `raw` has < 4 bytes!
+    expect(evalContract(unbIr.bytecode, [new Uint8Array([1, 2, 3]), encodeInt(1n)])).toBe(false);
+    expect(evalContract(unbIr.bytecode, [new Uint8Array([1, 2, 3, 4]), encodeInt(1n)])).toBe(true);
+  });
+
+  it('collapses uintN equality/constant comparisons and signed non-zero constant comparisons while guarding -0', () => {
+    const uintCmpSrc = `
+      pragma cashscript ^0.14.0;
+      struct Rec {
+        uint32 a;
+        uint32 b;
+        uint8 tag;
+        int8 kind;
+        int16 zeroCheck;
+      }
+      contract WidthComparisons() {
+        function verify(Rec r) {
+          require(r.a == r.b);
+          require(r.a == 42);
+          require(r.tag >= 0);
+          require(r.kind == 5);
+          require(r.zeroCheck == 0);
+        }
+      }
+    `;
+    const cmpStock = compileString(uintCmpSrc);
+    const cmpIr = compileStringWithIR(uintCmpSrc).artifact;
+    const cmpOps = asmToScript(cmpIr.bytecode);
+    // Only `r.zeroCheck == 0` keeps OP_BIN2NUM (because signed -0 0x0080 == 0!); all uintN & non-zero int8 collapse to OP_EQUAL
+    expect(cmpOps.filter((op) => op === Op.OP_BIN2NUM)).toHaveLength(1);
+    expect(cmpOps.filter((op) => op === Op.OP_CAT)).toHaveLength(0);
+
+    // Valid input with signed -0 (0x0080) in `zeroCheck` MUST succeed in both Stock and CashIR v2
+    const okNegZero = new Uint8Array([42, 0, 0, 0, 42, 0, 0, 0, 0xff, 5, 0x00, 0x80]);
+    expect(evalContract(cmpStock.bytecode, [okNegZero])).toBe(true);
+    expect(evalContract(cmpIr.bytecode, [okNegZero])).toBe(true);
+
+    // Mismatched `a != b` fails
+    const badEq = new Uint8Array([42, 0, 0, 0, 43, 0, 0, 0, 0xff, 5, 0x00, 0x00]);
+    expect(evalContract(cmpStock.bytecode, [badEq])).toBe(false);
+    expect(evalContract(cmpIr.bytecode, [badEq])).toBe(false);
+  });
+
+  it('elides dominated non-zero intN round-trips, fuses zero-padded OP_CAT chains, and preserves -0 canonicalization', () => {
+    const rtSrc = `
+      pragma cashscript ^0.14.0;
+      struct State {
+        int16 rate;
+        int16 maybeZero;
+        int64 z1;
+        int64 z2;
+        int64 z3;
+      }
+      contract DominatedRoundTrip() {
+        function update(bytes2 rate, bytes2 maybeZero, bytes28 expected) {
+          require(int(rate) >= 100);
+          require(int(maybeZero) >= 0);
+          State next = State({
+            rate: int(rate),
+            maybeZero: int(maybeZero),
+            z1: 0,
+            z2: 0,
+            z3: 0,
+          });
+          require(next == expected);
+        }
+      }
+    `;
+    const rtStock = compileString(rtSrc);
+    const rtIr = compileStringWithIR(rtSrc).artifact;
+    const rtOps = asmToScript(rtIr.bytecode);
+    // `rate` round-trip elided (dominated by `>= 100`), `maybeZero` KEPT (`>= 0` allows -0!), and `z1+z2+z3` fused into 1 OP_NUM2BIN(0, 24)
+    expect(rtOps.filter((op) => op === Op.OP_NUM2BIN)).toHaveLength(2);
+
+    // `-0` (`0x0080`) in `maybeZero` MUST still canonicalize to `0x0000` in both Stock and CashIR v2
+    const rateBytes = new Uint8Array([0x64, 0x00]); // 100
+    const negZero2 = new Uint8Array([0x00, 0x80]); // -0
+    const expected = new Uint8Array(28);
+    expected.set(rateBytes, 0);
+    // bytes 2..27 are all 0x00 (canonicalized +0 plus 24 zero bytes)
+    expect(evalContract(rtStock.bytecode, [rateBytes, negZero2, expected])).toBe(true);
+    expect(evalContract(rtIr.bytecode, [rateBytes, negZero2, expected])).toBe(true);
+  });
+
+  it('applies algebraic, zero-padded OP_CAT, boolean factoring, OP_WITHIN, finite-prefix split fusion, and frontier LICM passes soundly', () => {
+    // 1. Algebraic identities (0 - x, x * -1, rational GCD reduction on bounded ints, zero-padded OP_CAT fusion)
+    const algSrc = `
+      pragma cashscript ^0.14.0;
+      function feeQuarter(int amount) returns (int) {
+        return (amount * 2500) / 10000;
+      }
+      contract AlgZeroCat() {
+        function spend(bytes8 rawAmt, int x, bytes4 tag, bytes29 expected) {
+          int amt = int(rawAmt);
+          int q = feeQuarter(amt);
+          require(q == amt / 4);
+          require(0 - x == x * (-1));
+          bytes zero16 = toPaddedBytes(0, 8) + toPaddedBytes(0, 8);
+          bytes zero25 = zero16 + toPaddedBytes(0, 8) + 0x00;
+          require(tag + zero25 == expected);
+        }
+      }
+    `;
+    const algIr = compileStringWithIR(algSrc).artifact;
+    const algOps = asmToScript(algIr.bytecode);
+    // `(amount * 2500) / 10000` reduces to `amount / 4` (no OP_MUL!)
+    expect(algOps.filter((op) => op === Op.OP_MUL)).toHaveLength(0);
+    // Consecutive zero-padded OP_NUM2BIN + 0x00 fuse into a single OP_NUM2BIN(0, 25)
+    expect(algOps.filter((op) => op === Op.OP_NUM2BIN)).toHaveLength(1);
+    const amtBytes = new Uint8Array([0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    const negAmtBytes = new Uint8Array([0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]); // -9
+    const tag = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+    const expected29 = new Uint8Array(29);
+    expected29.set(tag, 0);
+    expect(evalContract(algIr.bytecode, [negAmtBytes, encodeInt(7n), tag, expected29])).toBe(true);
+    expect(evalContract(algIr.bytecode, [amtBytes, encodeInt(-123n), tag, expected29])).toBe(true);
+
+    // 2. OP_WITHIN synthesis + boolean factoring + x == 0 -> OP_NOT on valid VM numbers
+    const boolSrc = `
+      pragma cashscript ^0.14.0;
+      contract WithinAndFactor() {
+        function spend(bytes4 aBytes, bytes4 bBytes, bytes4 cBytes, bytes4 dBytes) {
+          int a = int(aBytes);
+          int b = int(bBytes);
+          int c = int(cBytes);
+          int d = int(dBytes);
+          require(a >= 10 && a < 100);
+          bool same = a == b;
+          bool r1 = same && c > d;
+          bool r2 = same && c == d && a == 0;
+          require(a < b || r1 || r2);
+        }
+      }
+    `;
+    const boolStock = compileString(boolSrc);
+    const boolIr = compileStringWithIR(boolSrc).artifact;
+    const boolOps = asmToScript(boolIr.bytecode);
+    expect(boolOps.filter((op) => op === Op.OP_WITHIN)).toHaveLength(1);
+    // Factored boolean chain eliminates one OP_BOOLAND compared to unfactored form
+    expect(boolOps.filter((op) => op === Op.OP_BOOLAND).length).toBeLessThanOrEqual(2);
+    const i4 = (n: number): Uint8Array => {
+      const b = new Uint8Array(4);
+      const enc = encodeInt(BigInt(n));
+      b.set(enc);
+      return b;
+    };
+    expect(evalContract(boolIr.bytecode, [i4(20), i4(20), i4(5), i4(3)])).toBe(true);
+    expect(evalContract(boolStock.bytecode, [i4(20), i4(20), i4(5), i4(3)])).toBe(true);
+    expect(evalContract(boolIr.bytecode, [i4(20), i4(20), i4(3), i4(5)])).toBe(false);
+    expect(evalContract(boolStock.bytecode, [i4(20), i4(20), i4(3), i4(5)])).toBe(false);
+    expect(evalContract(boolIr.bytecode, [i4(5), i4(20), i4(5), i4(3)])).toBe(false);
+
+    // 3. Finite-prefix split-chain fusion: nested fixed prefix slices fuse without losing outer length check
+    const nestedSrc = `
+      pragma cashscript ^0.14.0;
+      struct InnerHeader {
+        byte tag;
+        bytes4 a;
+        bytes4 b;
+        byte flag;
+      }
+      struct Envelope {
+        InnerHeader header;
+        bytes tail;
+      }
+      contract FinitePrefixFusion() {
+        function spend(bytes raw, bytes4 expectedB) {
+          Envelope env = Envelope.unsafe(raw);
+          require(env.header.tag == 0x01);
+          require(env.header.flag == 0x00);
+          require(env.header.b == expectedB);
+        }
+      }
+    `;
+    const nestedStock = compileString(nestedSrc);
+    const nestedIr = compileStringWithIR(nestedSrc).artifact;
+    expect(scriptToBytecode(asmToScript(nestedIr.bytecode)).length).toBeLessThan(
+      scriptToBytecode(asmToScript(nestedStock.bytecode)).length,
+    );
+    const validRaw = new Uint8Array([0x01, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x00, 0xff]);
+    const expB = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+    expect(evalContract(nestedIr.bytecode, [validRaw, expB])).toBe(true);
+    // Too short (< 10 bytes) MUST still trap identically to stock
+    expect(evalContract(nestedStock.bytecode, [validRaw.slice(0, 9), expB])).toBe(false);
+    expect(evalContract(nestedIr.bytecode, [validRaw.slice(0, 9), expB])).toBe(false);
+
+    // 4. Frontier-exact LICM: intermediate split parts consumed only by hoisted loop invariants are NOT hoisted
+    const licmSrc = `
+      pragma cashscript ^0.14.0;
+      contract FrontierLicm() {
+        function spend(bytes12 packed, int n) {
+          (bytes4 aBytes, bytes8 rest) = packed.split(4);
+          (bytes4 bBytes, bytes4 cBytes) = rest.split(4);
+          int a = int(aBytes);
+          int b = int(bBytes);
+          int c = int(cBytes);
+          int acc = 0;
+          int i = n;
+          do {
+            acc = acc + a + b + c;
+            i = i - 1;
+          } while (i > 0);
+          require(acc == (a + b + c) * n);
+        }
+      }
+    `;
+    const licmRes = compileStringWithIR(licmSrc);
+    const loopStmt = licmRes.ir.functions[0].body.statements.find((s) => s.kind === 'Loop');
+    expect(loopStmt?.kind).toBe('Loop');
+    if (loopStmt?.kind === 'Loop') {
+      // Only frontier numeric values (not intermediate SplitParts) should be hoisted
+      for (const hId of loopStmt.hoisted) {
+        const hNode = licmRes.ir.functions[0].values.get(hId);
+        expect(hNode?.kind).not.toBe('SplitPart');
+      }
+    }
+    const packed12 = new Uint8Array([0x02, 0, 0, 0, 0x03, 0, 0, 0, 0x05, 0, 0, 0]);
+    expect(evalContract(licmRes.artifact.bytecode, [packed12, encodeInt(3n)])).toBe(true);
+  });
+
+  it('does not treat unchecked unsafe_bytesN(unboundedRaw) casts as bounded integer width and preserves 10 KB OP_MUL overflow traps', () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract UncheckedBytesCast() {
+        function spend(bytes raw) {
+          bytes4 b = unsafe_bytes4(raw);
+          int x = int(b);
+          require((x * 2) / 2 == x);
+        }
+      }
+    `;
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src).artifact;
+
+    // OP_MUL must NOT be eliminated because `unsafe_bytes4(raw)` emits zero opcodes and does not bound `raw`'s runtime length.
+    expect(asmToScript(ir.bytecode).filter((op) => op === Op.OP_MUL).length).toBeGreaterThanOrEqual(1);
+
+    // 10,000-byte maximum positive VM integer (`0xff...ff7f`): `x * 2` overflows the 10,000-byte VM limit and MUST trap.
+    const max10KbInt = new Uint8Array(10_000).fill(0xff);
+    max10KbInt[9_999] = 0x7f;
+    expect(evalContract(stock.bytecode, [max10KbInt])).toBe(false);
+    expect(evalContract(ir.bytecode, [max10KbInt])).toBe(false);
+
+    // Valid small input still passes identically on both compilers.
+    const small4 = new Uint8Array([0x2a, 0x00, 0x00, 0x00]);
+    expect(evalContract(stock.bytecode, [small4])).toBe(true);
+    expect(evalContract(ir.bytecode, [small4])).toBe(true);
   });
 });

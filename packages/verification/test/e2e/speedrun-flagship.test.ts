@@ -1,10 +1,7 @@
 // Unified Speedrun Flagship Showcase (Tracks A + B + C):
 //   1. `#27` Structs + `CashIR` v2 (`#508`) + Seam A (`artifact.structs`) + `QF_NIA` Economic Verifier (`#528`)
-//   2. Real compiled `.cash` bytecode (BOTH stock `cashc` AND `CashIR` v2) -> Z3 Discharge -> Lean 4.20.0 Unbounded ∀ n, m (Seam B, `#509`)
-//   3. `#27` Structs + Typed Inline `asm function` (`#214`/`#157`) + `CashIR` v2 (`--ir`) + `--mast` (`#348`) Live BCH_2026_05 VM
+//   2. `#27` Structs + Typed Inline `asm function` (`#214`/`#157`) + `CashIR` v2 (`--ir`) + `--mast` (`#348`) Live BCH_2026_05 VM
 
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -19,22 +16,15 @@ import { asmToScript, calculateBytesize, encodeInt, Op, scriptToBytecode } from 
 import {
   buildMastLockingBytecodeP2SH32,
   buildMastUnlockingBytecodeP2SH32,
-  compileFile,
-  compileFileWithIR,
   compileMastString,
   compileString,
   compileStringWithIR,
 } from 'cashc';
-import { dischargeAndExportLean, parseSystemCash, verifyEconomicInvariants } from '../../src/index.js';
+import { parseSystemCash, verifyEconomicInvariants } from '../../src/index.js';
 import type { Artifact } from '../../src/engine/script/wholeSystem.js';
-import { certifyBytecodeWithLean } from '../../src/lean/bytecodeCert.js';
-import { isLeanAvailable, resolveLeanBin } from '../../src/lean/leanRunner.js';
 import { Z3_BIN } from '../support/corpus.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PROTOCOL_DIR = path.resolve(HERE, '../../examples/vault-protocol');
-const LEAN_BIN = resolveLeanBin();
-const HAS_LEAN = isLeanAvailable(LEAN_BIN);
 
 const STRUCT_LOAN_VAULT_SRC = `
   pragma cashscript ^0.14.0;
@@ -54,10 +44,8 @@ const STRUCT_LOAN_VAULT_SRC = `
 
   contract StructLoanVault() {
     function borrow(int extraDebt, int collateralDelta) {
-      require(tx.inputs[0].nftCommitment.length == 18);
-      require(tx.inputs[1].nftCommitment.length == 9);
-      LoanVault loan = LoanVault(tx.inputs[0].nftCommitment);
-      PriceOracle oracle = PriceOracle(tx.inputs[1].nftCommitment);
+      LoanVault loan = LoanVault.check(tx.inputs[0].nftCommitment);
+      PriceOracle oracle = PriceOracle.check(tx.inputs[1].nftCommitment);
       require(loan.id == 0x01);
       require(oracle.id == 0x02);
       int curDebt = int(loan.debt);
@@ -258,101 +246,7 @@ describe('Speedrun Unified Flagship Showcase (Tracks A + B + C)', () => {
     },
   );
 
-  describe.skipIf(Z3_BIN === undefined || !HAS_LEAN)(
-    '2. Real Bytecode (stock cashc & CashIR v2) -> Z3 Discharge -> Lean 4.20.0 Unbounded ∀ n, m (Seam B, #509)',
-    () => {
-      it('certifies all 4 vault-protocol contracts with 0 sorryAx for BOTH stock cashc and CashIR v2', async () => {
-        const paths = {
-          mintGuard: path.join(PROTOCOL_DIR, 'MintGuard.cash'),
-          minter: path.join(PROTOCOL_DIR, 'Minter.cash'),
-          vault: path.join(PROTOCOL_DIR, 'Vault.cash'),
-          proof: path.join(PROTOCOL_DIR, 'Proof.cash'),
-        };
-
-        const variants: Array<{
-          label: string;
-          contracts: { mintGuard: Artifact; minter: Artifact; vault: Artifact; proof: Artifact };
-        }> = [
-          {
-            label: 'UnifiedStockVault',
-            contracts: {
-              mintGuard: compileFile(paths.mintGuard) as Artifact,
-              minter: compileFile(paths.minter) as Artifact,
-              vault: compileFile(paths.vault) as Artifact,
-              proof: compileFile(paths.proof) as Artifact,
-            },
-          },
-          {
-            label: 'UnifiedCashIRVault',
-            contracts: {
-              mintGuard: compileFileWithIR(paths.mintGuard).artifact as Artifact,
-              minter: compileFileWithIR(paths.minter).artifact as Artifact,
-              vault: compileFileWithIR(paths.vault).artifact as Artifact,
-              proof: compileFileWithIR(paths.proof).artifact as Artifact,
-            },
-          },
-        ];
-
-        for (const variant of variants) {
-          const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `speedrun-lean-${variant.label}-`));
-          try {
-            const report = await dischargeAndExportLean({
-              systemName: variant.label,
-              contracts: variant.contracts,
-              bound: { inputs: 4, outputs: 6 },
-              z3: Z3_BIN,
-              leanBin: LEAN_BIN,
-              outDir,
-            });
-            expect(report.status).toBe('CERTIFIED');
-            expect(report.rejectedContracts).toEqual([]);
-            expect(report.discharges).toHaveLength(4);
-            for (const d of report.discharges) {
-              expect(d.status).toBe('PROVED');
-              expect(d.positiveControl).toBe('REACHABLE');
-            }
-            expect(report.lean?.sorryFree).toBe(true);
-            expect(report.lean?.standardAxiomsOnly).toBe(true);
-            expect(report.lean?.axiomsOutput).not.toContain('sorryAx');
-            expect(report.lean?.axiomsOutput).not.toContain('trustCompiler');
-            expect(report.lean?.axiomsOutput).toContain(`${variant.label}_authority_confinement_unbounded`);
-            expect(report.lean?.axiomsOutput).toContain(`${variant.label}_single_use_proof_consumed_unbounded`);
-            expect(report.lean?.axiomsOutput).toContain(`${variant.label}_all_outputs_honest_unbounded`);
-          } finally {
-            fs.rmSync(outDir, { recursive: true, force: true });
-          }
-        }
-
-        // Zero-Z3 exact-bytecode regression certification directly in Lean 4 CashVM kernel on stock compiled contracts
-        const certOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'speedrun-lean-bytecode-cert-'));
-        try {
-          const certReport = certifyBytecodeWithLean({
-            systemName: 'UnifiedDirectVault',
-            contracts: variants[0].contracts,
-            leanBin: LEAN_BIN,
-            outDir: certOutDir,
-          });
-          expect(certReport.status).toBe('CERTIFIED');
-          expect(certReport.zeroZ3Trust).toBe(true);
-          expect(certReport.sorryFree).toBe(true);
-          expect(certReport.standardAxiomsOnly).toBe(true);
-          expect(certReport.axiomAudits).toHaveLength(10);
-          expect(certReport.axiomsOutput).not.toContain('sorryAx');
-          expect(certReport.axiomsOutput).not.toContain('trustCompiler');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_authority_confinement_from_bytecode_unbounded');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_single_use_proof_from_bytecode_unbounded');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_all_outputs_honest_from_bytecode_unbounded');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_policy_forever');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_never_leaks_forever');
-          expect(certReport.axiomsOutput).toContain('UnifiedDirectVault_vault_minter_cap_never_leaks_forever');
-        } finally {
-          fs.rmSync(certOutDir, { recursive: true, force: true });
-        }
-      });
-    },
-  );
-
-  describe('3. #27 Structs + Inline asm function (#214) + CashIR v2 (--ir) + --mast (#348) Live BCH_2026_05 VM', () => {
+  describe('2. #27 Structs + Inline asm function (#214) + CashIR v2 (--ir) + --mast (#348) Live BCH_2026_05 VM', () => {
     it('executes struct + inline asm MAST arms live on BCH_2026_05 VM for both stock and CashIR v2 leaves and rejects tampered proofs', () => {
       const preimage = new TextEncoder().encode('speedrun-unified-preimage');
       const expectedDigest = sha256.hash(sha256.hash(preimage));

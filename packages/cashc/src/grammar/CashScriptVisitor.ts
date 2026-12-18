@@ -61,6 +61,7 @@ import { SliceContext } from "./CashScriptParser.js";
 import { StructWithContext } from "./CashScriptParser.js";
 import { TupleIndexOpContext } from "./CashScriptParser.js";
 import { UnsafeStructCastContext } from "./CashScriptParser.js";
+import { CheckedStructCastContext } from "./CashScriptParser.js";
 import { InstantiationContext } from "./CashScriptParser.js";
 import { FieldAccessContext } from "./CashScriptParser.js";
 import { NullaryOpContext } from "./CashScriptParser.js";
@@ -444,6 +445,13 @@ export default class CashScriptVisitor<Result> extends ParseTreeVisitor<Result> 
 	 * @return the visitor result
 	 */
 	visitUnsafeStructCast?: (ctx: UnsafeStructCastContext) => Result;
+	/**
+	 * Visit a parse tree produced by the `CheckedStructCast`
+	 * labeled alternative in `CashScriptParser.expression`.
+	 * @param ctx the parse tree
+	 * @return the visitor result
+	 */
+	visitCheckedStructCast?: (ctx: CheckedStructCastContext) => Result;
 	/**
 	 * Visit a parse tree produced by the `Instantiation`
 	 * labeled alternative in `CashScriptParser.expression`.

@@ -29,17 +29,15 @@ contract TransferWithTimeout(bytes20 senderPkh, bytes20 recipientPkh, int timeou
     require(tx.time >= timeout);
   }
 }`,
-    asmBytecode: 'OP_3 OP_PICK OP_0 OP_NUMEQUAL OP_IF OP_5 OP_ROLL OP_5 OP_PICK OP_CHECKSIGVERIFY OP_4 OP_ROLL OP_HASH160 OP_ROT OP_EQUAL OP_NIP OP_NIP OP_NIP OP_ELSE OP_3 OP_ROLL OP_1 OP_NUMEQUALVERIFY OP_DUP deadbeefdeadbeefdeadbeefdeadbeefdeadbeef OP_EQUALVERIFY OP_2 OP_PICK OP_3 OP_PICK OP_NUMEQUALVERIFY OP_4 OP_PICK OP_5 OP_PICK OP_EQUALVERIFY OP_3 OP_PICK OP_4 OP_PICK OP_EQUALVERIFY OP_4 OP_ROLL OP_4 OP_PICK OP_CHECKSIGVERIFY OP_3 OP_ROLL OP_HASH160 OP_EQUALVERIFY OP_SWAP OP_CHECKLOCKTIMEVERIFY OP_2DROP OP_1 OP_ENDIF',
-    sourceMap: '3:2:6:3;;;;;4:21:4:22;;:24::33;;:4::36:1;5:20:5:29:0;;:12::30:1;:34::46:0;:4::48:1;3:45:6:3;;;:2;8::16::0;;;;9:12:9:21;:25::67;:4::69:1;10:12:10:19:0;;:23::30;;:4::32:1;11:12:11:13:0;;:17::18;;:4::20:1;12:12:12:21:0;;:25::34;;:4::36:1;13:21:13:22:0;;:24::33;;:4::36:1;14:20:14:29:0;;:12::30:1;:4::45;15:23:15:30:0;:4::32:1;8:44:16:3;;2:0:17:1',
-    sourceTags: '15:17:sc',
+    asmBytecode: 'OP_3 OP_PICK OP_0 OP_NUMEQUAL OP_IF OP_5 OP_ROLL OP_5 OP_PICK OP_CHECKSIGVERIFY OP_4 OP_ROLL OP_HASH160 OP_NIP OP_EQUAL OP_NIP OP_NIP OP_ELSE OP_3 OP_ROLL OP_1 OP_NUMEQUALVERIFY OP_DUP deadbeefdeadbeefdeadbeefdeadbeefdeadbeef OP_EQUALVERIFY OP_2 OP_PICK OP_3 OP_PICK OP_NUMEQUALVERIFY OP_4 OP_PICK OP_5 OP_PICK OP_EQUALVERIFY OP_3 OP_PICK OP_4 OP_PICK OP_EQUALVERIFY OP_4 OP_ROLL OP_4 OP_PICK OP_CHECKSIGVERIFY OP_3 OP_ROLL OP_HASH160 OP_EQUALVERIFY OP_SWAP OP_CHECKLOCKTIMEVERIFY OP_2DROP OP_1 OP_ENDIF',
+    sourceMap: '3:2:6:3;;;;;4:21:4:22;;:24::33;;:4::36:1;5:20:5:29:0;;:12::30:1;3:45:6:3;;;;:2;8::16::0;;;;9:12:9:21;:25::67;:4::69:1;10:12:10:19:0;;:23::30;;:4::32:1;11:12:11:13:0;;:17::18;;:4::20:1;12:12:12:21:0;;:25::34;;:4::36:1;13:21:13:22:0;;:24::33;;:4::36:1;14:20:14:29:0;;:12::30:1;:4::45;15:23:15:30:0;:4::32:1;8:44:16:3;;2:0:17:1',
     expectedBitAuthScript: `
                                                                    /*                                                                                      */
                                                                    /* contract TransferWithTimeout(bytes20 senderPkh, bytes20 recipientPkh, int timeout) { */
 OP_3 OP_PICK OP_0 OP_NUMEQUAL OP_IF                                /*   function transfer(pubkey signingPk, sig s) {                                       */
 OP_5 OP_ROLL OP_5 OP_PICK OP_CHECKSIGVERIFY                        /*     require(checkSig(s, signingPk));                                                 */
-OP_4 OP_ROLL OP_HASH160 OP_ROT OP_EQUAL                            /*     require(hash160(signingPk) == recipientPkh);                                     */
-OP_NIP OP_NIP OP_NIP                                               /*     >>> scope cleanup                                                                */
-OP_ELSE                                                            /*   }                                                                                  */
+OP_4 OP_ROLL OP_HASH160                                            /*     require(hash160(signingPk) == recipientPkh);                                     */
+OP_NIP OP_EQUAL OP_NIP OP_NIP OP_ELSE                              /*   }                                                                                  */
                                                                    /*                                                                                      */
 OP_3 OP_ROLL OP_1 OP_NUMEQUALVERIFY                                /*   function timeout(pubkey signingPk, sig s) {                                        */
 OP_DUP <0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef> OP_EQUALVERIFY /*     require(senderPkh == 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef);                */
@@ -229,9 +227,9 @@ contract ForWhileNested() {
     }
 }
 `.replace(/^\n+/, '').replace(/\n+$/, ''),
-    asmBytecode: 'OP_0 OP_0 OP_BEGIN OP_DUP OP_2 OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_0 OP_BEGIN OP_DUP OP_2 OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_2 OP_PICK OP_2 OP_PICK OP_ADD OP_OVER OP_ADD OP_2SWAP OP_NIP OP_ROT OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL OP_SWAP OP_1ADD OP_NIP OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL OP_DROP OP_4 OP_NUMEQUAL',
-    sourceMap: '3:18:3:19;5:21:5:22;:8:13:9;:24:5:25;:28::29;:24:::1;;;:42:13:9:0;6:20:6:21;8:12:12:13;:19:8:20;:23::24;:19:::1;;;:26:12:13:0;9:22:9:25;;:28::29;;:22:::1;:32::33:0;:22:::1;:16::34;;;10::10:26;8:26:12:13;;:12;;5:31:5:40;;::13:9;:42;;:8;;;15:23:15:24:0;:8::26:1',
-    sourceTags: '28:31:lc;32:34:fu;35:38:lc;39:39:sc',
+    asmBytecode: 'OP_0 OP_0 OP_BEGIN OP_DUP OP_2 OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_0 OP_BEGIN OP_DUP OP_2 OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_2 OP_PICK OP_2 OP_PICK OP_ADD OP_OVER OP_ADD OP_2SWAP OP_NIP OP_ROT OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL OP_DROP OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL OP_DROP OP_4 OP_NUMEQUAL',
+    sourceMap: '3:18:3:19;5:21:5:22;:8:13:9;:24:5:25;:28::29;:24:::1;;;:42:13:9:0;6:20:6:21;8:12:12:13;:19:8:20;:23::24;:19:::1;;;:26:12:13:0;9:22:9:25;;:28::29;;:22:::1;:32::33:0;:22:::1;:16::34;;;10::10:26;8:26:12:13;;:12;;5:31:13:9;;:42;;:8;;;15:23:15:24:0;:8::26:1',
+    sourceTags: '28:31:lc;32:33:fu;34:37:lc;38:38:sc',
     expectedBitAuthScript: `
                                                                        /* contract ForWhileNested() {                                 */
                                                                        /*     function spend() {                                      */
@@ -246,7 +244,7 @@ OP_1ADD                                                                /*       
                                                                        /*                 console.log("sum:", sum, "i:", i, "j:", j); */
 OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL                               /*                 >>> loop condition check                    */
                                                                        /*             }                                               */
-OP_SWAP OP_1ADD OP_NIP                                                 /*             >>> for-loop update (i = i + 1)                 */
+OP_DROP OP_1ADD                                                        /*         >>> for-loop update ()                              */
 OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL                               /*             >>> loop condition check                        */
 OP_DROP                                                                /*             >>> scope cleanup                               */
                                                                        /*         }                                                   */
@@ -516,27 +514,27 @@ OP_7 OP_0 OP_INVOKE OP_13 OP_NUMEQUAL                                           
     file: 'function-imports/importer.cash',
     compilerOptions: { disableInlining: true },
     expectedBitAuthScript: `
-                                                /* >>> imported from helpers.cash                                 */
-<                                               /* function double(int x) returns (int) {                         */
-  OP_2 OP_MUL                                   /*     return x * 2;                                              */
-> OP_0 OP_DEFINE                                /* }                                                              */
-                                                /*                                                                */
-                                                /* >>> imported from helpers.cash                                 */
-<                                               /* function addChecked(int a, int b) returns (int) {              */
-  OP_OVER OP_ADD                                /*     int sum = a + b;                                           */
-  OP_DUP OP_ROT OP_GREATERTHANOREQUAL OP_VERIFY /*     require(sum >= a, "overflow");                             */
-                                                /*     return sum;                                                */
-> OP_1 OP_DEFINE                                /* }                                                              */
-                                                /*                                                                */
-                                                /* import "./helpers.cash";                                       */
-                                                /*                                                                */
-                                                /* contract ImportedFunctions() {                                 */
-                                                /*     function spend(int x) {                                    */
-OP_DUP OP_0 OP_INVOKE                           /*         int doubled = double(x);                               */
-OP_SWAP OP_1 OP_INVOKE OP_15 OP_NUMEQUAL        /*         require(addChecked(doubled, x) == 15, "sum mismatch"); */
-                                                /*     }                                                          */
-                                                /* }                                                              */
-                                                /*                                                                */
+                                         /* >>> imported from helpers.cash                                 */
+<                                        /* function double(int x) returns (int) {                         */
+  OP_2 OP_MUL                            /*     return x * 2;                                              */
+> OP_0 OP_DEFINE                         /* }                                                              */
+                                         /*                                                                */
+                                         /* >>> imported from helpers.cash                                 */
+<                                        /* function addChecked(int a, int b) returns (int) {              */
+  OP_OVER OP_ADD                         /*     int sum = a + b;                                           */
+  OP_TUCK OP_LESSTHANOREQUAL OP_VERIFY   /*     require(sum >= a, "overflow");                             */
+                                         /*     return sum;                                                */
+> OP_1 OP_DEFINE                         /* }                                                              */
+                                         /*                                                                */
+                                         /* import "./helpers.cash";                                       */
+                                         /*                                                                */
+                                         /* contract ImportedFunctions() {                                 */
+                                         /*     function spend(int x) {                                    */
+OP_DUP OP_0 OP_INVOKE                    /*         int doubled = double(x);                               */
+OP_SWAP OP_1 OP_INVOKE OP_15 OP_NUMEQUAL /*         require(addChecked(doubled, x) == 15, "sum mismatch"); */
+                                         /*     }                                                          */
+                                         /* }                                                              */
+                                         /*                                                                */
 `.replace(/^\n+/, '').replace(/\n+$/, ''),
   },
   {

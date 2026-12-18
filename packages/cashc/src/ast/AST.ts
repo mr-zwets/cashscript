@@ -420,6 +420,8 @@ export class CastNode extends ExpressionNode implements Typed {
 export class FunctionCallNode extends ExpressionNode {
   // Set when this call is a `<StructName>.unsafe(expr)` escape-hatch cast.
   isUnsafeStructCast?: boolean;
+  // Set when this call is a `<StructName>.check(expr)` runtime-checked cast.
+  isCheckedStructCast?: boolean;
 
   constructor(
     public identifier: IdentifierNode,

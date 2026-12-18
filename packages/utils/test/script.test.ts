@@ -233,5 +233,222 @@ describe('script utils', () => {
         { ip: 0, stackIndex: -1, struct: 'S', kind: 'exactLength', bytes: 4, line: 7, column: 10 },
       ]);
     });
+
+    it('applies newly mined Z3-verified fixed peephole rules accurately', () => {
+      // Multi-drop & deep-roll collapses
+      expect(runOpt('OP_ROT OP_DROP OP_ROT')).toBe('OP_2SWAP OP_DROP');
+      expect(runOpt('OP_ROT OP_DROP OP_ROT OP_DROP')).toBe('OP_2SWAP OP_2DROP');
+      expect(runOpt('OP_DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP')).toBe('OP_2ROT OP_NIP OP_2DROP');
+      expect(runOpt('OP_2DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP')).toBe('OP_DROP OP_2ROT OP_NIP OP_2DROP');
+      expect(runOpt('OP_DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL')).toBe('OP_2ROT OP_ROT OP_2DROP');
+      expect(runOpt('OP_2DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL')).toBe('OP_DROP OP_2ROT OP_ROT OP_2DROP');
+      expect(runOpt('OP_DROP OP_4 OP_ROLL OP_4 OP_ROLL')).toBe('OP_2ROT OP_ROT OP_DROP');
+      expect(runOpt('OP_2DROP OP_4 OP_ROLL OP_4 OP_ROLL')).toBe('OP_DROP OP_2ROT OP_ROT OP_DROP');
+      expect(runOpt('OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP')).toBe(
+        'OP_3 OP_ROLL OP_2ROT OP_NIP OP_2DROP',
+      );
+      expect(runOpt('OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL')).toBe('OP_2ROT OP_5 OP_ROLL OP_2DROP');
+      expect(runOpt('OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP OP_4 OP_ROLL')).toBe('OP_6 OP_ROLL OP_2ROT OP_2DROP');
+      expect(runOpt('OP_4 OP_ROLL OP_4 OP_ROLL OP_4 OP_ROLL')).toBe('OP_2SWAP OP_4 OP_ROLL OP_ROT OP_ROT');
+
+      // Pure-stack, altstack, empty-branch, dead-result, unary/binop, and arithmetic rules
+      expect(runOpt('OP_DUP OP_ROT OP_SWAP')).toBe('OP_TUCK');
+      expect(runOpt('OP_2DUP OP_SWAP OP_ROT')).toBe('OP_2DUP');
+      expect(runOpt('OP_2DUP OP_ROT OP_ROT')).toBe('OP_2DUP OP_SWAP');
+      expect(runOpt('OP_2DUP OP_2SWAP')).toBe('OP_2DUP');
+      expect(runOpt('OP_DUP OP_2 OP_PICK')).toBe('OP_2DUP OP_SWAP');
+      expect(runOpt('OP_OVER OP_2 OP_PICK')).toBe('OP_OVER OP_DUP');
+      expect(runOpt('OP_SWAP OP_ROT OP_OVER')).toBe('OP_OVER OP_2SWAP');
+      expect(runOpt('OP_SWAP OP_ROT OP_SWAP')).toBe('OP_ROT OP_ROT');
+      expect(runOpt('OP_TOALTSTACK OP_SWAP OP_FROMALTSTACK')).toBe('OP_ROT OP_SWAP');
+      expect(runOpt('OP_TOALTSTACK OP_DUP OP_FROMALTSTACK')).toBe('OP_OVER OP_SWAP');
+      expect(runOpt('OP_TOALTSTACK OP_2DROP OP_DROP OP_FROMALTSTACK')).toBe('OP_NIP OP_NIP OP_NIP');
+      expect(runOpt('OP_TOALTSTACK OP_NIP OP_NIP OP_FROMALTSTACK')).toBe('OP_2SWAP OP_2DROP');
+      expect(runOpt('OP_TOALTSTACK OP_DROP OP_NIP OP_FROMALTSTACK')).toBe('OP_NIP OP_ROT OP_DROP');
+      expect(runOpt('OP_IF OP_1 OP_ELSE OP_ENDIF')).toBe('OP_IF OP_1 OP_ENDIF');
+      expect(runOpt('OP_IF OP_ENDIF')).toBe('OP_DROP');
+      expect(runOpt('OP_NOTIF OP_ENDIF')).toBe('OP_DROP');
+      expect(runOpt('OP_BIN2NUM OP_DROP')).toBe('OP_DROP');
+      expect(runOpt('OP_EQUAL OP_DROP')).toBe('OP_2DROP');
+      expect(runOpt('OP_REVERSEBYTES OP_DROP')).toBe('OP_DROP');
+      expect(runOpt('OP_SWAP OP_1ADD OP_NIP')).toBe('OP_DROP OP_1ADD');
+      expect(runOpt('OP_ROT OP_1ADD OP_ROT OP_DROP')).toBe('OP_NIP OP_SWAP OP_1ADD');
+      expect(runOpt('OP_ROT OP_EQUAL OP_NIP')).toBe('OP_NIP OP_EQUAL');
+      expect(runOpt('OP_ROT OP_NUMEQUAL OP_NIP')).toBe('OP_NIP OP_NUMEQUAL');
+      expect(runOpt('OP_DUP OP_ROT OP_GREATERTHANOREQUAL')).toBe('OP_TUCK OP_LESSTHANOREQUAL');
+      expect(runOpt('OP_ROT OP_SWAP OP_BIN2NUM OP_ADD')).toBe('OP_BIN2NUM OP_ROT OP_ADD');
+      expect(runOpt('OP_ROT OP_SWAP OP_BIN2NUM OP_SWAP')).toBe('OP_BIN2NUM OP_ROT');
+      expect(runOpt('OP_EQUAL OP_0 OP_NUMEQUAL')).toBe('OP_EQUAL OP_NOT');
+      expect(runOpt('OP_NUMEQUAL OP_0 OP_NUMEQUAL')).toBe('OP_NUMNOTEQUAL');
+      expect(runOpt('OP_NUMNOTEQUAL OP_NOT')).toBe('OP_NUMEQUAL');
+      expect(runOpt('OP_0NOTEQUAL OP_NOT')).toBe('OP_NOT');
+      expect(runOpt('OP_NEGATE OP_ABS')).toBe('OP_ABS');
+      expect(runOpt('OP_ABS OP_ABS')).toBe('OP_ABS');
+      expect(runOpt('OP_BIN2NUM OP_BIN2NUM')).toBe('OP_BIN2NUM');
+      expect(runOpt('OP_SWAP OP_SUB OP_NEGATE')).toBe('OP_SUB');
+    });
+
+    it('applies parametric stack rules and preserves sourceMap, requires, logs, and proofObligations', () => {
+      // 1. OP_N OP_ROLL OP_DROP OP_M OP_ROLL OP_DROP => OP_N OP_ROLL OP_(M+1) OP_ROLL OP_2DROP
+      expect(runOpt('OP_7 OP_ROLL OP_DROP OP_7 OP_ROLL OP_DROP')).toBe('OP_7 OP_ROLL OP_8 OP_ROLL OP_2DROP');
+      expect(runOpt('OP_16 OP_ROLL OP_DROP OP_15 OP_ROLL OP_DROP')).toBe('OP_16 OP_ROLL OP_16 OP_ROLL OP_2DROP');
+      // Out of 1-byte OP_N range (M=16 -> M+1=17 would be 2 bytes): must not rewrite
+      expect(runOpt('OP_4 OP_ROLL OP_DROP OP_16 OP_ROLL OP_DROP')).toBe('OP_4 OP_ROLL OP_DROP OP_16 OP_ROLL OP_DROP');
+
+      // 2. OP_N OP_PICK OP_OVER OP_SWAP => OP_DUP OP_(N+1) OP_PICK
+      expect(runOpt('OP_2 OP_PICK OP_OVER OP_SWAP')).toBe('OP_DUP OP_3 OP_PICK');
+      expect(runOpt('OP_8 OP_PICK OP_OVER OP_SWAP')).toBe('OP_DUP OP_9 OP_PICK');
+      expect(runOpt('OP_15 OP_PICK OP_OVER OP_SWAP')).toBe('OP_DUP OP_16 OP_PICK');
+      expect(runOpt('OP_16 OP_PICK OP_OVER OP_SWAP')).toBe('OP_16 OP_PICK OP_OVER OP_SWAP');
+
+      // 3. OP_DUP OP_N OP_PICK OP_ROT => OP_(N-1) OP_PICK OP_OVER
+      expect(runOpt('OP_DUP OP_3 OP_PICK OP_ROT')).toBe('OP_2 OP_PICK OP_OVER');
+      expect(runOpt('OP_DUP OP_8 OP_PICK OP_ROT')).toBe('OP_7 OP_PICK OP_OVER');
+      expect(runOpt('OP_DUP OP_16 OP_PICK OP_ROT')).toBe('OP_15 OP_PICK OP_OVER');
+
+      // Metadata & proofObligations preservation across parametric rewrites (including straddling IP!)
+      // Script: OP_5 (0) OP_ROLL (1) OP_DROP (2) OP_6 (3) OP_ROLL (4) OP_DROP (5) OP_EQUALVERIFY (6)
+      // Rewritten: OP_5 (0) OP_ROLL (1) OP_7 (2) OP_ROLL (3) OP_2DROP (4) OP_EQUALVERIFY (5)
+      // An obligation at ip=3, stackIndex=0 (after OP_5 OP_ROLL OP_DROP) refers to original stackIndex=0!
+      // Wait: OP_5 OP_ROLL moves s5 to top (s0->s1), OP_DROP drops s5 (s0->s0), so inverse of [OP_5, OP_ROLL, OP_DROP] on 0 is 0!
+      const rollPairScript = asmToScript('OP_5 OP_ROLL OP_DROP OP_6 OP_ROLL OP_DROP OP_EQUALVERIFY');
+      const rollPairRes = optimiseBytecode(
+        rollPairScript,
+        makeLocations(rollPairScript.length),
+        [],
+        [{ ip: 6, line: 12, message: 'eq' }],
+        [],
+        [],
+        0,
+        1000,
+        [
+          { ip: 3, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 10, column: 4 },
+          { ip: 6, stackIndex: 1, struct: 'S', kind: 'exactLength', bytes: 8, line: 11, column: 4 },
+        ],
+      );
+      expect(scriptToAsm(rollPairRes.script)).toBe('OP_5 OP_ROLL OP_7 OP_ROLL OP_2DROP OP_EQUALVERIFY');
+      expect(rollPairRes.locationData).toHaveLength(rollPairRes.script.length);
+      expect(rollPairRes.requires).toEqual([{ ip: 5, line: 12, message: 'eq' }]);
+      expect(rollPairRes.proofObligations).toEqual([
+        { ip: 0, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 10, column: 4 },
+        { ip: 5, stackIndex: 1, struct: 'S', kind: 'exactLength', bytes: 8, line: 11, column: 4 },
+      ]);
+
+      // Straddling proofObligation across OP_2DROP prefix (newly supported in invertStackIndexAcrossPrefix):
+      // OP_2DROP (0) OP_3 (1) OP_ROLL (2) OP_DROP (3) OP_3 (4) OP_ROLL (5) OP_DROP (6)
+      // -> OP_DROP (0) OP_2ROT (1) OP_NIP (2) OP_2DROP (3)
+      // At ip=1, stackIndex=0 (after OP_2DROP), original stackIndex is 2!
+      const drop2Script = asmToScript('OP_2DROP OP_3 OP_ROLL OP_DROP OP_3 OP_ROLL OP_DROP');
+      const drop2Res = optimiseBytecode(drop2Script, makeLocations(drop2Script.length), [], [], [], [], 0, 1000, [
+        { ip: 1, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 15, column: 4 },
+      ]);
+      expect(scriptToAsm(drop2Res.script)).toBe('OP_DROP OP_2ROT OP_NIP OP_2DROP');
+      expect(drop2Res.proofObligations).toEqual([
+        { ip: 0, stackIndex: 2, struct: 'S', kind: 'exactLength', bytes: 4, line: 15, column: 4 },
+      ]);
+    });
+
+    it('applies exact branch tail-merging and empty-then inversion while preserving metadata guards', () => {
+      // Common suffix sunk after OP_ENDIF
+      expect(runOpt('OP_IF OP_2 OP_ADD OP_ELSE OP_3 OP_ADD OP_ENDIF')).toBe('OP_IF OP_2 OP_ELSE OP_3 OP_ENDIF OP_ADD');
+
+      // Empty else-arm after sinking -> OP_ELSE eliminated
+      expect(runOpt('OP_IF OP_1 OP_DROP OP_ELSE OP_DROP OP_ENDIF')).toBe('OP_IF OP_1 OP_ENDIF OP_DROP');
+
+      // Empty then-arm after sinking -> OP_IF inverted to OP_NOTIF and OP_ELSE eliminated
+      expect(runOpt('OP_IF OP_DROP OP_ELSE OP_1 OP_DROP OP_ENDIF')).toBe('OP_NOTIF OP_1 OP_ENDIF OP_DROP');
+      expect(runOpt('OP_NOTIF OP_DROP OP_ELSE OP_1 OP_DROP OP_ENDIF')).toBe('OP_IF OP_1 OP_ENDIF OP_DROP');
+
+      // Both arms identical -> collapses all the way through OP_IF OP_ENDIF => OP_DROP!
+      expect(runOpt('OP_IF OP_2DROP OP_0 OP_ELSE OP_2DROP OP_0 OP_ENDIF')).toBe('OP_DROP OP_2DROP OP_0');
+
+      // Nested dispatch cascade: common trailing OP_CHECKSIG sinks across multiple levels
+      expect(
+        runOpt('OP_IF OP_1 OP_CHECKSIG OP_ELSE OP_IF OP_2 OP_CHECKSIG OP_ELSE OP_3 OP_CHECKSIG OP_ENDIF OP_ENDIF'),
+      ).toBe('OP_IF OP_1 OP_ELSE OP_IF OP_2 OP_ELSE OP_3 OP_ENDIF OP_ENDIF OP_CHECKSIG');
+
+      // Metadata guard: distinct require entries at branch tails must NOT be collapsed together!
+      const guardedScript = asmToScript('OP_IF OP_1 OP_NUMEQUALVERIFY OP_ELSE OP_2 OP_NUMEQUALVERIFY OP_ENDIF');
+      const guardedRes = optimiseBytecode(
+        guardedScript,
+        makeLocations(guardedScript.length),
+        [],
+        [
+          { ip: 2, line: 10, message: 'branch A' },
+          { ip: 5, line: 20, message: 'branch B' },
+        ],
+        [],
+        [],
+        0,
+      );
+      expect(scriptToAsm(guardedRes.script)).toBe('OP_IF OP_1 OP_NUMEQUALVERIFY OP_ELSE OP_2 OP_NUMEQUALVERIFY OP_ENDIF');
+      expect(guardedRes.requires).toEqual([
+        { ip: 2, line: 10, message: 'branch A' },
+        { ip: 5, line: 20, message: 'branch B' },
+      ]);
+
+      // Metadata guard: tail requires whose IP lands on OP_ELSE (elseIp) / OP_ENDIF (endifIp) must NOT be tail-merged!
+      // Indices: OP_IF(0) OP_2(1) OP_1(2) OP_NUMEQUAL(3) OP_ELSE(4) OP_3(5) OP_1(6) OP_NUMEQUAL(7) OP_ENDIF(8)
+      const tailRequireScript = asmToScript('OP_IF OP_2 OP_1 OP_NUMEQUAL OP_ELSE OP_3 OP_1 OP_NUMEQUAL OP_ENDIF');
+      const tailRequireRes = optimiseBytecode(
+        tailRequireScript,
+        makeLocations(tailRequireScript.length),
+        [],
+        [
+          { ip: 4, line: 11, message: 'then failed' },
+          { ip: 8, line: 22, message: 'else failed' },
+        ],
+        [],
+        [],
+        0,
+      );
+      expect(scriptToAsm(tailRequireRes.script)).toBe('OP_IF OP_2 OP_1 OP_NUMEQUAL OP_ELSE OP_3 OP_1 OP_NUMEQUAL OP_ENDIF');
+      expect(tailRequireRes.requires).toEqual([
+        { ip: 4, line: 11, message: 'then failed' },
+        { ip: 8, line: 22, message: 'else failed' },
+      ]);
+
+      // Metadata guard: console.log whose IP lands on OP_ELSE / OP_ENDIF must also block tail-merging
+      const tailLogScript = asmToScript('OP_IF OP_2 OP_ADD OP_ELSE OP_3 OP_ADD OP_ENDIF');
+      const tailLogRes = optimiseBytecode(
+        tailLogScript,
+        makeLocations(tailLogScript.length),
+        [
+          { ip: 3, line: 12, data: ['then log'] },
+          { ip: 6, line: 23, data: ['else log'] },
+        ],
+        [],
+        [],
+        [],
+        0,
+      );
+      expect(scriptToAsm(tailLogRes.script)).toBe('OP_IF OP_2 OP_ADD OP_ELSE OP_3 OP_ADD OP_ENDIF');
+      expect(tailLogRes.logs).toEqual([
+        { ip: 3, line: 12, data: ['then log'] },
+        { ip: 6, line: 23, data: ['else log'] },
+      ]);
+
+      // Metadata remapping: require & proofObligation AFTER OP_ENDIF shift accurately by -k
+      // OP_IF (0) OP_2 (1) OP_ADD (2) OP_ELSE (3) OP_3 (4) OP_ADD (5) OP_ENDIF (6) OP_EQUALVERIFY (7)
+      // -> OP_IF (0) OP_2 (1) OP_ELSE (2) OP_3 (3) OP_ENDIF (4) OP_ADD (5) OP_EQUALVERIFY (6)
+      const tailMetaScript = asmToScript('OP_IF OP_2 OP_ADD OP_ELSE OP_3 OP_ADD OP_ENDIF OP_EQUALVERIFY');
+      const tailMetaRes = optimiseBytecode(
+        tailMetaScript,
+        makeLocations(tailMetaScript.length),
+        [],
+        [{ ip: 7, line: 30, message: 'after' }],
+        [],
+        [],
+        0,
+        1000,
+        [{ ip: 7, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 29, column: 2 }],
+      );
+      expect(scriptToAsm(tailMetaRes.script)).toBe('OP_IF OP_2 OP_ELSE OP_3 OP_ENDIF OP_ADD OP_EQUALVERIFY');
+      expect(tailMetaRes.locationData).toHaveLength(tailMetaRes.script.length);
+      expect(tailMetaRes.requires).toEqual([{ ip: 6, line: 30, message: 'after' }]);
+      expect(tailMetaRes.proofObligations).toEqual([
+        { ip: 6, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 29, column: 2 },
+      ]);
+    });
   });
 });

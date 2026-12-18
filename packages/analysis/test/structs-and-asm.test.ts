@@ -18,7 +18,7 @@ describe('packed structs (#27)', () => {
         function update(int delta) {
           require(this.activeInputIndex == 0);
           require(tx.outputs.length == 1);
-          VaultState cur = VaultState(tx.inputs[0].nftCommitment);
+          VaultState cur = VaultState.check(tx.inputs[0].nftCommitment);
           VaultState { nonce, balance, owner } = cur;
           require(delta > 0);
           require(owner != 0x0000000000000000000000000000000000000000);
@@ -137,7 +137,7 @@ describe('packed structs (#27)', () => {
 
       contract Splitter() {
         function spend() {
-          Pair { left, right } = tx.inputs[0].nftCommitment;
+          Pair { left, right } = Pair.check(tx.inputs[0].nftCommitment);
           require(tx.outputs[0].value == left + right);
         }
       }
@@ -182,7 +182,7 @@ describe('packed structs (#27)', () => {
 
         function claim() {
           require(this.activeInputIndex == 0);
-          Schedule { unlockAt, beneficiary } = tx.inputs[0].nftCommitment;
+          Schedule { unlockAt, beneficiary } = Schedule.check(tx.inputs[0].nftCommitment);
           require(tx.time >= unlockAt);
           require(tx.outputs[0].lockingBytecode == new LockingBytecodeP2PKH(beneficiary));
           require(tx.outputs[0].value >= 1000);
@@ -220,6 +220,44 @@ describe('packed structs (#27)', () => {
       operator: '==',
       strength: 'expression',
     });
+  });
+
+  it('analyses StructName.check() on dynamic-tail structs and Unlock 1 bare destructuring with 0 notAnalysed', () => {
+    const code = `
+      struct Receipt {
+        byte tag;
+        int32 amount;
+        bytes memo;
+      }
+
+      contract ReceiptVault() {
+        function checkedPartial() {
+          Receipt { tag } = Receipt.check(tx.inputs[0].nftCommitment);
+          require(tag == 0x01);
+        }
+
+        function unlockOneDestructure() {
+          Receipt { tag, amount } = tx.inputs[0].nftCommitment;
+          require(tag == 0x01);
+          require(amount > 0);
+        }
+      }
+    `;
+
+    const summary = summarizeString(code);
+    const [checkedFn, unlockOneFn] = summary.functions;
+
+    expect(checkedFn.accounting.complete).toBe(true);
+    expect(checkedFn.accounting.notAnalysed).toBe(0);
+    expect(
+      constrained(input(checkedFn, '0'), 'nftCommitment').some(
+        (e) => e.projection === '.length' && e.operator === '>=' && 'value' in e && e.value === '5',
+      ),
+    ).toBe(true);
+
+    expect(unlockOneFn.accounting.complete).toBe(true);
+    expect(unlockOneFn.accounting.notAnalysed).toBe(0);
+    expect(constrained(input(unlockOneFn, '0'), 'nftCommitment').some((e) => e.projection === '.length')).toBe(false);
   });
 });
 
@@ -378,7 +416,7 @@ describe('inline asm functions (asmBody)', () => {
       contract Combined() {
         function next() {
           require(this.activeInputIndex == 0);
-          Counter c = Counter(tx.inputs[0].nftCommitment);
+          Counter c = Counter.check(tx.inputs[0].nftCommitment);
           Counter updated = c.with({ step: bumpStep(c.step) });
           require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
           require(tx.outputs[0].value == tx.inputs[0].value);

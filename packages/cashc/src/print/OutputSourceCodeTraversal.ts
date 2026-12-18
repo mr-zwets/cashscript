@@ -325,6 +325,8 @@ export default class OutputSourceCodeTraversal extends AstTraversal {
     node.identifier = this.visit(node.identifier) as IdentifierNode;
     if (node.isUnsafeStructCast) {
       this.addOutput('.unsafe');
+    } else if (node.isCheckedStructCast) {
+      this.addOutput('.check');
     }
 
     this.addOutput('(');

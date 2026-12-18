@@ -142,3 +142,7 @@ All SMT expressions and `(let ...)`-shared SMT-LIB2 chunks are constructed and s
 or `PATH`) is available, every verification query and `SmtSolver.check()` runs against native `z3` (via persistent
 `z3 -in` worker pools or one-shot processes) with **zero `z3-solver` WASM initialization**; `z3-solver` is only loaded
 lazily as a fallback if no native `z3` binary is present.
+
+## Unbounded Lean 4 CashVM verification (`#509`)
+
+Unbounded Lean 4 CashVM verification (`#509`) lives in a dedicated sister repository rather than this JS monorepo.

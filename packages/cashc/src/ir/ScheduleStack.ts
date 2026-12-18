@@ -51,9 +51,12 @@ import {
   IRNode,
   IRRequireStmt,
   IRStatement,
+  IRUserCallNode,
+  isCheapReemit,
   isCommutativeBinaryOp,
   isDeeplyTotal,
   isNullaryIntrospection,
+  replaceNodeOperands,
   ValueId,
 } from './CashIR.js';
 
@@ -93,6 +96,11 @@ export interface CompiledGlobalFunction {
   name: string;
   functionId?: number;
   inlinedScript?: Script;
+  inlineExprFn?: {
+    fn: IRFunction;
+    returnVal: ValueId;
+    paramUseCounts: Map<ValueId, number>;
+  };
   definedScript?: Script;
   debugFrame?: DebugFrame;
   location?: SingleLocationData;
@@ -445,6 +453,7 @@ function compileGlobalFunctions(contract: IRContract, options: ScheduleOptions):
       result.set(fn.name, {
         name: fn.name,
         inlinedScript: optBody,
+        inlineExprFn: extractInlineExprFn(fn, optResult),
         debugFrame: buildIRDebugFrame(fn, optResult),
         location: fn.location,
         endLocation: fn.endLocation,
@@ -485,6 +494,8 @@ class FunctionScheduler {
   private currentLoc: SingleLocationData;
   private readonly lastStackSnapshot = new Map<ValueId, StackItem>();
 
+  private readonly values: Map<ValueId, IRNode>;
+  private nextTempId: ValueId;
   private readonly matSet: Set<ValueId>;
   private readonly valueUseCounts: Map<ValueId, number>;
   private readonly splitParts = new Map<ValueId, { part0?: ValueId; part1?: ValueId }>();
@@ -500,6 +511,8 @@ class FunctionScheduler {
     private readonly compiledGlobals: Map<string, CompiledGlobalFunction>,
     private readonly baseIp: number = 0,
   ) {
+    this.values = new Map(fn.values);
+    this.nextTempId = fn.nextValueId;
     this.mainStack = [...initialStack];
     this.currentLoc = fn.location ?? DEFAULT_LOC;
     this.matSet = new Set<ValueId>(fn.materializedHints);
@@ -544,7 +557,7 @@ class FunctionScheduler {
 
   private indexMultiOutputs(): void {
     const referenced = collectAllReferencedIds(this.fn);
-    for (const [id, node] of this.fn.values) {
+    for (const [id, node] of this.values) {
       if (node.kind === 'SplitPart' && referenced.has(id)) {
         const entry = this.splitParts.get(node.split) ?? {};
         if (node.part === 0) entry.part0 = id;
@@ -574,9 +587,9 @@ class FunctionScheduler {
     }
 
     // Index chained splits where part1 (TOS after OP_SPLIT) immediately feeds another Split
-    for (const [splitId, node] of this.fn.values) {
+    for (const [splitId, node] of this.values) {
       if (node.kind !== 'Split') continue;
-      const inputNode = this.fn.values.get(node.input);
+      const inputNode = this.values.get(node.input);
       if (inputNode?.kind === 'SplitPart' && inputNode.part === 1) {
         const parts = this.splitParts.get(splitId);
         if (parts && (parts.part0 !== undefined || parts.part1 !== undefined)) {
@@ -624,7 +637,7 @@ class FunctionScheduler {
       if (visited.has(id)) return;
       visited.add(id);
       entryUnconditionalRefs.add(id);
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node) return;
       for (const opId of getNodeOperands(node)) {
         collectExpr(opId, visited);
@@ -686,10 +699,10 @@ class FunctionScheduler {
         if (refs.has(id)) return;
         refs.add(id);
         if (avail.has(id)) return;
-        const node = this.fn.values.get(id);
+        const node = this.values.get(id);
         if (!node) return;
         if (node.kind === 'SplitPart') {
-          const splitNode = this.fn.values.get(node.split);
+          const splitNode = this.values.get(node.split);
           if (splitNode?.kind === 'Split') {
             walk(splitNode.input);
             walk(splitNode.index);
@@ -697,7 +710,7 @@ class FunctionScheduler {
           return;
         }
         if (node.kind === 'CallPart') {
-          const callNode = this.fn.values.get(node.call);
+          const callNode = this.values.get(node.call);
           if (callNode?.kind === 'UserCall') {
             for (const a of callNode.args) walk(a);
           }
@@ -732,7 +745,7 @@ class FunctionScheduler {
         else if (s.kind === 'KeepAlive') this.collectExprAllRefs(s.value, refs);
         else if (s.kind === 'Log') {
           for (const a of s.args) {
-            if (a.kind === 'value' && this.fn.values.get(a.value)?.kind !== 'Const') {
+            if (a.kind === 'value' && this.values.get(a.value)?.kind !== 'Const') {
               this.collectExprAllRefs(a.value, refs);
             }
           }
@@ -763,7 +776,7 @@ class FunctionScheduler {
     ): void => {
       if (avail.has(id) || visited.has(id)) return;
       visited.add(id);
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node || node.kind === 'Param' || node.kind === 'Phi') return;
 
       if (node.kind === 'SplitPart') {
@@ -776,7 +789,7 @@ class FunctionScheduler {
         const selfMultiUse = forceMat || (this.matSet.has(id) && ((stmtExprCounts.get(id) ?? 0) >= 2 || futureRefs.has(id)));
 
         if (siblingNeeded || selfMultiUse) {
-          const splitNode = this.fn.values.get(node.split);
+          const splitNode = this.values.get(node.split);
           if (splitNode?.kind === 'Split') {
             addPreMatDeps(splitNode.input, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
             addPreMatDeps(splitNode.index, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
@@ -801,9 +814,8 @@ class FunctionScheduler {
                 c0 !== undefined && !avail.has(c0) && ((stmtExprCounts.get(c0) ?? 0) > 0 || futureUncondRefs.has(c0));
               const c1Needed =
                 c1 !== undefined && !avail.has(c1) && ((stmtExprCounts.get(c1) ?? 0) > 0 || futureUncondRefs.has(c1));
-              const chainSplitNode = this.fn.values.get(chainSplitId);
-              const idxConst =
-                chainSplitNode?.kind === 'Split' && this.fn.values.get(chainSplitNode.index)?.kind === 'Const';
+              const chainSplitNode = this.values.get(chainSplitId);
+              const idxConst = chainSplitNode?.kind === 'Split' && this.values.get(chainSplitNode.index)?.kind === 'Const';
               const exclusiveChainUse = (this.valueUseCounts.get(part1Id) ?? 0) <= 1;
               if (
                 idxConst &&
@@ -818,7 +830,7 @@ class FunctionScheduler {
           return;
         }
 
-        const splitNode = this.fn.values.get(node.split);
+        const splitNode = this.values.get(node.split);
         if (splitNode?.kind === 'Split') {
           addPreMatDeps(splitNode.input, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
           addPreMatDeps(splitNode.index, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
@@ -827,7 +839,7 @@ class FunctionScheduler {
       }
 
       if (node.kind === 'CallPart') {
-        const callNode = this.fn.values.get(node.call);
+        const callNode = this.values.get(node.call);
         if (callNode?.kind === 'UserCall') {
           for (const a of callNode.args) {
             addPreMatDeps(a, target, futureRefs, futureUncondRefs, stmtExprCounts, false, visited);
@@ -867,7 +879,7 @@ class FunctionScheduler {
           stmtCounts.set(id, (stmtCounts.get(id) ?? 0) + 1);
           if (avail.has(id) || walked.has(id)) return;
           walked.add(id);
-          const node = this.fn.values.get(id);
+          const node = this.values.get(id);
           if (!node) return;
           for (const opId of getNodeOperands(node)) walk(opId);
         };
@@ -887,7 +899,7 @@ class FunctionScheduler {
       } else if (stmt.kind === 'Log') {
         for (const arg of stmt.args) {
           if (arg.kind !== 'value') continue;
-          const argNode = this.fn.values.get(arg.value);
+          const argNode = this.values.get(arg.value);
           if (argNode?.kind === 'Const') continue;
           countRoot(arg.value);
           addPreMatDeps(arg.value, preMat[i], futureRefs, futureUncondRefs, stmtCounts, true, visited);
@@ -906,6 +918,7 @@ class FunctionScheduler {
           this.collectBlockAllRefs(stmt.elseBlock, branchAndAfterRefs);
         }
         for (const phi of stmt.phis) {
+          if (!futureRefs.has(phi.id)) continue;
           this.collectExprAllRefs(phi.thenVal, branchAndAfterRefs);
           this.collectExprAllRefs(phi.elseVal, branchAndAfterRefs);
         }
@@ -926,6 +939,7 @@ class FunctionScheduler {
           const thenUncond = this.collectBlockUnconditionalRefs(stmt.thenBlock);
           const elseUncond = this.collectBlockUnconditionalRefs(stmt.elseBlock);
           for (const phi of stmt.phis) {
+            if (!futureRefs.has(phi.id)) continue;
             this.collectExprAllRefs(phi.thenVal, thenUncond);
             this.collectExprAllRefs(phi.elseVal, elseUncond);
           }
@@ -935,8 +949,8 @@ class FunctionScheduler {
                 elseUncond.has(id) &&
                 !avail.has(id) &&
                 this.matSet.has(id) &&
-                estimateReemitCost(id, this.fn.values) >= 3 &&
-                isDeeplyTotal(this.fn.values, id),
+                estimateReemitCost(id, this.values) >= 3 &&
+                isDeeplyTotal(this.values, id),
             )
             .sort((a, b) => a - b);
 
@@ -950,12 +964,30 @@ class FunctionScheduler {
           avail.add(phi.id);
         }
       } else if (stmt.kind === 'Loop') {
-        // Loop hoisted invariants + phi initVals are evaluated before OP_BEGIN
+        // Loop hoisted invariants + phi initVals are evaluated before OP_BEGIN.
+        // Only force-materialize hoisted values actually referenced by the loop (not shielded by already-available consumers).
         const loopAndAfterRefs = new Set<ValueId>(futureRefs);
-        this.collectStmtAllRefs(stmt, loopAndAfterRefs);
-        for (const h of stmt.hoisted) countRoot(h);
+        for (const phi of stmt.phis) {
+          this.collectExprAllRefs(phi.initVal, loopAndAfterRefs);
+          this.collectExprAllRefs(phi.nextVal, loopAndAfterRefs);
+        }
+        this.collectExprAllRefs(stmt.condition, loopAndAfterRefs);
+        this.collectBlockAllRefs(stmt.body, loopAndAfterRefs);
+
+        const insideHoistAvail = new Set<ValueId>(avail);
+        for (const h of stmt.hoisted) insideHoistAvail.add(h);
+        for (const phi of stmt.phis) insideHoistAvail.add(phi.id);
+        const loopDirectNeed = new Set<ValueId>();
+        this.collectExprExternalRefs(stmt.condition, insideHoistAvail, loopDirectNeed);
+        this.collectBlockExternalRefs(stmt.body, insideHoistAvail, loopDirectNeed);
+        for (const phi of stmt.phis) {
+          this.collectExprExternalRefs(phi.nextVal, insideHoistAvail, loopDirectNeed);
+        }
+        const activeHoisted = stmt.hoisted.filter((h) => !avail.has(h) && loopDirectNeed.has(h));
+
+        for (const h of activeHoisted) countRoot(h);
         for (const phi of stmt.phis) countRoot(phi.initVal);
-        for (const h of stmt.hoisted) {
+        for (const h of activeHoisted) {
           addPreMatDeps(h, preMat[i], loopAndAfterRefs, futureUncondRefs, stmtCounts, true, visited);
         }
         for (const phi of stmt.phis) {
@@ -1004,11 +1036,13 @@ class FunctionScheduler {
       } else if (stmt.kind === 'ParamSizeCheck') {
         needAfterPre.add(stmt.param);
       } else if (stmt.kind === 'KeepAlive') {
-        this.collectExprExternalRefs(stmt.value, availAfterPre, needAfterPre);
+        if (!availAfterPre.has(stmt.value)) {
+          this.collectExprExternalRefs(stmt.value, availAfterPre, needAfterPre);
+        }
       } else if (stmt.kind === 'Log') {
         for (const arg of stmt.args) {
           if (arg.kind !== 'value') continue;
-          if (this.fn.values.get(arg.value)?.kind === 'Const') continue;
+          if (this.values.get(arg.value)?.kind === 'Const') continue;
           this.collectExprExternalRefs(arg.value, availAfterPre, needAfterPre);
         }
       } else if (stmt.kind === 'UserCallStmt') {
@@ -1028,9 +1062,6 @@ class FunctionScheduler {
           }
         }
       } else if (stmt.kind === 'Loop') {
-        for (const h of stmt.hoisted) {
-          this.collectExprExternalRefs(h, availAfterPre, needAfterPre);
-        }
         for (const phi of stmt.phis) {
           this.collectExprExternalRefs(phi.initVal, availAfterPre, needAfterPre);
         }
@@ -1052,16 +1083,16 @@ class FunctionScheduler {
         if (availBefore.has(id)) before.add(id);
       }
       for (const mId of preMat[i]) {
-        const mNode = this.fn.values.get(mId);
+        const mNode = this.values.get(mId);
         if (!mNode) continue;
         if (mNode.kind === 'SplitPart') {
-          const splitNode = this.fn.values.get(mNode.split);
+          const splitNode = this.values.get(mNode.split);
           if (splitNode?.kind === 'Split') {
             this.collectExprExternalRefs(splitNode.input, availBefore, before);
             this.collectExprExternalRefs(splitNode.index, availBefore, before);
           }
         } else if (mNode.kind === 'CallPart') {
-          const callNode = this.fn.values.get(mNode.call);
+          const callNode = this.values.get(mNode.call);
           if (callNode?.kind === 'UserCall') {
             for (const a of callNode.args) this.collectExprExternalRefs(a, availBefore, before);
           }
@@ -1082,7 +1113,7 @@ class FunctionScheduler {
   private addPreMatToAvail(ids: ValueId[], avail: Set<ValueId>): void {
     for (const mId of ids) {
       avail.add(mId);
-      const mNode = this.fn.values.get(mId);
+      const mNode = this.values.get(mId);
       if (mNode?.kind === 'SplitPart') {
         const pair = this.splitParts.get(mNode.split);
         if (pair?.part0 !== undefined) avail.add(pair.part0);
@@ -1105,7 +1136,7 @@ class FunctionScheduler {
     const producedBy = new Map<ValueId, ValueId>();
     for (const id of ids) {
       producedBy.set(id, id);
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (node?.kind === 'SplitPart') {
         const pair = this.splitParts.get(node.split);
         if (pair?.part0 !== undefined) producedBy.set(pair.part0, id);
@@ -1130,22 +1161,22 @@ class FunctionScheduler {
       }
       if (visited.has(exprId)) return;
       visited.add(exprId);
-      const node = this.fn.values.get(exprId);
+      const node = this.values.get(exprId);
       if (!node) return;
       for (const opId of getNodeOperands(node)) findDeps(opId, owner, visited);
     };
 
     for (const id of ids) {
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node) continue;
       if (node.kind === 'SplitPart') {
-        const sn = this.fn.values.get(node.split);
+        const sn = this.values.get(node.split);
         if (sn?.kind === 'Split') {
           findDeps(sn.input, id);
           findDeps(sn.index, id);
         }
       } else if (node.kind === 'CallPart') {
-        const cn = this.fn.values.get(node.call);
+        const cn = this.values.get(node.call);
         if (cn?.kind === 'UserCall') {
           for (const a of cn.args) findDeps(a, id);
         }
@@ -1158,7 +1189,7 @@ class FunctionScheduler {
     const firstUseDist = new Map<ValueId, number>();
     for (const id of ids) {
       const targets = [id];
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (node?.kind === 'SplitPart') {
         const pair = this.splitParts.get(node.split);
         if (pair?.part0 !== undefined) targets.push(pair.part0);
@@ -1207,8 +1238,8 @@ class FunctionScheduler {
       ready.sort((a, b) => {
         // Prefer direct split-chain continuation of `prevEmitted`
         if (prevEmitted !== undefined) {
-          const aChain = deps.get(a)!.has(prevEmitted) && this.fn.values.get(a)?.kind === 'SplitPart' ? 1 : 0;
-          const bChain = deps.get(b)!.has(prevEmitted) && this.fn.values.get(b)?.kind === 'SplitPart' ? 1 : 0;
+          const aChain = deps.get(a)!.has(prevEmitted) && this.values.get(a)?.kind === 'SplitPart' ? 1 : 0;
+          const bChain = deps.get(b)!.has(prevEmitted) && this.values.get(b)?.kind === 'SplitPart' ? 1 : 0;
           if (aChain !== bChain) return bChain - aChain;
         }
         const da = firstUseDist.get(a) ?? 0;
@@ -1226,13 +1257,13 @@ class FunctionScheduler {
     return ordered;
   }
 
-  private scheduleBlock(block: IRBlock, liveOut: Set<ValueId>, isTail: boolean): void {
+  private scheduleBlock(block: IRBlock, liveOut: Set<ValueId>, isTail: boolean, deferExitCleanup = false): void {
     const stmts = block.statements;
     if (stmts.length === 0) {
       if (isTail) {
         this.dropAllDead(new Set());
         this.pushOp(Op.OP_1, ANON);
-      } else {
+      } else if (!deferExitCleanup) {
         const availNow = this.currentAvailableSet();
         const resolvedLiveOut = new Set<ValueId>();
         for (const id of liveOut) {
@@ -1244,6 +1275,7 @@ class FunctionScheduler {
     }
 
     const { preMat, liveAfter, liveBefore } = this.planBlockMaterializations(stmts, liveOut, this.currentAvailableSet());
+    const evaluatedInBlock = this.currentAvailableSet();
 
     // Per-arm dead constructor-param & shallow dead item elimination at block entry
     this.dropDeadAtBlockEntry(liveBefore[0], stmts);
@@ -1256,10 +1288,13 @@ class FunctionScheduler {
       this.dropTopDeadItems(liveBefore[i]);
 
       if (preMat[i].length > 0) {
-        this.emitPreMaterializations(preMat[i], stmt, afterSet);
+        const preMatAvail = new Set<ValueId>(evaluatedInBlock);
+        this.addPreMatToAvail(preMat[i], preMatAvail);
+        this.emitPreMaterializations(preMat[i], stmt, afterSet, preMatAvail);
+        this.addPreMatToAvail(preMat[i], evaluatedInBlock);
       }
 
-      const stmtLive = this.computeStmtAndAfterLive(stmt, afterSet);
+      const stmtLive = this.computeStmtAndAfterLive(stmt, afterSet, evaluatedInBlock);
       this.dropTopDeadItems(stmtLive);
 
       if (stmt.kind !== 'Branch' && stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
@@ -1330,7 +1365,7 @@ class FunctionScheduler {
       }
 
       if (stmt.kind === 'KeepAlive') {
-        if (!this.isOnMainStack(stmt.value) && !this.isOnAltStack(stmt.value)) {
+        if (!evaluatedInBlock.has(stmt.value) && !this.isOnMainStack(stmt.value) && !this.isOnAltStack(stmt.value)) {
           this.withLocation(stmt.location, () => {
             this.evalStatementExpr(stmt.value, afterSet);
             if (afterSet.has(stmt.value) && !this.isOnMainStack(stmt.value) && !this.isOnAltStack(stmt.value)) {
@@ -1339,6 +1374,7 @@ class FunctionScheduler {
               this.emitOp(Op.OP_DROP, 1, 0);
             }
           });
+          evaluatedInBlock.add(stmt.value);
         }
         if (isTail && isLastStmt) {
           this.withLocation(this.fn.endLocation, () => {
@@ -1359,7 +1395,7 @@ class FunctionScheduler {
           const line = stmt.location?.location.start.line ?? 1;
           const data: LogData[] = stmt.args.map((arg) => {
             if (arg.kind === 'literal') return arg.text;
-            const node = this.fn.values.get(arg.value);
+            const node = this.values.get(arg.value);
             if (node?.kind === 'Const') {
               return formatConstForLog(node.value, arg.type);
             }
@@ -1387,8 +1423,15 @@ class FunctionScheduler {
         this.withLocation(stmt.location, () => {
           const reads = new Map<ValueId, number>();
           for (const a of stmt.args) this.mergeCounts(reads, this.countExprReads(a));
-          for (const a of stmt.args) {
-            this.evalValue(a, reads, afterSet);
+          for (let aIdx = 0; aIdx < stmt.args.length; aIdx += 1) {
+            if (
+              aIdx + 1 < stmt.args.length &&
+              this.tryEvalValuePair(stmt.args[aIdx], stmt.args[aIdx + 1], reads, afterSet)
+            ) {
+              aIdx += 1;
+            } else {
+              this.evalValue(stmt.args[aIdx], reads, afterSet);
+            }
           }
           this.emitGlobalCall(stmt.fnName, stmt.args.length, 0, stmt.location);
         });
@@ -1411,18 +1454,20 @@ class FunctionScheduler {
 
       if (stmt.kind === 'Branch') {
         this.scheduleBranch(stmt, afterSet, isTail && isLastStmt);
+        for (const phi of stmt.phis) evaluatedInBlock.add(phi.id);
         continue;
       }
 
       if (stmt.kind === 'Loop') {
         this.scheduleLoop(stmt, afterSet, isTail && isLastStmt);
+        for (const phi of stmt.phis) evaluatedInBlock.add(phi.exitId);
         continue;
       }
     }
 
     if (!isTail) {
       this.restoreAltToBase();
-      if (!this.fn.isGlobal || (this.fn.returnCount ?? 0) === 0 || liveOut.size > 0) {
+      if (!deferExitCleanup && (!this.fn.isGlobal || (this.fn.returnCount ?? 0) === 0 || liveOut.size > 0)) {
         const availNow = this.currentAvailableSet();
         const resolvedLiveOut = new Set<ValueId>();
         for (const id of liveOut) {
@@ -1446,29 +1491,19 @@ class FunctionScheduler {
     const reads = new Map<ValueId, number>();
     for (const v of returnVals) this.mergeCounts(reads, this.countExprReads(v));
 
-    for (const v of returnVals) {
-      this.evalValue(v, reads, new Set());
+    for (let i = 0; i < returnVals.length; i += 1) {
+      if (i + 1 < returnVals.length && this.tryEvalValuePair(returnVals[i], returnVals[i + 1], reads, new Set())) {
+        i += 1;
+      } else {
+        this.evalValue(returnVals[i], reads, new Set());
+      }
     }
 
     // Drop any dead items remaining below the `k` return values
     const extraDead = this.mainStack.length - k;
     if (extraDead > 0) {
-      if (k === 1) {
-        for (let d = 0; d < extraDead; d += 1) {
-          this.emitNip();
-        }
-      } else {
-        for (let r = 0; r < k; r += 1) this.pushToAlt();
-        for (let d = 0; d < extraDead; d += 1) {
-          if (extraDead - d >= 2) {
-            this.emitOp(Op.OP_2DROP, 2, 0);
-            d += 1;
-          } else {
-            this.emitOp(Op.OP_DROP, 1, 0);
-          }
-        }
-        for (let r = 0; r < k; r += 1) this.popFromAlt();
-      }
+      const isDead = this.mainStack.map((_, idx) => idx >= k);
+      this.dropDeadMask(isDead);
     }
   }
 
@@ -1602,7 +1637,7 @@ class FunctionScheduler {
 
       this.controlFlowDepth += 1;
       try {
-        this.scheduleBlock(stmt.thenBlock, thenLiveOut, false);
+        this.scheduleBlock(stmt.thenBlock, thenLiveOut, false, true);
         this.restoreAltToBase();
         this.normalizeToValueList(targetThenValues, targetExitLabels);
       } finally {
@@ -1630,6 +1665,30 @@ class FunctionScheduler {
     for (const phi of livePhis) {
       this.collectExprExternalRefs(phi.thenVal, avail, liveAfterCond);
       this.collectExprExternalRefs(phi.elseVal, avail, liveAfterCond);
+    }
+
+    // Evict items dead in condition, both arms, phis, and afterSet ONCE before OP_IF
+    // when doing so is strictly cheaper than dropping them separately in both arms!
+    if (!tailBranch) {
+      const liveBeforeCond = new Set<ValueId>(liveAfterCond);
+      this.collectExprExternalRefs(stmt.condition, avail, liveBeforeCond);
+      const deadMask = this.mainStack.map((id) => !liveBeforeCond.has(id));
+      if (deadMask.some(Boolean)) {
+        const prePlan = this.planDeadMask(deadMask);
+        const minArmMask: boolean[] = [];
+        for (let idx = 0; idx < this.mainStack.length; idx += 1) {
+          const id = this.mainStack[idx];
+          if (deadMask[idx]) {
+            minArmMask.push(true);
+          } else if (id !== ANON && afterSet.has(id)) {
+            minArmMask.push(false);
+          }
+        }
+        const minArmPlan = this.planDeadMask(minArmMask);
+        if (prePlan.bytes < 2 * minArmPlan.bytes) {
+          this.dropDeadMask(deadMask);
+        }
+      }
     }
 
     this.evalStatementExpr(stmt.condition, liveAfterCond);
@@ -1678,7 +1737,7 @@ class FunctionScheduler {
       for (const phi of livePhis) {
         thenLiveOut.add(phi.thenVal);
       }
-      this.scheduleBlock(stmt.thenBlock, thenLiveOut, false);
+      this.scheduleBlock(stmt.thenBlock, thenLiveOut, false, true);
       this.restoreAltToBase();
       this.normalizeToValueList(thenTargetValues, targetExitLabels);
 
@@ -1690,7 +1749,7 @@ class FunctionScheduler {
       for (const phi of livePhis) {
         elseLiveOut.add(phi.elseVal);
       }
-      this.scheduleBlock(stmt.elseBlock!, elseLiveOut, false);
+      this.scheduleBlock(stmt.elseBlock!, elseLiveOut, false, true);
       this.restoreAltToBase();
       this.normalizeToValueList(elseTargetValues, targetExitLabels);
     } finally {
@@ -1739,6 +1798,64 @@ class FunctionScheduler {
       if (id === ANON) continue;
       if (loopOuterNeed.has(id) || afterSet.has(id)) {
         outerLive.push(id);
+      }
+    }
+
+    // For single-phi loops, slot 1 (`outerLive[0]`) is reachable via 1-byte `OP_OVER`/`OP_2DUP`
+    // instead of 2-byte `OP_N OP_PICK`. If `outerLive[0]` is unused inside the loop (only needed
+    // after the loop) while a deeper `outerLive` item is used inside the loop, promote the most-used
+    // loop invariant to `outerLive[0]`!
+    if (orderedPhis.length === 1 && outerLive.length >= 2) {
+      const loopBodyCounts = new Map<ValueId, number>();
+      const bumpLoopRefs = (exprId: ValueId, visited = new Set<ValueId>()): void => {
+        if (insideAvail.has(exprId)) {
+          loopBodyCounts.set(exprId, (loopBodyCounts.get(exprId) ?? 0) + 1);
+          return;
+        }
+        if (visited.has(exprId)) return;
+        visited.add(exprId);
+        const node = this.values.get(exprId);
+        if (!node) return;
+        for (const opId of getNodeOperands(node)) bumpLoopRefs(opId, visited);
+      };
+      const scanBlockCounts = (blk: IRBlock): void => {
+        for (const s of blk.statements) {
+          if (s.kind === 'Require') bumpLoopRefs(s.condition);
+          else if (s.kind === 'TimeCheck') bumpLoopRefs(s.value);
+          else if (s.kind === 'KeepAlive') bumpLoopRefs(s.value);
+          else if (s.kind === 'UserCallStmt') {
+            for (const a of s.args) bumpLoopRefs(a);
+          } else if (s.kind === 'Branch') {
+            bumpLoopRefs(s.condition);
+            scanBlockCounts(s.thenBlock);
+            if (s.elseBlock) scanBlockCounts(s.elseBlock);
+            for (const p of s.phis) {
+              bumpLoopRefs(p.thenVal);
+              bumpLoopRefs(p.elseVal);
+            }
+          } else if (s.kind === 'Loop') {
+            bumpLoopRefs(s.condition);
+            scanBlockCounts(s.body);
+          }
+        }
+      };
+      bumpLoopRefs(stmt.condition);
+      scanBlockCounts(stmt.body);
+      for (const p of orderedPhis) bumpLoopRefs(p.nextVal);
+
+      const curScore = loopBodyCounts.get(outerLive[0]) ?? 0;
+      let bestIdx = -1;
+      let bestScore = curScore;
+      for (let idx = 1; idx < outerLive.length; idx += 1) {
+        const c = loopBodyCounts.get(outerLive[idx]) ?? 0;
+        if (c > bestScore) {
+          bestScore = c;
+          bestIdx = idx;
+        }
+      }
+      if (bestIdx !== -1 && (curScore === 0 || bestScore >= curScore + 2)) {
+        const [promoted] = outerLive.splice(bestIdx, 1);
+        outerLive.unshift(promoted);
       }
     }
 
@@ -1865,6 +1982,35 @@ class FunctionScheduler {
     }
 
     if (neededEval.length > 0) {
+      // Evict dead items BEFORE pushing `neededEval` when doing so either shrinks
+      // shallow indices (0..2 -> 1-byte ops) or avoids burying dead items under new pushes.
+      // Defer deep dead items (idx >= 3, within 1-byte push range) that sit below eval-only
+      // values which `neededEval` itself will consume via ROLL, so they float up for free!
+      const availNow = this.currentAvailableSet();
+      const targetSet = new Set<ValueId>(targetValues);
+      const needForEval = new Set<ValueId>(targetValues);
+      for (const v of neededEval) {
+        if (!this.mainStack.includes(v)) {
+          this.collectExprExternalRefs(v, availNow, needForEval);
+        }
+      }
+      const preDropMask = new Array<boolean>(this.mainStack.length).fill(false);
+      let seenEvalOnly = false;
+      let keptAbove = 0;
+      const smallStack = this.mainStack.length <= 16;
+      for (let idx = 0; idx < this.mainStack.length; idx += 1) {
+        const id = this.mainStack[idx];
+        if (!needForEval.has(id)) {
+          if (!seenEvalOnly || keptAbove <= 2 || !smallStack) {
+            preDropMask[idx] = true;
+          }
+        } else {
+          if (!targetSet.has(id)) seenEvalOnly = true;
+          keptAbove += 1;
+        }
+      }
+      this.dropDeadMask(preDropMask);
+
       const evalReads = new Map<ValueId, number>();
       for (const v of neededEval) this.mergeCounts(evalReads, this.countExprReads(v));
       const keepSet = new Set<ValueId>(targetValues);
@@ -1886,49 +2032,18 @@ class FunctionScheduler {
 
     // 4. Drop dead or surplus items from mainStack, preferring to keep copies near the bottom
     //    when they already match the bottom of `targetValues`!
-    while (this.mainStack.length > m) {
-      // Count current copies
-      const curCounts = new Map<ValueId, number>();
-      for (const v of this.mainStack) curCounts.set(v, (curCounts.get(v) ?? 0) + 1);
-
-      const isSurplus = (idx: number): boolean => {
+    if (this.mainStack.length > m) {
+      const remainingReq = new Map(reqCounts);
+      const isDead = new Array<boolean>(this.mainStack.length).fill(true);
+      for (let idx = this.mainStack.length - 1; idx >= 0; idx -= 1) {
         const v = this.mainStack[idx];
-        const req = reqCounts.get(v) ?? 0;
-        const cur = curCounts.get(v) ?? 0;
-        return cur > req;
-      };
-
-      if (isSurplus(0)) {
-        if (this.mainStack.length >= 2 && isSurplus(1) && this.mainStack[0] !== this.mainStack[1]) {
-          this.emitOp(Op.OP_2DROP, 2, 0);
-        } else if (
-          this.mainStack.length >= 2 &&
-          this.mainStack[0] === this.mainStack[1] &&
-          (curCounts.get(this.mainStack[0]) ?? 0) - (reqCounts.get(this.mainStack[0]) ?? 0) >= 2
-        ) {
-          this.emitOp(Op.OP_2DROP, 2, 0);
-        } else {
-          this.emitOp(Op.OP_DROP, 1, 0);
-        }
-        continue;
-      }
-
-      if (this.mainStack.length >= 2 && isSurplus(1)) {
-        this.emitNip();
-        continue;
-      }
-
-      // Find shallowest surplus item
-      let dropIdx = -1;
-      for (let idx = 2; idx < this.mainStack.length; idx += 1) {
-        if (isSurplus(idx)) {
-          dropIdx = idx;
-          break;
+        const rem = remainingReq.get(v) ?? 0;
+        if (rem > 0) {
+          isDead[idx] = false;
+          remainingReq.set(v, rem - 1);
         }
       }
-      if (dropIdx === -1) break;
-      this.rollIndex(dropIdx);
-      this.emitOp(Op.OP_DROP, 1, 0);
+      this.dropDeadMask(isDead);
     }
 
     if (this.mainStack.length !== m) {
@@ -2018,7 +2133,7 @@ class FunctionScheduler {
       counts.set(id, (counts.get(id) ?? 0) + 1);
       if (avail.has(id) || seen.has(id)) return;
       seen.add(id);
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node) return;
       for (const opId of getNodeOperands(node)) countWalk(opId, seen);
     };
@@ -2029,11 +2144,11 @@ class FunctionScheduler {
     const collect = (id: ValueId): void => {
       if (avail.has(id) || visited.has(id)) return;
       visited.add(id);
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node || node.kind === 'Param' || node.kind === 'Phi') return;
 
       if (node.kind === 'CallPart') {
-        const callNode = this.fn.values.get(node.call);
+        const callNode = this.values.get(node.call);
         if (callNode?.kind === 'UserCall') {
           for (const a of callNode.args) collect(a);
           toMat.push(id);
@@ -2052,7 +2167,7 @@ class FunctionScheduler {
         const sibling = pair ? (node.part === 0 ? pair.part1 : pair.part0) : undefined;
         const siblingNeeded = sibling !== undefined && !avail.has(sibling) && (counts.get(sibling) ?? 0) > 0;
         const selfMulti = this.matSet.has(id) && (counts.get(id) ?? 0) >= 2;
-        const splitNode = this.fn.values.get(node.split);
+        const splitNode = this.values.get(node.split);
         if (splitNode?.kind === 'Split') {
           collect(splitNode.input);
           collect(splitNode.index);
@@ -2079,18 +2194,23 @@ class FunctionScheduler {
     this.emitPreMaterializations(toMat, syntheticReturn, new Set(roots));
   }
 
-  private emitPreMaterializations(ids: ValueId[], stmt: IRStatement, afterSet: Set<ValueId>): void {
+  private emitPreMaterializations(
+    ids: ValueId[],
+    stmt: IRStatement,
+    afterSet: Set<ValueId>,
+    evaluatedAfterPre?: Set<ValueId>,
+  ): void {
     const n = ids.length;
     const availAfter = this.currentAvailableSet();
     this.addPreMatToAvail(ids, availAfter);
 
     const liveAfterPre: Set<ValueId>[] = new Array(n);
-    let live = this.computeStmtAndAfterLiveWithAvail(stmt, afterSet, availAfter);
+    let live = this.computeStmtAndAfterLiveWithAvail(stmt, afterSet, availAfter, evaluatedAfterPre ?? availAfter);
 
     for (let k = n - 1; k >= 0; k -= 1) {
       liveAfterPre[k] = new Set(live);
       const mId = ids[k];
-      const mNode = this.fn.values.get(mId);
+      const mNode = this.values.get(mId);
       if (!mNode) continue;
 
       const availBeforeK = this.currentAvailableSet();
@@ -2101,13 +2221,13 @@ class FunctionScheduler {
         if (availBeforeK.has(id)) nextLive.add(id);
       }
       if (mNode.kind === 'SplitPart') {
-        const splitNode = this.fn.values.get(mNode.split);
+        const splitNode = this.values.get(mNode.split);
         if (splitNode?.kind === 'Split') {
           this.collectExprExternalRefs(splitNode.input, availBeforeK, nextLive);
           this.collectExprExternalRefs(splitNode.index, availBeforeK, nextLive);
         }
       } else if (mNode.kind === 'CallPart') {
-        const callNode = this.fn.values.get(mNode.call);
+        const callNode = this.values.get(mNode.call);
         if (callNode?.kind === 'UserCall') {
           for (const a of callNode.args) this.collectExprExternalRefs(a, availBeforeK, nextLive);
         }
@@ -2122,11 +2242,11 @@ class FunctionScheduler {
     for (let k = 0; k < n; k += 1) {
       const id = ids[k];
       if (this.isOnMainStack(id) || this.isOnAltStack(id)) continue;
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node) continue;
 
       if (node.kind === 'SplitPart') {
-        const splitNode = this.fn.values.get(node.split);
+        const splitNode = this.values.get(node.split);
         if (!splitNode || splitNode.kind !== 'Split') continue;
         const pair = this.splitParts.get(node.split);
         const leftId = pair?.part0;
@@ -2136,8 +2256,7 @@ class FunctionScheduler {
 
         const reads = this.countExprReads(splitNode.input);
         this.mergeCounts(reads, this.countExprReads(splitNode.index));
-        this.evalValue(splitNode.input, reads, liveAfterPre[k]);
-        this.evalValue(splitNode.index, reads, liveAfterPre[k]);
+        this.evalValuePair(splitNode.input, splitNode.index, reads, liveAfterPre[k]);
         this.emitOp(Op.OP_SPLIT, 2, 2);
         this.mainStack[0] = rightId ?? ANON;
         this.mainStack[1] = leftId ?? ANON;
@@ -2153,15 +2272,22 @@ class FunctionScheduler {
       }
 
       if (node.kind === 'CallPart') {
-        const callNode = this.fn.values.get(node.call);
+        const callNode = this.values.get(node.call);
         if (!callNode || callNode.kind !== 'UserCall') continue;
         const retCount = callNode.returnTypes.length;
         const partMap = this.callParts.get(node.call);
 
         const reads = new Map<ValueId, number>();
         for (const a of callNode.args) this.mergeCounts(reads, this.countExprReads(a));
-        for (const a of callNode.args) {
-          this.evalValue(a, reads, liveAfterPre[k]);
+        for (let aIdx = 0; aIdx < callNode.args.length; aIdx += 1) {
+          if (
+            aIdx + 1 < callNode.args.length &&
+            this.tryEvalValuePair(callNode.args[aIdx], callNode.args[aIdx + 1], reads, liveAfterPre[k])
+          ) {
+            aIdx += 1;
+          } else {
+            this.evalValue(callNode.args[aIdx], reads, liveAfterPre[k]);
+          }
         }
         this.emitGlobalCall(callNode.fnName, callNode.args.length, retCount, callNode.location);
 
@@ -2180,6 +2306,84 @@ class FunctionScheduler {
       this.emitNodeComputation(node, reads, liveAfterPre[k]);
       this.mainStack[0] = id;
     }
+  }
+
+  private tryScheduleInlinedExprCall(
+    node: IRUserCallNode,
+    stmtReads: Map<ValueId, number>,
+    liveAfterStmt: Set<ValueId>,
+  ): boolean {
+    const info = this.compiledGlobals.get(node.fnName);
+    const inlineInfo = info?.inlineExprFn;
+    if (!inlineInfo || node.returnTypes.length !== 1) return false;
+
+    const { fn: calleeFn, returnVal, paramUseCounts } = inlineInfo;
+    if (calleeFn.entryStack.length !== node.args.length) return false;
+
+    // entryStack is top-to-bottom: [param[n-1], ..., param[0]]
+    const paramToArg = new Map<ValueId, ValueId>();
+    const argCount = node.args.length;
+    for (let i = 0; i < argCount; i += 1) {
+      const paramId = calleeFn.entryStack[argCount - 1 - i];
+      const argId = node.args[i];
+      paramToArg.set(paramId, argId);
+
+      const uses = paramUseCounts.get(paramId) ?? 0;
+      if (uses > 1) {
+        const onMain = this.isOnMainStack(argId) && !this.pendingSizeChecks.has(argId);
+        if (!onMain && !isCheapReemit(argId, this.values)) {
+          return false;
+        }
+      }
+    }
+
+    // Account for any extra reads of on-stack args used > 1 time inside the inlined expression
+    for (const [paramId, uses] of paramUseCounts) {
+      if (uses <= 1) continue;
+      const argId = paramToArg.get(paramId)!;
+      if (this.isOnMainStack(argId)) {
+        stmtReads.set(argId, (stmtReads.get(argId) ?? 1) + (uses - 1));
+      }
+    }
+
+    const callLoc = node.location ?? this.currentLoc;
+    const instantiatedRoot = this.instantiateInlineExpr(calleeFn, returnVal, paramToArg, callLoc);
+
+    this.withLocation(node.location, () => {
+      const startIp = this.nextIp;
+      this.evalValue(instantiatedRoot, stmtReads, liveAfterStmt);
+      if (info.debugFrame && this.lastIp >= startIp) {
+        this.inlineRanges.push({
+          startIp,
+          endIp: this.lastIp,
+          frame: info.debugFrame,
+          line: callLoc.location.start.line,
+        });
+      }
+    });
+    return true;
+  }
+
+  private instantiateInlineExpr(
+    calleeFn: IRFunction,
+    exprId: ValueId,
+    paramToArg: Map<ValueId, ValueId>,
+    callLoc: SingleLocationData,
+  ): ValueId {
+    const calleeNode = calleeFn.values.get(exprId);
+    if (!calleeNode) {
+      throw new Error(`CashIR internal error: missing node #${exprId} in inlined fn '${calleeFn.name}'`);
+    }
+    if (calleeNode.kind === 'Param') {
+      return paramToArg.get(exprId)!;
+    }
+    const newId = this.nextTempId;
+    this.nextTempId += 1;
+    const mapped = replaceNodeOperands(calleeNode, (opId) =>
+      this.instantiateInlineExpr(calleeFn, opId, paramToArg, callLoc),
+    );
+    this.values.set(newId, { ...mapped, id: newId, location: callLoc });
+    return newId;
   }
 
   private emitGlobalCall(fnName: string, argCount: number, retCount: number, callLocation?: SingleLocationData): void {
@@ -2207,19 +2411,28 @@ class FunctionScheduler {
     });
   }
 
-  private computeStmtAndAfterLive(stmt: IRStatement, afterSet: Set<ValueId>): Set<ValueId> {
-    return this.computeStmtAndAfterLiveWithAvail(stmt, afterSet, this.currentAvailableSet());
+  private computeStmtAndAfterLive(stmt: IRStatement, afterSet: Set<ValueId>, evaluated?: Set<ValueId>): Set<ValueId> {
+    const avail = this.currentAvailableSet();
+    return this.computeStmtAndAfterLiveWithAvail(stmt, afterSet, avail, evaluated ?? avail);
   }
 
-  private computeStmtAndAfterLiveWithAvail(stmt: IRStatement, afterSet: Set<ValueId>, avail: Set<ValueId>): Set<ValueId> {
+  private computeStmtAndAfterLiveWithAvail(
+    stmt: IRStatement,
+    afterSet: Set<ValueId>,
+    avail: Set<ValueId>,
+    evaluated: Set<ValueId> = avail,
+  ): Set<ValueId> {
     const out = new Set<ValueId>(afterSet);
     if (stmt.kind === 'Require') this.collectExprExternalRefs(stmt.condition, avail, out);
     else if (stmt.kind === 'TimeCheck') this.collectExprExternalRefs(stmt.value, avail, out);
     else if (stmt.kind === 'ParamSizeCheck') out.add(stmt.param);
-    else if (stmt.kind === 'KeepAlive') this.collectExprExternalRefs(stmt.value, avail, out);
-    else if (stmt.kind === 'Log') {
+    else if (stmt.kind === 'KeepAlive') {
+      if (!evaluated.has(stmt.value)) {
+        this.collectExprExternalRefs(stmt.value, avail, out);
+      }
+    } else if (stmt.kind === 'Log') {
       for (const a of stmt.args) {
-        if (a.kind === 'value' && this.fn.values.get(a.value)?.kind !== 'Const') {
+        if (a.kind === 'value' && this.values.get(a.value)?.kind !== 'Const') {
           this.collectExprExternalRefs(a.value, avail, out);
         }
       }
@@ -2238,7 +2451,6 @@ class FunctionScheduler {
         }
       }
     } else if (stmt.kind === 'Loop') {
-      for (const h of stmt.hoisted) this.collectExprExternalRefs(h, avail, out);
       for (const p of stmt.phis) this.collectExprExternalRefs(p.initVal, avail, out);
       const insideAvail = new Set<ValueId>(avail);
       for (const p of stmt.phis) insideAvail.add(p.id);
@@ -2302,7 +2514,7 @@ class FunctionScheduler {
       this.pendingSizeChecks.delete(paramId);
       const idx = this.mainStack.indexOf(paramId);
       if (idx === -1) continue;
-      const paramLoc = this.fn.values.get(paramId)?.location ?? this.currentLoc;
+      const paramLoc = this.values.get(paramId)?.location ?? this.currentLoc;
       this.withLocation(paramLoc, () => {
         this.tagged(SourceTagKind.PARAMETER_VALIDATION, () => {
           if (idx > 0) this.rollIndex(idx);
@@ -2347,13 +2559,13 @@ class FunctionScheduler {
         memo.set(id, res);
         return res;
       }
-      const node = this.fn.values.get(id);
+      const node = this.values.get(id);
       if (!node) {
         memo.set(id, res);
         return res;
       }
       if (node.kind === 'SplitPart') {
-        const splitNode = this.fn.values.get(node.split);
+        const splitNode = this.values.get(node.split);
         if (splitNode?.kind === 'Split') {
           this.mergeCounts(res, walk(splitNode.input));
           this.mergeCounts(res, walk(splitNode.index));
@@ -2362,7 +2574,7 @@ class FunctionScheduler {
         return res;
       }
       if (node.kind === 'CallPart') {
-        const callNode = this.fn.values.get(node.call);
+        const callNode = this.values.get(node.call);
         if (callNode?.kind === 'UserCall') {
           for (const a of callNode.args) this.mergeCounts(res, walk(a));
         }
@@ -2394,6 +2606,130 @@ class FunctionScheduler {
     }
   }
 
+  private evalValuePair(a: ValueId, b: ValueId, stmtReads: Map<ValueId, number>, liveAfterStmt: Set<ValueId>): void {
+    if (this.tryEvalValuePair(a, b, stmtReads, liveAfterStmt)) return;
+    this.evalValue(a, stmtReads, liveAfterStmt);
+    this.evalValue(b, stmtReads, liveAfterStmt);
+  }
+
+  private recordSnapshot(id: ValueId, stackIndex: number): void {
+    const valNode = this.values.get(id);
+    if (valNode) {
+      this.lastStackSnapshot.set(id, {
+        type: valNode.type.toString(),
+        stackIndex,
+        ip: this.nextIp,
+      });
+    }
+  }
+
+  /**
+   * Emits a compact multi-stack fetch/shuffle op (`OP_2DUP`, `OP_2OVER`, `OP_2SWAP`,
+   * `OP_2ROT`, `OP_TUCK`) when two adjacent operands `a` and `b` are already on `mainStack`
+   * in a matching layout.
+   */
+  private tryEvalValuePair(a: ValueId, b: ValueId, stmtReads: Map<ValueId, number>, liveAfterStmt: Set<ValueId>): boolean {
+    if (a === b) return false;
+    const idxA = this.mainStack.indexOf(a);
+    const idxB = this.mainStack.indexOf(b);
+    if (idxA === -1 || idxB === -1) return false;
+    if (this.pendingSizeChecks.has(a) || this.pendingSizeChecks.has(b)) return false;
+
+    const remA = (stmtReads.get(a) ?? 1) - 1;
+    const remB = (stmtReads.get(b) ?? 1) - 1;
+    const keepA = remA > 0 || liveAfterStmt.has(a);
+    const keepB = remB > 0 || liveAfterStmt.has(b);
+
+    const consumeCounts = (): void => {
+      stmtReads.set(a, Math.max(0, remA));
+      stmtReads.set(b, Math.max(0, remB));
+    };
+
+    // Already aligned at [b, a, ...] as final-use rolls -> 0 ops!
+    if (idxA === 1 && idxB === 0 && !keepA && !keepB) {
+      consumeCounts();
+      this.recordSnapshot(a, 1);
+      this.recordSnapshot(b, 0);
+      this.mainStack[0] = ANON;
+      this.mainStack[1] = ANON;
+      return true;
+    }
+
+    // Both kept
+    if (keepA && keepB) {
+      if (idxA === 1 && idxB === 0) {
+        consumeCounts();
+        this.appendRaw(Op.OP_2DUP);
+        this.mainStack.unshift(ANON, ANON);
+        return true;
+      }
+      if (idxA === 0 && idxB === 1) {
+        consumeCounts();
+        this.appendRaw(Op.OP_2DUP);
+        this.appendRaw(Op.OP_SWAP);
+        this.mainStack.unshift(ANON, ANON);
+        return true;
+      }
+      if (idxA === 3 && idxB === 2) {
+        consumeCounts();
+        this.appendRaw(Op.OP_2OVER);
+        this.mainStack.unshift(ANON, ANON);
+        return true;
+      }
+      if (idxA === 2 && idxB === 3) {
+        consumeCounts();
+        this.appendRaw(Op.OP_2OVER);
+        this.appendRaw(Op.OP_SWAP);
+        this.mainStack.unshift(ANON, ANON);
+        return true;
+      }
+    }
+
+    // Both consumed
+    if (!keepA && !keepB) {
+      if (idxA === 3 && idxB === 2) {
+        consumeCounts();
+        this.recordSnapshot(a, 3);
+        this.recordSnapshot(b, 2);
+        this.appendRaw(Op.OP_2SWAP);
+        const [s0, s1] = [this.mainStack[0], this.mainStack[1]];
+        this.mainStack.splice(0, 4, ANON, ANON, s0, s1);
+        return true;
+      }
+      if (idxA === 2 && idxB === 3) {
+        consumeCounts();
+        this.recordSnapshot(a, 2);
+        this.recordSnapshot(b, 3);
+        this.appendRaw(Op.OP_2SWAP);
+        this.appendRaw(Op.OP_SWAP);
+        const [s0, s1] = [this.mainStack[0], this.mainStack[1]];
+        this.mainStack.splice(0, 4, ANON, ANON, s0, s1);
+        return true;
+      }
+      if (idxA === 5 && idxB === 4) {
+        consumeCounts();
+        this.recordSnapshot(a, 5);
+        this.recordSnapshot(b, 4);
+        this.appendRaw(Op.OP_2ROT);
+        const [s0, s1, s2, s3] = [this.mainStack[0], this.mainStack[1], this.mainStack[2], this.mainStack[3]];
+        this.mainStack.splice(0, 6, ANON, ANON, s0, s1, s2, s3);
+        return true;
+      }
+      if (idxA === 4 && idxB === 5) {
+        consumeCounts();
+        this.recordSnapshot(a, 4);
+        this.recordSnapshot(b, 5);
+        this.appendRaw(Op.OP_2ROT);
+        this.appendRaw(Op.OP_SWAP);
+        const [s0, s1, s2, s3] = [this.mainStack[0], this.mainStack[1], this.mainStack[2], this.mainStack[3]];
+        this.mainStack.splice(0, 6, ANON, ANON, s0, s1, s2, s3);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   private evalValue(id: ValueId, stmtReads: Map<ValueId, number>, liveAfterStmt: Set<ValueId>): void {
     // 1. Already on mainStack?
     const mainIdx = this.mainStack.indexOf(id);
@@ -2408,7 +2744,7 @@ class FunctionScheduler {
           throw new Error(`CashIR internal error: pendingSizeCheck for value #${id} reached inside control flow`);
         }
         this.pendingSizeChecks.delete(id);
-        const paramLoc = this.fn.values.get(id)?.location ?? this.currentLoc;
+        const paramLoc = this.values.get(id)?.location ?? this.currentLoc;
         if (keepCopy) {
           this.pickIndex(mainIdx);
           this.tagged(SourceTagKind.PARAMETER_VALIDATION, () => {
@@ -2431,7 +2767,7 @@ class FunctionScheduler {
       if (keepCopy) {
         this.pickIndex(mainIdx);
       } else {
-        const valNode = this.fn.values.get(id);
+        const valNode = this.values.get(id);
         if (valNode) {
           this.lastStackSnapshot.set(id, {
             type: valNode.type.toString(),
@@ -2456,18 +2792,17 @@ class FunctionScheduler {
     }
 
     // 3. Compute inline
-    const node = this.fn.values.get(id);
+    const node = this.values.get(id);
     if (!node) {
       throw new Error(`CashIR internal error: missing IR node ${id}`);
     }
 
     if (node.kind === 'SplitPart') {
-      const splitNode = this.fn.values.get(node.split);
+      const splitNode = this.values.get(node.split);
       if (!splitNode || splitNode.kind !== 'Split') {
         throw new Error(`CashIR internal error: SplitPart ${id} references non-Split ${node.split}`);
       }
-      this.evalValue(splitNode.input, stmtReads, liveAfterStmt);
-      this.evalValue(splitNode.index, stmtReads, liveAfterStmt);
+      this.evalValuePair(splitNode.input, splitNode.index, stmtReads, liveAfterStmt);
       this.emitOp(Op.OP_SPLIT, 2, 2);
       if (node.part === 0) {
         this.emitOp(Op.OP_DROP, 1, 0);
@@ -2479,7 +2814,7 @@ class FunctionScheduler {
     }
 
     if (node.kind === 'CallPart') {
-      const callNode = this.fn.values.get(node.call);
+      const callNode = this.values.get(node.call);
       if (!callNode || callNode.kind !== 'UserCall') {
         throw new Error(`CashIR internal error: CallPart ${id} references non-UserCall ${node.call}`);
       }
@@ -2565,15 +2900,20 @@ class FunctionScheduler {
         if ((node.fn === GlobalFunction.MIN || node.fn === GlobalFunction.MAX) && node.args.length === 2) {
           const [a, b] = node.args;
           if (this.shouldFlipOperands(a, b, stmtReads, liveAfterStmt)) {
-            this.evalValue(b, stmtReads, liveAfterStmt);
-            this.evalValue(a, stmtReads, liveAfterStmt);
+            this.evalValuePair(b, a, stmtReads, liveAfterStmt);
           } else {
-            this.evalValue(a, stmtReads, liveAfterStmt);
-            this.evalValue(b, stmtReads, liveAfterStmt);
+            this.evalValuePair(a, b, stmtReads, liveAfterStmt);
           }
         } else {
-          for (const argId of node.args) {
-            this.evalValue(argId, stmtReads, liveAfterStmt);
+          for (let aIdx = 0; aIdx < node.args.length; aIdx += 1) {
+            if (
+              aIdx + 1 < node.args.length &&
+              this.tryEvalValuePair(node.args[aIdx], node.args[aIdx + 1], stmtReads, liveAfterStmt)
+            ) {
+              aIdx += 1;
+            } else {
+              this.evalValue(node.args[aIdx], stmtReads, liveAfterStmt);
+            }
           }
         }
         const op = BUILTIN_OPS[node.fn];
@@ -2599,8 +2939,18 @@ class FunctionScheduler {
       }
 
       case 'UserCall': {
-        for (const argId of node.args) {
-          this.evalValue(argId, stmtReads, liveAfterStmt);
+        if (this.tryScheduleInlinedExprCall(node, stmtReads, liveAfterStmt)) {
+          return;
+        }
+        for (let aIdx = 0; aIdx < node.args.length; aIdx += 1) {
+          if (
+            aIdx + 1 < node.args.length &&
+            this.tryEvalValuePair(node.args[aIdx], node.args[aIdx + 1], stmtReads, liveAfterStmt)
+          ) {
+            aIdx += 1;
+          } else {
+            this.evalValue(node.args[aIdx], stmtReads, liveAfterStmt);
+          }
         }
         this.emitGlobalCall(node.fnName, node.args.length, node.returnTypes.length, node.location);
         return;
@@ -2677,16 +3027,14 @@ class FunctionScheduler {
       (canCommute || flippedOp !== undefined) &&
       this.shouldFlipOperands(node.left, node.right, stmtReads, liveAfterStmt)
     ) {
-      this.evalValue(node.right, stmtReads, liveAfterStmt);
-      this.evalValue(node.left, stmtReads, liveAfterStmt);
+      this.evalValuePair(node.right, node.left, stmtReads, liveAfterStmt);
       const effectiveOp = canCommute ? node.op : flippedOp!;
       const ops = compileBinaryOp(effectiveOp, node.numeric);
       this.emitOpSequence(ops, 2, 1);
       return;
     }
 
-    this.evalValue(node.left, stmtReads, liveAfterStmt);
-    this.evalValue(node.right, stmtReads, liveAfterStmt);
+    this.evalValuePair(node.left, node.right, stmtReads, liveAfterStmt);
     const ops = compileBinaryOp(node.op, node.numeric);
     this.emitOpSequence(ops, 2, 1);
   }
@@ -2706,7 +3054,7 @@ class FunctionScheduler {
 
     // Special case: `left` is a binary op whose two direct operands are mainStack[1] and mainStack[2]
     // as final-use rolls (e.g. `(a * b) / c` on `[c, b, a]` -> `OP_TOALTSTACK OP_MUL OP_FROMALTSTACK OP_DIV`).
-    const leftNode = this.fn.values.get(leftId);
+    const leftNode = this.values.get(leftId);
     if (
       leftNode?.kind === 'Binary' &&
       this.mainStack.length >= 3 &&
@@ -2742,7 +3090,7 @@ class FunctionScheduler {
   private exprContainsUserCall(rootId: ValueId, visited = new Set<ValueId>()): boolean {
     if (visited.has(rootId)) return false;
     visited.add(rootId);
-    const node = this.fn.values.get(rootId);
+    const node = this.values.get(rootId);
     if (!node) return false;
     if (node.kind === 'UserCall' || node.kind === 'CallPart') return true;
     for (const opId of getNodeOperands(node)) {
@@ -2803,9 +3151,28 @@ class FunctionScheduler {
         adjIdx = Math.max(0, adjIdx);
         const isRoll = firstId !== secondId && (stmtReads.get(secondId) ?? 1) <= 1 && !liveAfterStmt.has(secondId);
         cost += accessCost(adjIdx, isRoll);
-        // Bonus for OP_2DUP pattern (first at 1, second at 0 -> after OVER, second is at 1 -> OP_OVER OP_OVER => OP_2DUP = 1B!)
-        if (firstIdx === 1 && secondIdx === 0 && !isRoll && (stmtReads.get(firstId) ?? 1) > 0) {
-          cost -= 1;
+        // Multi-stack fetch/shuffle bonuses matching `tryEvalValuePair`:
+        if (firstId !== secondId) {
+          // OP_2DUP: (1, 0) both kept -> 1B instead of 2B
+          if (firstIdx === 1 && secondIdx === 0 && netDepthChange === 1 && !isRoll) {
+            cost -= 1;
+          }
+          // OP_TUCK: (1, 0) first rolled, second kept -> 1B instead of 2B
+          if (firstIdx === 1 && secondIdx === 0 && netDepthChange === 0 && !isRoll) {
+            cost -= 1;
+          }
+          // OP_2OVER: (3, 2) both kept -> 1B instead of 4B
+          if (firstIdx === 3 && secondIdx === 2 && netDepthChange === 1 && !isRoll) {
+            cost -= 3;
+          }
+          // OP_2SWAP: (3, 2) both rolled -> 1B instead of 4B
+          if (firstIdx === 3 && secondIdx === 2 && netDepthChange === 0 && isRoll) {
+            cost -= 3;
+          }
+          // OP_2ROT: (5, 4) both rolled -> 1B instead of 4B
+          if (firstIdx === 5 && secondIdx === 4 && netDepthChange === 0 && isRoll) {
+            cost -= 3;
+          }
         }
       } else {
         for (const [vid, cnt] of secondMap) {
@@ -2865,7 +3232,7 @@ class FunctionScheduler {
       let leadingBytes = 1; // 0x6a OP_RETURN byte
       let startIdx = 0;
       while (startIdx < node.chunks.length) {
-        const chunkNode = this.fn.values.get(node.chunks[startIdx]);
+        const chunkNode = this.values.get(node.chunks[startIdx]);
         if (chunkNode?.kind === 'Const') {
           const raw = encodeConstValue(chunkNode.value);
           if (raw.byteLength < 256) {
@@ -2888,7 +3255,7 @@ class FunctionScheduler {
 
       for (let idx = startIdx; idx < node.chunks.length; idx += 1) {
         const chunkId = node.chunks[idx];
-        const chunkNode = this.fn.values.get(chunkId);
+        const chunkNode = this.values.get(chunkId);
         const constBytes = chunkNode?.kind === 'Const' ? encodeConstValue(chunkNode.value) : undefined;
         if (constBytes !== undefined && constBytes.byteLength < 256) {
           const encoded = encodeNullDataScript([constBytes]);
@@ -3000,7 +3367,7 @@ class FunctionScheduler {
     else if (stmt.kind === 'KeepAlive') this.collectExprExternalRefs(stmt.value, avail, out);
     else if (stmt.kind === 'Log') {
       for (const a of stmt.args) {
-        if (a.kind === 'value' && this.fn.values.get(a.value)?.kind !== 'Const') {
+        if (a.kind === 'value' && this.values.get(a.value)?.kind !== 'Const') {
           this.collectExprExternalRefs(a.value, avail, out);
         }
       }
@@ -3015,7 +3382,7 @@ class FunctionScheduler {
   private collectExprAllRefs(id: ValueId, out: Set<ValueId>): void {
     if (out.has(id)) return;
     out.add(id);
-    const node = this.fn.values.get(id);
+    const node = this.values.get(id);
     if (!node) return;
     for (const opId of getNodeOperands(node)) this.collectExprAllRefs(opId, out);
   }
@@ -3104,14 +3471,14 @@ class FunctionScheduler {
     if (visited.has(id)) return;
     visited.add(id);
 
-    const node = this.fn.values.get(id);
+    const node = this.values.get(id);
     if (!node) return;
     if (node.kind === 'Phi') {
       out.add(id);
       return;
     }
     if (node.kind === 'SplitPart') {
-      const splitNode = this.fn.values.get(node.split);
+      const splitNode = this.values.get(node.split);
       if (splitNode?.kind === 'Split') {
         this.collectExprExternalRefs(splitNode.input, available, out, visited);
         this.collectExprExternalRefs(splitNode.index, available, out, visited);
@@ -3119,7 +3486,7 @@ class FunctionScheduler {
       return;
     }
     if (node.kind === 'CallPart') {
-      const callNode = this.fn.values.get(node.call);
+      const callNode = this.values.get(node.call);
       if (callNode?.kind === 'UserCall') {
         for (const a of callNode.args) this.collectExprExternalRefs(a, available, out, visited);
       }
@@ -3130,44 +3497,47 @@ class FunctionScheduler {
     }
   }
 
-  private collectBlockExternalRefs(block: IRBlock, available: Set<ValueId>, out: Set<ValueId>): void {
-    for (const stmt of block.statements) {
-      if (stmt.kind === 'Require') this.collectExprExternalRefs(stmt.condition, available, out);
-      else if (stmt.kind === 'TimeCheck') this.collectExprExternalRefs(stmt.value, available, out);
-      else if (stmt.kind === 'ParamSizeCheck') {
-        if (available.has(stmt.param)) out.add(stmt.param);
-      } else if (stmt.kind === 'KeepAlive') this.collectExprExternalRefs(stmt.value, available, out);
-      else if (stmt.kind === 'Log') {
-        for (const a of stmt.args) {
-          if (a.kind === 'value' && this.fn.values.get(a.value)?.kind !== 'Const') {
-            this.collectExprExternalRefs(a.value, available, out);
-          }
-        }
-      } else if (stmt.kind === 'UserCallStmt') {
-        for (const a of stmt.args) this.collectExprExternalRefs(a, available, out);
-      } else if (stmt.kind === 'Return') {
-        for (const v of stmt.values) this.collectExprExternalRefs(v, available, out);
-      } else if (stmt.kind === 'Branch') {
-        this.collectExprExternalRefs(stmt.condition, available, out);
-        this.collectBlockExternalRefs(stmt.thenBlock, available, out);
-        if (stmt.elseBlock) this.collectBlockExternalRefs(stmt.elseBlock, available, out);
-        for (const phi of stmt.phis) {
-          this.collectExprExternalRefs(phi.thenVal, available, out);
-          this.collectExprExternalRefs(phi.elseVal, available, out);
-        }
-      } else if (stmt.kind === 'Loop') {
-        for (const h of stmt.hoisted) this.collectExprExternalRefs(h, available, out);
-        for (const p of stmt.phis) this.collectExprExternalRefs(p.initVal, available, out);
-        const insideAvail = new Set<ValueId>(available);
-        for (const p of stmt.phis) insideAvail.add(p.id);
-        const loopNeed = new Set<ValueId>();
-        this.collectExprExternalRefs(stmt.condition, insideAvail, loopNeed);
-        this.collectBlockExternalRefs(stmt.body, insideAvail, loopNeed);
-        for (const p of stmt.phis) this.collectExprExternalRefs(p.nextVal, insideAvail, loopNeed);
-        for (const id of loopNeed) {
-          if (available.has(id)) out.add(id);
+  private collectStmtExternalRefs(stmt: IRStatement, available: Set<ValueId>, out: Set<ValueId>): void {
+    if (stmt.kind === 'Require') this.collectExprExternalRefs(stmt.condition, available, out);
+    else if (stmt.kind === 'TimeCheck') this.collectExprExternalRefs(stmt.value, available, out);
+    else if (stmt.kind === 'ParamSizeCheck') {
+      if (available.has(stmt.param)) out.add(stmt.param);
+    } else if (stmt.kind === 'KeepAlive') this.collectExprExternalRefs(stmt.value, available, out);
+    else if (stmt.kind === 'Log') {
+      for (const a of stmt.args) {
+        if (a.kind === 'value' && this.values.get(a.value)?.kind !== 'Const') {
+          this.collectExprExternalRefs(a.value, available, out);
         }
       }
+    } else if (stmt.kind === 'UserCallStmt') {
+      for (const a of stmt.args) this.collectExprExternalRefs(a, available, out);
+    } else if (stmt.kind === 'Return') {
+      for (const v of stmt.values) this.collectExprExternalRefs(v, available, out);
+    } else if (stmt.kind === 'Branch') {
+      this.collectExprExternalRefs(stmt.condition, available, out);
+      this.collectBlockExternalRefs(stmt.thenBlock, available, out);
+      if (stmt.elseBlock) this.collectBlockExternalRefs(stmt.elseBlock, available, out);
+      for (const phi of stmt.phis) {
+        this.collectExprExternalRefs(phi.thenVal, available, out);
+        this.collectExprExternalRefs(phi.elseVal, available, out);
+      }
+    } else if (stmt.kind === 'Loop') {
+      for (const p of stmt.phis) this.collectExprExternalRefs(p.initVal, available, out);
+      const insideAvail = new Set<ValueId>(available);
+      for (const p of stmt.phis) insideAvail.add(p.id);
+      const loopNeed = new Set<ValueId>();
+      this.collectExprExternalRefs(stmt.condition, insideAvail, loopNeed);
+      this.collectBlockExternalRefs(stmt.body, insideAvail, loopNeed);
+      for (const p of stmt.phis) this.collectExprExternalRefs(p.nextVal, insideAvail, loopNeed);
+      for (const id of loopNeed) {
+        if (available.has(id)) out.add(id);
+      }
+    }
+  }
+
+  private collectBlockExternalRefs(block: IRBlock, available: Set<ValueId>, out: Set<ValueId>): void {
+    for (const stmt of block.statements) {
+      this.collectStmtExternalRefs(stmt, available, out);
     }
   }
 
@@ -3206,16 +3576,19 @@ class FunctionScheduler {
   /**
    * Per-arm dead constructor-param & shallow dead item elimination (#217):
    * Drops dead items at index 0 (`OP_2DROP`/`OP_DROP`) and index 1 (`OP_NIP`)
-   * immediately at block entry!
+   * immediately at block entry when live items exist below them OR when the top
+   * live item survives into a loop/branch (preventing deep `OP_N OP_ROLL OP_DROP`
+   * once loop/branch preamble values pile on top).
    */
-  private dropDeadAtBlockEntry(live: Set<ValueId>, _stmts: IRStatement[]): void {
+  private dropDeadAtBlockEntry(live: Set<ValueId>, stmts: IRStatement[]): void {
+    const hasControlFlow = stmts.some((s) => s.kind === 'Loop' || s.kind === 'Branch');
     let changed = true;
     while (changed) {
       changed = false;
       this.dropTopDeadItems(live);
       if (this.mainStack.length >= 2 && live.has(this.mainStack[0]) && !live.has(this.mainStack[1])) {
         const hasLiveBelow = this.mainStack.slice(2).some((id) => live.has(id));
-        if (hasLiveBelow) {
+        if (hasLiveBelow || (hasControlFlow && this.mainStack.length === 2)) {
           this.emitNip();
           changed = true;
         }
@@ -3224,31 +3597,157 @@ class FunctionScheduler {
   }
 
   private dropAllAnon(): void {
-    while (true) {
-      const anonIdx = this.mainStack.indexOf(ANON);
-      if (anonIdx === -1) break;
-      if (anonIdx === 0) {
-        this.emitOp(Op.OP_DROP, 1, 0);
-      } else if (anonIdx === 1) {
-        this.emitNip();
-      } else {
-        this.rollIndex(anonIdx);
-        this.emitOp(Op.OP_DROP, 1, 0);
-      }
-    }
+    if (!this.mainStack.includes(ANON)) return;
+    this.dropDeadMask(this.mainStack.map((id) => id === ANON));
   }
 
   private dropAllDead(live: Set<ValueId>): void {
-    while (true) {
-      this.dropTopDeadItems(live);
-      const deadIdx = this.mainStack.findIndex((id) => !live.has(id));
-      if (deadIdx === -1) break;
-      if (deadIdx === 1) {
-        this.emitNip();
-      } else {
-        this.rollIndex(deadIdx);
-        this.emitOp(Op.OP_DROP, 1, 0);
+    const isDead = this.mainStack.map((id) => !live.has(id));
+    this.dropDeadMask(isDead);
+  }
+
+  /**
+   * Exact byte- & opCost-optimal eviction of dead slots marked in `isDead` while strictly
+   * preserving the relative order of all kept slots. Combines `OP_2DROP`, `OP_DROP`, `OP_NIP`,
+   * `OP_2SWAP OP_2DROP`, `OP_ROT OP_DROP`, `OP_2ROT OP_2DROP`, `OP_ROLL OP_DROP`, and
+   * temporary altstack parking (`OP_TOALTSTACK`/`OP_FROMALTSTACK`) via dynamic programming.
+   */
+  private planDeadMask(isDead: boolean[]): {
+    bytes: number;
+    lastDead: number;
+    memoAct: Map<number, string>;
+    stride: number;
+    parkStride: number;
+  } {
+    let lastDead = -1;
+    for (let i = isDead.length - 1; i >= 0; i -= 1) {
+      if (isDead[i]) {
+        lastDead = i;
+        break;
       }
+    }
+    const memoAct = new Map<number, string>();
+    if (lastDead === -1) return { bytes: 0, lastDead: -1, memoAct, stride: 1, parkStride: 1 };
+
+    const m = lastDead + 1;
+    const maxPark = 1;
+    const memoCost = new Map<number, number>();
+    const stride = m + 1;
+    const parkStride = (m + 1) * stride;
+
+    const score = (bytes: number, opCost: number): number => bytes * 10_000 + opCost;
+
+    const solve = (k: number, pos: number, parked: number): number => {
+      if (pos >= m) return 0;
+      const key = parked * parkStride + k * stride + pos;
+      const cached = memoCost.get(key);
+      if (cached !== undefined) return cached;
+
+      let bestCost = Number.POSITIVE_INFINITY;
+      let bestAct = 'done';
+
+      const tryMove = (
+        act: string,
+        moveBytes: number,
+        moveOpCost: number,
+        nextK: number,
+        nextPos: number,
+        nextParked: number,
+      ): void => {
+        const total = score(moveBytes, moveOpCost) + solve(nextK, nextPos, nextParked);
+        if (total < bestCost) {
+          bestCost = total;
+          bestAct = act;
+        }
+      };
+
+      if (k > 0 && parked < maxPark) {
+        // Park at most 1 kept item onto altstack (2B: OP_TOALTSTACK + OP_FROMALTSTACK) to keep
+        // BCH-2026 altstack byte-copy opCost bounded while unlocking OP_2SWAP OP_2DROP at k=3!
+        tryMove('park', 2, 250, k - 1, pos, parked + 1);
+      }
+
+      if (!isDead[pos]) {
+        tryMove('keep', 0, 0, k + 1, pos + 1, parked);
+      } else if (k === 0) {
+        if (pos + 1 < m && isDead[pos + 1]) {
+          tryMove('drop2', 1, 100, 0, pos + 2, parked);
+        }
+        tryMove('drop1', 1, 100, 0, pos + 1, parked);
+      } else if (k === 1) {
+        tryMove('nip', 1, 100, 1, pos + 1, parked);
+      } else if (k === 2) {
+        if (pos + 1 < m && isDead[pos + 1]) {
+          tryMove('swap2_drop2', 2, 200, 2, pos + 2, parked);
+        }
+        tryMove('rot_drop', 2, 202, 2, pos + 1, parked);
+      } else if (k === 4) {
+        if (pos + 1 < m && isDead[pos + 1]) {
+          tryMove('rot2_drop2', 2, 202, 4, pos + 2, parked);
+        }
+        tryMove('roll_drop', 3, 304, 4, pos + 1, parked);
+      } else {
+        const pushBytes = k <= 16 ? 1 : 2;
+        tryMove('roll_drop', pushBytes + 2, 300 + k, k, pos + 1, parked);
+      }
+
+      memoCost.set(key, bestCost);
+      memoAct.set(key, bestAct);
+      return bestCost;
+    };
+
+    const totalScore = solve(0, 0, 0);
+    return { bytes: Math.floor(totalScore / 10_000), lastDead, memoAct, stride, parkStride };
+  }
+
+  private dropDeadMask(isDead: boolean[]): void {
+    const { lastDead, memoAct, stride, parkStride } = this.planDeadMask(isDead);
+    if (lastDead === -1) return;
+    const m = lastDead + 1;
+
+    let k = 0;
+    let pos = 0;
+    let parked = 0;
+    while (pos < m) {
+      const act = memoAct.get(parked * parkStride + k * stride + pos) ?? 'done';
+      if (act === 'done') break;
+      if (act === 'keep') {
+        k += 1;
+        pos += 1;
+      } else if (act === 'park') {
+        this.pushToAlt();
+        parked += 1;
+        k -= 1;
+      } else if (act === 'drop2') {
+        this.emitOp(Op.OP_2DROP, 2, 0);
+        pos += 2;
+      } else if (act === 'drop1') {
+        this.emitOp(Op.OP_DROP, 1, 0);
+        pos += 1;
+      } else if (act === 'nip') {
+        this.emitNip();
+        pos += 1;
+      } else if (act === 'swap2_drop2') {
+        this.emit2Swap();
+        this.emitOp(Op.OP_2DROP, 2, 0);
+        pos += 2;
+      } else if (act === 'rot_drop') {
+        this.rollIndex(2);
+        this.emitOp(Op.OP_DROP, 1, 0);
+        pos += 1;
+      } else if (act === 'rot2_drop2') {
+        this.emit2Rot();
+        this.emitOp(Op.OP_2DROP, 2, 0);
+        pos += 2;
+      } else if (act === 'roll_drop') {
+        this.rollIndex(k);
+        this.emitOp(Op.OP_DROP, 1, 0);
+        pos += 1;
+      }
+    }
+
+    for (let p = 0; p < parked; p += 1) {
+      this.popFromAlt();
     }
   }
 
@@ -3293,6 +3792,26 @@ class FunctionScheduler {
   private emitSwap(): void {
     this.appendRaw(Op.OP_SWAP);
     [this.mainStack[0], this.mainStack[1]] = [this.mainStack[1], this.mainStack[0]];
+  }
+
+  private emit2Swap(): void {
+    this.appendRaw(Op.OP_2SWAP);
+    const [s0, s1, s2, s3] = this.mainStack;
+    this.mainStack[0] = s2;
+    this.mainStack[1] = s3;
+    this.mainStack[2] = s0;
+    this.mainStack[3] = s1;
+  }
+
+  private emit2Rot(): void {
+    this.appendRaw(Op.OP_2ROT);
+    const [s0, s1, s2, s3, s4, s5] = this.mainStack;
+    this.mainStack[0] = s4;
+    this.mainStack[1] = s5;
+    this.mainStack[2] = s0;
+    this.mainStack[3] = s1;
+    this.mainStack[4] = s2;
+    this.mainStack[5] = s3;
   }
 
   private emitNip(): void {
@@ -3397,6 +3916,64 @@ function formatConstForLog(value: ConstValue, type: string): string {
   if (value.kind === 'bool') return value.value.toString();
   if (type === PrimitiveType.STRING) return decodeString(value.value);
   return `0x${binToHex(value.value)}`;
+}
+
+function extractInlineExprFn(
+  fn: IRFunction,
+  optResult: OptimiseBytecodeResult,
+): CompiledGlobalFunction['inlineExprFn'] | undefined {
+  if (fn.asmBody !== undefined || fn.isRecursive) return undefined;
+  if (fn.body.statements.length !== 1) return undefined;
+  const stmt = fn.body.statements[0];
+  if (stmt.kind !== 'Return' || stmt.values.length !== 1) return undefined;
+  if (
+    optResult.requires.length > 0 ||
+    optResult.logs.length > 0 ||
+    optResult.sourceTags.length > 0 ||
+    optResult.proofObligations.length > 0
+  ) {
+    return undefined;
+  }
+
+  const returnVal = stmt.values[0];
+  const paramUseCounts = new Map<ValueId, number>();
+  const internalSeen = new Set<ValueId>();
+
+  const validate = (id: ValueId): boolean => {
+    const node = fn.values.get(id);
+    if (!node) return false;
+    if (node.kind === 'Param') {
+      paramUseCounts.set(id, (paramUseCounts.get(id) ?? 0) + 1);
+      return true;
+    }
+    if (
+      node.kind === 'Phi' ||
+      node.kind === 'Split' ||
+      node.kind === 'SplitPart' ||
+      node.kind === 'CallPart' ||
+      node.kind === 'MultiSig'
+    ) {
+      return false;
+    }
+    if (node.kind === 'UserCall' && node.returnTypes.length !== 1) return false;
+    if (node.kind !== 'Const') {
+      if (internalSeen.has(id)) return false;
+      internalSeen.add(id);
+    }
+    for (const opId of getNodeOperands(node)) {
+      if (!validate(opId)) return false;
+    }
+    return true;
+  };
+
+  if (!validate(returnVal)) return undefined;
+
+  // Never drop an argument that might trap: every parameter must be referenced at least once
+  for (const pId of fn.entryStack) {
+    if ((paramUseCounts.get(pId) ?? 0) < 1) return undefined;
+  }
+
+  return { fn, returnVal, paramUseCounts };
 }
 
 function buildIRDebugFrame(fn: IRFunction, optimised: OptimiseBytecodeResult, functionId?: number): DebugFrame {
