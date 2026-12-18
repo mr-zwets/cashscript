@@ -9,7 +9,10 @@ const BOUND = { inputs: 4, outputs: 6 };
 const statusOf = (result: VerificationResult, id: string): Status | undefined =>
   result.properties.find((property) => property.id === id)?.status;
 
-async function run(folder: string, generator?: Parameters<typeof verify>[1]['generator']): Promise<VerificationResult> {
+async function run(
+  folder: string,
+  generator?: NonNullable<Parameters<typeof verify>[1]>['generator'],
+): Promise<VerificationResult> {
   const result = await verify(kindsFile(folder), { ...BOUND, z3: Z3_BIN, timeoutSeconds: 120, generator });
   // the hard requirement: nothing PROVED that a recorded VM-accepted transaction within the bound violates
   expect(classify(folder, result).contradictions).toEqual([]);
@@ -73,5 +76,26 @@ describe.skipIf(Z3_BIN === undefined)('solver smoke suite (Z3_BIN)', () => {
     expect(statusOf(result, 'placement:sys')).toBe('PROVED');
     expect(statusOf(result, 'closure:sys')).toBe('PROVED');
     expect(result.functions.every((fn) => fn.status === 'alive' || fn.status === 'excluded')).toBe(true);
+  });
+
+  it('demand-driven consensus CEGAR matches full consensus on both proved and leaky systems', async () => {
+    const proved = await verify(kindsFile('c3-deny-guard-gate--fixed'), {
+      ...BOUND,
+      z3: Z3_BIN,
+      timeoutSeconds: 120,
+      matchMode: 'demand-driven',
+    });
+    expect(classify('c3-deny-guard-gate--fixed', proved).contradictions).toEqual([]);
+    expect(statusOf(proved, 'placement:sys')).toBe('PROVED');
+    expect(statusOf(proved, 'closure:sys')).toBe('PROVED');
+
+    const leaky = await verify(kindsFile('r5-wrong-commitment-identity--leaky'), {
+      ...BOUND,
+      z3: Z3_BIN,
+      timeoutSeconds: 120,
+      matchMode: 'demand-driven',
+    });
+    expect(classify('r5-wrong-commitment-identity--leaky', leaky).contradictions).toEqual([]);
+    expect(statusOf(leaky, 'placement:sys')).toBe('COUNTEREXAMPLE');
   });
 });

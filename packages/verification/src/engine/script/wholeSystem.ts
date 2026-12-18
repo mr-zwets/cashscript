@@ -12,7 +12,7 @@
 // are left unconstrained ("havoc"), which admits every behaviour, and the results report every counterexample that
 // runs one as relying on it.
 
-import { consensusRules } from '../consensus.js';
+import { consensusRules, type MatchMode } from '../consensus.js';
 import { MAX_CATEGORY, MAX_SCRIPT, Script, declareTx, type SymbolicTx } from '../model.js';
 import { all, any, type Bool, type Num, type Z3 } from '../z3.js';
 import { GENESIS_BASE } from './capability.js';
@@ -28,12 +28,28 @@ import {
 } from './interpreter.js';
 import { Op, asmToScript, inlineFunctions, type Script as ScriptOps } from './script.js';
 
+/** Packed commitment struct schema optionally emitted by `cashc` (#27). */
+export interface ArtifactStructField {
+  name: string;
+  type: string;
+  size?: number;
+  offset: number;
+}
+
+export interface ArtifactStruct {
+  name: string;
+  fields: readonly ArtifactStructField[];
+  fixedSize: number;
+  hasDynamicTail: boolean;
+}
+
 /** The part of a CashScript artifact the build consumes. */
 export interface Artifact {
   contractName: string;
   bytecode: string;
   constructorInputs: readonly { name: string; type: string }[];
   abi: readonly { name: string; inputs: readonly { name: string; type: string }[] }[];
+  structs?: readonly ArtifactStruct[];
 }
 
 /** A contract of the system: the artifact its script runs, with its constructor arguments. */
@@ -61,6 +77,8 @@ export interface BuildConfig {
   /** Track which inputs' tokens each function reads (needed by single-use properties). */
   trackReads?: boolean;
   maxPathsPerFunction?: number;
+  /** How immutable-commitment matching is encoded in `base` consensus rules (default: `'full'`). */
+  matchMode?: MatchMode;
 }
 
 /** One (contract, function, input index) interpretation. */
@@ -99,12 +117,24 @@ export interface BuildStats {
 
 export interface BuiltSystem {
   tx: SymbolicTx;
+  /** Tallied category ids encoded in `base`. */
+  categories: number[];
+  /** Match mode used to build `base`. */
+  matchMode: MatchMode;
   /** Consensus and structural facts: what every query starts from. */
   base: Bool[];
   /** Definitions of the named indicators (selectors, path and read literals). They constrain no transaction field. */
   definitions: Bool[];
   /** The per-input implications that make contract code run. */
   implications: Bool[];
+  /** Dead-site script exclusions (`input_i.script != S` where S has 0 reachable paths at index i). */
+  deadExclusions: Bool[];
+  /** Live definitions grouped by contract scriptId (for demand-driven contract CEGAR). */
+  contractDefinitions: Map<number, Bool[]>;
+  /** Live implications grouped by contract scriptId (for demand-driven contract CEGAR). */
+  contractImplications: Map<number, Bool[]>;
+  /** Contract scriptId -> input indices where at least one modelled function has >0 paths (or havoc). */
+  liveInputsByScript: Map<number, Set<number>>;
   sites: FunctionSite[];
   cutSites: CutSite[];
   stats: BuildStats;
@@ -112,6 +142,12 @@ export interface BuiltSystem {
   warnings: string[];
   /** "Some function that runs in the transaction reads input j's token." */
   readsInput(j: number): Bool;
+  /**
+   * Sound over-approximation of `readsInput(j)` when only `activeScripts` have their bytecode constraints instantiated:
+   * active contracts use their exact `readLits`, while any inactive contract that could read `j` is over-approximated
+   * as reading `j` whenever it sits on an input.
+   */
+  readsInputFor(j: number, activeScripts?: ReadonlySet<number>): Bool;
 }
 
 export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
@@ -122,7 +158,11 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
   const cutSites: CutSite[] = [];
   const definitions: Bool[] = [];
   const implications: Bool[] = [];
-  const readers = new Map<number, Bool[]>();
+  const deadExclusions: Bool[] = [];
+  const contractDefinitions = new Map<number, Bool[]>();
+  const contractImplications = new Map<number, Bool[]>();
+  const liveInputsByScript = new Map<number, Set<number>>();
+  const readers = new Map<number, { scriptId: number; index: number; exact: Bool; over: Bool }[]>();
   let maxOutputIndex = -1;
   let totalPaths = 0;
 
@@ -134,24 +174,55 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
     } catch (error) {
       inlineError = (error as Error).message;
     }
+    const seededContract = attachOpaqueIntSeedVals(z3, tx, contract);
+    const cDefs: Bool[] = [];
+    const cImpls: Bool[] = [];
+    const liveIndices = new Set<number>();
+    contractDefinitions.set(contract.scriptId, cDefs);
+    contractImplications.set(contract.scriptId, cImpls);
+    liveInputsByScript.set(contract.scriptId, liveIndices);
+
     for (let index = 0; index < config.nInputs; index += 1) {
-      const selectors: Bool[] = [];
-      for (const abiIndex of contract.abiIndices) {
-        const site = buildSite(z3, tx, config, contract, code, inlineError, abiIndex, index);
+      const builtSites: SiteBuild[] = [];
+      for (const abiIndex of seededContract.abiIndices) {
+        const site = buildSite(z3, tx, config, seededContract, code, inlineError, abiIndex, index);
         maxOutputIndex = Math.max(maxOutputIndex, site.maxOutputIndex);
         if (site.cut) cutSites.push(site.cut);
-        definitions.push(...site.definitions);
         sites.push(site.site);
         totalPaths += site.site.paths;
+        builtSites.push(site);
+      }
+
+      const liveSites = builtSites.filter((s) => s.site.paths > 0 || s.site.havoc !== undefined);
+      if (liveSites.length === 0) {
+        // No modelled function of S can run at index i, so S is never at index i; skip dead definitions/arg vars
+        const excl = z3.Not(tx.inputs[index].script.eq(contract.scriptId));
+        deadExclusions.push(excl);
+        implications.push(excl);
+        continue;
+      }
+
+      liveIndices.add(index);
+      const selectors: Bool[] = [];
+      for (const site of liveSites) {
+        definitions.push(...site.definitions);
+        cDefs.push(...site.definitions);
         selectors.push(z3.Bool.const(site.site.selector));
         for (const [input, lit] of site.site.readLits) {
           const list = readers.get(input) ?? [];
-          list.push(z3.And(tx.inputs[index].script.eq(contract.scriptId), lit));
+          const sitsHere = tx.inputs[index].script.eq(contract.scriptId);
+          list.push({ scriptId: contract.scriptId, index, exact: z3.And(sitsHere, lit), over: sitsHere });
           readers.set(input, list);
         }
       }
-      // no modelled function of S can run at index i, so S is not there
-      implications.push(z3.Implies(tx.inputs[index].script.eq(contract.scriptId), any(z3, selectors)));
+      // Hoist constraints common to EVERY live function of S at index i directly onto `in[i].script == S`
+      const commonAcrossFns = intersectCommonConstraints(liveSites.map((s) => s.commonConstraints));
+      const impl = z3.Implies(
+        tx.inputs[index].script.eq(contract.scriptId),
+        all(z3, [...commonAcrossFns, any(z3, selectors)]),
+      );
+      cImpls.push(impl);
+      implications.push(impl);
     }
   }
 
@@ -167,11 +238,30 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
 
   // an OP_RETURN output is provably unspendable, so it is never an input
   const noBurnInputs = tx.inputs.map((utxo) => z3.Not(utxo.script.eq(Script.BURN)));
+  const matchMode = config.matchMode ?? 'full';
+  const readsInputFor = (j: number, activeScripts?: ReadonlySet<number>): Bool => {
+    const entries = readers.get(j) ?? [];
+    if (activeScripts === undefined)
+      return any(
+        z3,
+        entries.map((e) => e.exact),
+      );
+    return any(
+      z3,
+      entries.map((e) => (activeScripts.has(e.scriptId) ? e.exact : e.over)),
+    );
+  };
   return {
     tx,
-    base: [...consensusRules(z3, tx, config.categories), ...noBurnInputs],
+    categories: config.categories.slice(),
+    matchMode,
+    base: [...consensusRules(z3, tx, config.categories, { matchMode }), ...noBurnInputs],
     definitions,
     implications,
+    deadExclusions,
+    contractDefinitions,
+    contractImplications,
+    liveInputsByScript,
     sites,
     cutSites,
     warnings,
@@ -182,7 +272,8 @@ export function buildSystem(z3: Z3, config: BuildConfig): BuiltSystem {
       maxOutputIndex,
       interpretMs: Date.now() - started,
     },
-    readsInput: (j) => any(z3, readers.get(j) ?? []),
+    readsInput: (j) => readsInputFor(j),
+    readsInputFor,
   };
 }
 
@@ -220,6 +311,7 @@ function validateBuildConfig(config: BuildConfig): void {
 interface SiteBuild {
   site: FunctionSite;
   definitions: Bool[];
+  commonConstraints: Bool[];
   cut?: CutSite;
   maxOutputIndex: number;
 }
@@ -268,21 +360,49 @@ function buildSite(
       ? undefined
       : { name, index, reads: stats.beyondCapacity.map((read) => `${read.side}${read.index}`).sort() };
 
-  const pathLits = paths.map((path, k) => {
-    if (!config.trackReads) return all(z3, path.constraints);
-    const lit = z3.Bool.const(`${tx.prefix}path.s${contract.scriptId}.f${abiIndex}.in${index}.p${k}`);
-    definitions.push(z3.Eq(lit, all(z3, path.constraints)));
-    return lit;
-  });
+  // Factor constraints shared by EVERY path of this site so the solver propagates common invariants (e.g.
+  // same-slot token/script preservation) without opening path disjunctions.
+  const { common, residuals } = factorPathConstraints(paths);
+  const needsPerPathReads =
+    config.trackReads === true &&
+    paths.some((p) => p.reads.length > 0) &&
+    paths.some((p) => !sameReads(p.reads, paths[0].reads));
+
   const readLits = new Map<number, Bool>();
-  if (config.trackReads) {
+  let bodyFormula: Bool;
+  if (paths.length === 0) {
+    bodyFormula = z3.Bool.val(false);
+  } else if (!needsPerPathReads) {
+    bodyFormula = all(z3, [
+      ...common,
+      any(
+        z3,
+        residuals.map((r) => all(z3, r)),
+      ),
+    ]);
+    if (config.trackReads && paths[0].reads.length > 0) {
+      const sel = z3.Bool.const(selector);
+      for (const input of paths[0].reads) readLits.set(input, sel);
+    }
+  } else {
+    const commonLit =
+      common.length > 0 ? z3.Bool.const(`${tx.prefix}common.s${contract.scriptId}.f${abiIndex}.in${index}`) : undefined;
+    if (commonLit) definitions.push(z3.Eq(commonLit, all(z3, common)));
+    const pathLits = residuals.map((res, k) => {
+      const lit = z3.Bool.const(`${tx.prefix}path.s${contract.scriptId}.f${abiIndex}.in${index}.p${k}`);
+      const parts = commonLit ? [commonLit, ...res] : res;
+      definitions.push(z3.Eq(lit, all(z3, parts)));
+      return lit;
+    });
     for (let input = 0; input < tx.inputs.length; input += 1) {
       const reading = pathLits.filter((_lit, k) => paths[k].reads.includes(input));
       if (reading.length > 0) readLits.set(input, any(z3, reading));
     }
+    bodyFormula = commonLit ? z3.And(commonLit, any(z3, pathLits)) : any(z3, pathLits);
   }
+
   // the selector is defined as "this script is here and one of its paths holds", so it adds no freedom
-  definitions.push(z3.Eq(z3.Bool.const(selector), z3.And(tx.inputs[index].script.eq(contract.scriptId), any(z3, pathLits))));
+  definitions.push(z3.Eq(z3.Bool.const(selector), z3.And(tx.inputs[index].script.eq(contract.scriptId), bodyFormula)));
   return {
     site: {
       contract: contract.name,
@@ -296,9 +416,63 @@ function buildSite(
       readLits,
     },
     definitions,
+    commonConstraints: common,
     cut,
     maxOutputIndex: stats.maxOutputIndex,
   };
+}
+
+function sameReads(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function factorPathConstraints(paths: Path[]): { common: Bool[]; residuals: Bool[][] } {
+  if (paths.length === 0) return { common: [], residuals: [] };
+  if (paths.length === 1) return { common: paths[0].constraints, residuals: [[]] };
+  const keyed = paths.map((p) => p.constraints.map((c) => ({ term: c, key: c.sexpr() })));
+  const commonKeys = new Set(keyed[0].map((e) => e.key));
+  for (let i = 1; i < keyed.length && commonKeys.size > 0; i += 1) {
+    const present = new Set(keyed[i].map((e) => e.key));
+    for (const k of commonKeys) {
+      if (!present.has(k)) commonKeys.delete(k);
+    }
+  }
+  if (commonKeys.size === 0) return { common: [], residuals: paths.map((p) => p.constraints) };
+  const seen = new Set<string>();
+  const common: Bool[] = [];
+  for (const e of keyed[0]) {
+    if (commonKeys.has(e.key) && !seen.has(e.key)) {
+      seen.add(e.key);
+      common.push(e.term);
+    }
+  }
+  const residuals = keyed.map((list) => list.filter((e) => !commonKeys.has(e.key)).map((e) => e.term));
+  return { common, residuals };
+}
+
+function intersectCommonConstraints(lists: Bool[][]): Bool[] {
+  if (lists.length === 0) return [];
+  if (lists.length === 1) return lists[0];
+  const keyed = lists.map((list) => list.map((c) => ({ term: c, key: c.sexpr() })));
+  const commonKeys = new Set(keyed[0].map((e) => e.key));
+  for (let i = 1; i < keyed.length && commonKeys.size > 0; i += 1) {
+    const present = new Set(keyed[i].map((e) => e.key));
+    for (const k of commonKeys) {
+      if (!present.has(k)) commonKeys.delete(k);
+    }
+  }
+  if (commonKeys.size === 0) return [];
+  const seen = new Set<string>();
+  const common: Bool[] = [];
+  for (const e of keyed[0]) {
+    if (commonKeys.has(e.key) && !seen.has(e.key)) {
+      seen.add(e.key);
+      common.push(e.term);
+    }
+  }
+  return common;
 }
 
 // Interpret one site. A contract that walks its own inputs cannot resolve its indices against a symbolic input count;
@@ -324,30 +498,42 @@ function interpretSite(
   });
   // Run once per count the capacity allows (inputs: the active index needs at least index + 1): exact, as the counts
   // are exclusive and exhaustive. Tried in order, each only when the plainer run cannot resolve an index or loop bound.
+  // Exact concrete count strategies run first without symbolic-index case-splitting (so count-derived indices stay
+  // linear rather than quadratic); if an index is genuinely symbolic (e.g. a parameter or constructor arg), fall back
+  // to bounded symbolic-index case-splitting.
   const inputCounts = Array.from({ length: config.nInputs - index }, (_unused, k) => index + k + 1);
   const outputCounts = Array.from({ length: config.nOutputs + 1 }, (_unused, k) => k);
-  const strategies: ((attemptStats: InterpretStats) => Path[])[] = [
-    (attemptStats) => interpret(z3, tx, code, makeOptions(attemptStats)),
-  ];
-  if (code.includes(Op.OP_TXINPUTCOUNT)) {
-    strategies.push((attemptStats) =>
-      inputCounts.flatMap((inputCount) => interpret(z3, tx, code, { ...makeOptions(attemptStats), inputCount })),
-    );
-  }
-  if (code.includes(Op.OP_TXOUTPUTCOUNT)) {
-    strategies.push((attemptStats) =>
-      outputCounts.flatMap((outputCount) => interpret(z3, tx, code, { ...makeOptions(attemptStats), outputCount })),
-    );
-  }
-  if (code.includes(Op.OP_TXINPUTCOUNT) && code.includes(Op.OP_TXOUTPUTCOUNT)) {
-    strategies.push((attemptStats) =>
-      inputCounts.flatMap((inputCount) =>
+  const hasInCount = code.includes(Op.OP_TXINPUTCOUNT);
+  const hasOutCount = code.includes(Op.OP_TXOUTPUTCOUNT);
+  const buildStrategies = (allowSymbolicIndices: boolean): ((attemptStats: InterpretStats) => Path[])[] => {
+    const extra = { allowSymbolicIndices };
+    const list: ((attemptStats: InterpretStats) => Path[])[] = [
+      (attemptStats) => interpret(z3, tx, code, { ...makeOptions(attemptStats), ...extra }),
+    ];
+    if (hasInCount) {
+      list.push((attemptStats) =>
+        inputCounts.flatMap((inputCount) => interpret(z3, tx, code, { ...makeOptions(attemptStats), ...extra, inputCount })),
+      );
+    }
+    if (hasOutCount) {
+      list.push((attemptStats) =>
         outputCounts.flatMap((outputCount) =>
-          interpret(z3, tx, code, { ...makeOptions(attemptStats), inputCount, outputCount }),
+          interpret(z3, tx, code, { ...makeOptions(attemptStats), ...extra, outputCount }),
         ),
-      ),
-    );
-  }
+      );
+    }
+    if (hasInCount && hasOutCount) {
+      list.push((attemptStats) =>
+        inputCounts.flatMap((inputCount) =>
+          outputCounts.flatMap((outputCount) =>
+            interpret(z3, tx, code, { ...makeOptions(attemptStats), ...extra, inputCount, outputCount }),
+          ),
+        ),
+      );
+    }
+    return list;
+  };
+  const strategies = [...buildStrategies(false), ...buildStrategies(true)];
   let failure: unknown;
   for (const strategy of strategies) {
     const attemptStats: InterpretStats = { maxOutputIndex: -1 };
@@ -359,12 +545,35 @@ function interpretSite(
       return result;
     } catch (error) {
       failure ??= error;
-      if (!/cannot resolve index from (count|num)|symbolic index|loop fuel exhausted/.test((error as Error).message)) {
+      if (
+        !/cannot resolve index from |symbolic index|loop fuel exhausted|path explosion|branch explosion/.test(
+          (error as Error).message,
+        )
+      ) {
         throw error;
       }
     }
   }
   throw failure;
+}
+
+// Attach a shared symbolic integer value to each opaque `int` constructor argument of a contract so linear
+// expressions and comparisons over it (e.g. `count + 1` used for both an input and output index) stay correlated.
+function attachOpaqueIntSeedVals(z3: Z3, tx: SymbolicTx, contract: SystemContract): SystemContract {
+  const inputs = contract.artifact.constructorInputs;
+  let changed = false;
+  const seeds = contract.seeds.map((seed, k) => {
+    if (seed.k === 'seed' && seed.seed.kind === 'opaque' && seed.val === undefined && inputs[k]?.type === 'int') {
+      changed = true;
+      return {
+        k: 'seed' as const,
+        seed: seed.seed,
+        val: z3.Int.const(`${tx.prefix}ctorval.s${contract.scriptId}.${inputs[k].name}`),
+      };
+    }
+    return seed;
+  });
+  return changed ? { ...contract, seeds } : contract;
 }
 
 /**

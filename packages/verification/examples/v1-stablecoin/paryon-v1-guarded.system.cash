@@ -1,0 +1,222 @@
+// Auto-generated from guarded.kinds.json + declared transaction layouts (#275 + #528)
+system ParyonUSD_v1_Guarded {
+  token paryon { closed: true; }
+  token pool { closed: true; }
+  token redeemer {}
+  token loanKeyFactory { fungibleSupply: false; }
+
+  user emptyParyonNft: paryon none commitment == 0x;
+  user longerParyonNft: paryon none commitment.length >= 2;
+  user emptyPoolNft: pool none commitment == 0x;
+  user longerPoolNft: pool none commitment.length >= 2;
+
+  contract Loan from "@paryonusd/contracts/dist/artifacts/Loan.js" {
+    holds: paryon mutable prefix 0x01;
+    companion: LoanTokenSidecar;
+  }
+  contract LoanTokenSidecar from "@paryonusd/contracts/dist/artifacts/LoanSidecar.js";
+  contract PriceContractGuarded from "@paryonusd/contracts/dist/artifacts/PriceContractGuarded.js" {
+    holds: paryon mutable prefix 0x00;
+    exclude migrateContract: "the oracle migration key may move the price state to new code by design (an admin trust assumption of the system)";
+  }
+  contract Borrowing from "@paryonusd/contracts/dist/artifacts/Borrowing.js" {
+    holds: paryon minting;
+    wire {
+      loanLockingScript: lockingBytecode(Loan);
+      loanTokensidecarLockingScript: lockingBytecode(LoanTokenSidecar);
+      loanKeyOriginEnforcerLockingScript: lockingBytecode(LoanKeyOriginEnforcer);
+    }
+  }
+  contract liquidateLoan from "@paryonusd/contracts/dist/artifacts/liquidate.js" {
+    holds: paryon none commitment == 0x01;
+    wire {
+      stabilityPoolTokenId: category(pool);
+    }
+  }
+  contract manageLoan from "@paryonusd/contracts/dist/artifacts/manage.js" {
+    holds: paryon none commitment == 0x02;
+  }
+  contract redeemLoan from "@paryonusd/contracts/dist/artifacts/redeem.js" {
+    holds: paryon none commitment == 0x03;
+    wire {
+      redemptionTokenId: category(redeemer);
+    }
+  }
+  contract startRedemption from "@paryonusd/contracts/dist/artifacts/startRedemption.js" {
+    holds: paryon none commitment == 0x04;
+    wire {
+      redeemerTokenId: category(redeemer);
+    }
+  }
+  contract swapInRedemption from "@paryonusd/contracts/dist/artifacts/swapInRedemption.js" {
+    holds: paryon none commitment == 0x05;
+    wire {
+      redemptionTokenId: category(redeemer);
+    }
+  }
+  contract swapOutRedemption from "@paryonusd/contracts/dist/artifacts/swapOutRedemption.js" {
+    holds: paryon none commitment == 0x06;
+    wire {
+      redemptionTokenId: category(redeemer);
+    }
+  }
+  contract payInterest from "@paryonusd/contracts/dist/artifacts/payInterest.js" {
+    holds: paryon none commitment == 0x07;
+    wire {
+      stabilityPoolTokenId: category(pool);
+    }
+  }
+  contract changeInterest from "@paryonusd/contracts/dist/artifacts/changeInterest.js" {
+    holds: paryon none commitment == 0x08;
+  }
+  contract StabilityPool from "@paryonusd/contracts/dist/artifacts/StabilityPool.js" {
+    holds: pool minting;
+    companion: StabilityPoolSidecar;
+  }
+  contract StabilityPoolSidecar from "@paryonusd/contracts/dist/artifacts/StabilityPoolSidecar.js" {
+    wire {
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract Payout from "@paryonusd/contracts/dist/artifacts/Payout.js" {
+    holds: pool minting;
+  }
+  contract Collector from "@paryonusd/contracts/dist/artifacts/Collector.js" {
+    holds: pool mutable;
+    wire {
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract AddLiquidity from "@paryonusd/contracts/dist/artifacts/AddLiquidity.js" {
+    holds: pool none commitment == 0x01;
+    wire {
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract LiquidateLoan from "@paryonusd/contracts/dist/artifacts/LiquidateLoan.js" {
+    holds: pool none commitment == 0x02;
+    wire {
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract NewPeriodPool from "@paryonusd/contracts/dist/artifacts/NewPeriodPool.js" {
+    holds: pool none commitment == 0x03;
+    wire {
+      payoutLockingScript: lockingBytecode(Payout);
+      collectorLockingScript: lockingBytecode(Collector);
+    }
+  }
+  contract WithdrawFromPool from "@paryonusd/contracts/dist/artifacts/WithdrawFromPool.js" {
+    holds: pool none commitment == 0x04;
+  }
+  contract Redeemer from "@paryonusd/contracts/dist/artifacts/Redeemer.js" {
+    holds: redeemer minting;
+    wire {
+      paryonTokenId: category(paryon);
+      redemptionLockingScript: lockingBytecode(Redemption);
+      tokenSidecarLockingScript: lockingBytecode(RedemptionSidecar);
+    }
+  }
+  contract Redemption from "@paryonusd/contracts/dist/artifacts/Redemption.js" {
+    holds: redeemer mutable;
+    companion: RedemptionSidecar;
+    wire {
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract RedemptionSidecar from "@paryonusd/contracts/dist/artifacts/RedemptionSidecar.js";
+  contract LoanKeyFactory from "@paryonusd/contracts/dist/artifacts/LoanKeyFactory.js" {
+    holds: loanKeyFactory minting;
+    wire {
+      loanKeyOriginEnforcerLockingScript: lockingBytecode(LoanKeyOriginEnforcer);
+      loanKeyOriginProofLockingScript: lockingBytecode(LoanKeyOriginProof);
+    }
+  }
+  contract LoanKeyOriginEnforcer from "@paryonusd/contracts/dist/artifacts/LoanKeyOriginEnforcer.js" {
+    wire {
+      loanKeyFactoryTokenId: category(loanKeyFactory);
+      paryonTokenId: category(paryon);
+    }
+  }
+  contract LoanKeyOriginProof from "@paryonusd/contracts/dist/artifacts/LoanKeyOriginProof.js" {
+    holds: loanKeyFactory none singleUse;
+    companion: LoanKeyOriginEnforcer(-1);
+  }
+
+  // Real Borrow layout from Borrowing.cash lines 27-28:
+  // Inputs:  00-borrowing, 01-pricecontract, 02-loanKeyOriginEnforcer, 03-loanKeyOriginProof, 04..-collateral
+  // Outputs: 00-borrowing, 01-pricecontract, 02-loan, 03-loanTokenSidecar, 04-fee, 05-loanKey, 06-borrowedPUSD, 07..-no paryon/originProof
+  transaction Borrow {
+    anchor: Borrowing.borrow;
+    inputs: [
+      0: Borrowing.borrow,
+      1: PriceContractGuarded,
+      2: LoanKeyOriginEnforcer,
+      3: LoanKeyOriginProof,
+      4..*: any
+    ];
+    outputs: [
+      0: Borrowing,
+      1: PriceContractGuarded,
+      2: Loan,
+      3: LoanTokenSidecar,
+      4: any,
+      5: any,
+      6: any,
+      7..*: noToken(paryon, loanKeyFactory)
+    ];
+  }
+
+  // Historical comment-drift check: Borrowing.cash comment lists 9 outputs (00..08), while code allows 10 (<= 10)!
+  transaction Borrow9OutputsComment {
+    anchor: Borrowing.borrow;
+    maxOutputs: 9;
+    inputs: [0: Borrowing.borrow, 1: PriceContractGuarded, 2: LoanKeyOriginEnforcer, 3: LoanKeyOriginProof, 4..*: any];
+    outputs: [0: Borrowing, 1: PriceContractGuarded, 2: Loan, 3: LoanTokenSidecar, 4: any, 5: any, 6: any, 7..*: any];
+  }
+
+  // Intentional infeasible layout: PriceContract & Borrowing swapped
+  transaction BorrowSwappedInputs {
+    anchor: Borrowing.borrow;
+    inputs: [0: PriceContractGuarded, 1: Borrowing.borrow];
+    outputs: [0: PriceContractGuarded, 1: Borrowing];
+  }
+}  // Real Borrow layout from Borrowing.cash lines 27-28:
+  // Inputs:  00-borrowing, 01-pricecontract, 02-loanKeyOriginEnforcer, 03-loanKeyOriginProof, 04..-collateral
+  // Outputs: 00-borrowing, 01-pricecontract, 02-loan, 03-loanTokenSidecar, 04-fee, 05-loanKey, 06-borrowedPUSD, 07..-no paryon/originProof
+  transaction Borrow {
+    anchor: Borrowing.borrow, LoanKeyOriginProof.attach;
+    inputs: [
+      0: Borrowing.borrow,
+      1: PriceContractGuarded,
+      2: LoanKeyOriginEnforcer,
+      3: LoanKeyOriginProof,
+      4..*: any
+    ];
+    outputs: [
+      0: Borrowing,
+      1: PriceContractGuarded,
+      2: Loan,
+      3: LoanTokenSidecar,
+      4: any,
+      5: any,
+      6: any,
+      7..*: noToken(paryon, loanKeyFactory)
+    ];
+  }
+
+  // Historical comment-drift check: Borrowing.cash comment lists 9 outputs (00..08), while code allows 10 (<= 10)!
+  transaction Borrow9OutputsComment {
+    anchor: Borrowing.borrow, LoanKeyOriginProof.attach;
+    maxOutputs: 9;
+    inputs: [0: Borrowing.borrow, 1: PriceContractGuarded, 2: LoanKeyOriginEnforcer, 3: LoanKeyOriginProof, 4..*: any];
+    outputs: [0: Borrowing, 1: PriceContractGuarded, 2: Loan, 3: LoanTokenSidecar, 4: any, 5: any, 6: any, 7..*: any];
+  }
+
+  // Intentional infeasible layout: PriceContract & Borrowing swapped
+  transaction BorrowSwappedInputs {
+    anchor: Borrowing.borrow;
+    inputs: [0: PriceContractGuarded, 1: Borrowing.borrow];
+    outputs: [0: PriceContractGuarded, 1: Borrowing];
+  }
+}

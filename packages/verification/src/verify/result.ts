@@ -95,7 +95,7 @@ export interface VerificationResult {
   notExamined: string[];
   unmodelled: string[];
   warnings: string[];
-  queries: { label: string; verdict: string; ms: number; file?: string }[];
+  queries: { label: string; verdict: string; ms: number; file?: string; smtBytes?: number; matchMode?: string }[];
   ms: number;
 }
 

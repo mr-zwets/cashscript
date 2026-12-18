@@ -29,6 +29,7 @@ import EnsureFunctionsSafeTraversal from './semantic/EnsureFunctionsSafeTraversa
 import InjectLocktimeGuardTraversal from './semantic/InjectLocktimeGuardTraversal.js';
 import DeadCodeEliminationTraversal from './semantic/DeadCodeEliminationTraversal.js';
 import { LowerGlobalConstantsTraversal } from './semantic/LowerGlobalConstantsTraversal.js';
+import { LowerStructsTraversal } from './semantic/LowerStructsTraversal.js';
 
 export const DEFAULT_COMPILER_OPTIONS: CompilerOptions = {
   enforceFunctionParameterTypes: true,
@@ -146,9 +147,12 @@ function compileCode(
   const { ast: checkedAst, sources } = checkCode(code, resolver, compilerOptions);
   const constructorParamLength = checkedAst.contract!.parameters.length;
 
+  // Lower packed commitment structs into standard bytes operations before code generation
+  let ast = checkedAst.accept(new LowerStructsTraversal(mergedCompilerOptions.enforceFunctionParameterTypes)) as Ast;
+
   // Turn global constants into synthetic zero-argument functions, so they can share reachability analysis,
   // inlining, and VM function-ID assignment with user-defined functions
-  let ast = checkedAst.accept(new LowerGlobalConstantsTraversal()) as Ast;
+  ast = ast.accept(new LowerGlobalConstantsTraversal()) as Ast;
 
   // Dead-code elimination: drop global functions that are never invoked before code generation
   ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;

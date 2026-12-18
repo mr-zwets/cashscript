@@ -30,24 +30,50 @@ importDirective
 
 topLevelDefinition
     : globalFunctionDefinition
+    | asmFunctionDefinition
     | constantDefinition
+    | structDefinition
     | contractDefinition
     ;
 
+structDefinition
+    : 'struct' ident '{' structFieldDefinition* '}'
+    ;
+
+structFieldDefinition
+    : typeName ident ';'
+    ;
+
 globalFunctionDefinition
-    : 'function' Identifier parameterList ('returns' '(' typeName (',' typeName)* ')')? functionBody
+    : 'function' ident parameterList ('returns' '(' typeName (',' typeName)* ')')? functionBody
+    ;
+
+asmFunctionDefinition
+    : 'asm' 'function' ident parameterList asmReturnClause? '{' asmToken* '}'
+    ;
+
+asmReturnClause
+    : '->' typeName
+    | '->' '(' typeName (',' typeName)* ')'
+    | 'returns' '(' typeName (',' typeName)* ')'
+    ;
+
+asmToken
+    : Identifier
+    | HexLiteral
+    | NumberLiteral
     ;
 
 constantDefinition
-    : typeName 'constant' Identifier '=' expression ';'
+    : typeName 'constant' ident '=' expression ';'
     ;
 
 contractDefinition
-    : 'contract' Identifier parameterList '{' contractFunctionDefinition* '}'
+    : 'contract' ident parameterList '{' contractFunctionDefinition* '}'
     ;
 
 contractFunctionDefinition
-    : 'function' Identifier parameterList functionBody
+    : 'function' ident parameterList functionBody
     ;
 
 functionBody
@@ -59,7 +85,7 @@ parameterList
     ;
 
 parameter
-    : typeName modifier* Identifier
+    : typeName modifier* ident
     ;
 
 block
@@ -75,6 +101,7 @@ statement
 nonControlStatement
     : variableDefinition
     | tupleAssignment
+    | structDestructuring
     | assignStatement
     | timeOpStatement
     | requireStatement
@@ -97,7 +124,7 @@ controlStatement
     ;
 
 variableDefinition
-    : typeName modifier* Identifier '=' expression
+    : typeName modifier* ident '=' expression
     ;
 
 tupleAssignment
@@ -106,13 +133,22 @@ tupleAssignment
     ;
 
 tupleTarget
-    : typeName modifier* Identifier
-    | Identifier
+    : typeName modifier* ident
+    | ident
+    ;
+
+structDestructuring
+    : ident '{' (structDestructuringTarget (',' structDestructuringTarget)* ','?)? '}' '=' expression
+    ;
+
+structDestructuringTarget
+    : modifier* ident
+    | ident ':' modifier* ident
     ;
 
 assignStatement
-    : Identifier op=('=' | '+=' | '-=') expression
-    | Identifier op=('++' | '--')
+    : ident op=('=' | '+=' | '-=') expression
+    | ident op=('++' | '--')
     ;
 
 timeOpStatement
@@ -159,7 +195,7 @@ requireMessage
     ;
 
 consoleParameter
-    : Identifier
+    : ident
     | literal
     ;
 
@@ -168,7 +204,7 @@ consoleParameterList
     ;
 
 functionCall
-    : Identifier expressionList // Built-in global functions and user-defined global functions
+    : ident expressionList // Built-in global functions and user-defined global functions
     ;
 
 expressionList
@@ -178,14 +214,17 @@ expressionList
 expression
     : '(' expression ')' # Parenthesised
     | typeCast '(' castable=expression ','? ')' # Cast
+    | ident '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructLiteral
     | functionCall # FunctionCallExpression
-    | 'new' Identifier expressionList #Instantiation
+    | 'new' ident expressionList #Instantiation
     | expression '[' index=NumberLiteral ']' # TupleIndexOp
     | scope='tx.outputs' '[' expression ']' op=('.value' | '.lockingBytecode' | '.tokenCategory' | '.nftCommitment' | '.tokenAmount') # UnaryIntrospectionOp
     | scope='tx.inputs' '[' expression ']' op=('.value' | '.lockingBytecode' | '.outpointTransactionHash' | '.outpointIndex' | '.unlockingBytecode' | '.sequenceNumber' | '.tokenCategory' | '.nftCommitment' | '.tokenAmount') # UnaryIntrospectionOp
     | expression op=('.reverse()' | '.length') # UnaryOp
     | left=expression op='.split' '(' right=expression ')' # BinaryOp
     | element=expression '.slice' '(' start=expression ',' end=expression ')' # Slice
+    | expression '.with' '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructWith
+    | expression ('.' ident | memberToken) # FieldAccess
     | op=('!' | '-' | '~') expression # UnaryOp
     | left=expression op=('*' | '/' | '%') right=expression # BinaryOp
     | left=expression op=('+' | '-') right=expression # BinaryOp
@@ -199,8 +238,24 @@ expression
     | left=expression op='||' right=expression # BinaryOp
     | '[' (expression (',' expression)* ','?)? ']' # Array
     | NullaryOp # NullaryOp
-    | Identifier # Identifier
+    | ident # Identifier
     | literal # LiteralExpression
+    ;
+
+structFieldInit
+    : ident ':' expression
+    ;
+
+memberToken
+    : '.value'
+    | '.lockingBytecode'
+    | '.outpointTransactionHash'
+    | '.outpointIndex'
+    | '.unlockingBytecode'
+    | '.sequenceNumber'
+    | '.tokenCategory'
+    | '.nftCommitment'
+    | '.tokenAmount'
     ;
 
 modifier
@@ -224,6 +279,12 @@ typeName
     : PrimitiveType
     | BoundedBytes
     | UnboundedBytes
+    | ident
+    ;
+
+ident
+    : Identifier
+    | 'asm'
     ;
 
 typeCast

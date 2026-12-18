@@ -1,9 +1,18 @@
+import { compileString } from 'cashc';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { Capability, declareTx } from '../../src/engine/model.js';
-import { interpret, type Path } from '../../src/engine/script/interpreter.js';
+import {
+  ARG,
+  argOfLength,
+  interpret,
+  seedCategory,
+  seedOpaque,
+  seedScript,
+  type Path,
+} from '../../src/engine/script/interpreter.js';
 import { Op, bytesToNum, inlineFunctions, isTruthyBytes } from '../../src/engine/script/script.js';
 import { bigNumToBytes, numToBytes } from '../../src/engine/script/value.js';
-import { buildSystem } from '../../src/engine/script/wholeSystem.js';
+import { buildSystem, type Artifact } from '../../src/engine/script/wholeSystem.js';
 import { getContext, newSolver, type Bool, type Z3 } from '../../src/engine/z3.js';
 
 let z3: Z3;
@@ -298,7 +307,7 @@ describe('inlineFunctions', () => {
     };
     expect(() =>
       buildSystem(z3, {
-        nInputs: 13,
+        nInputs: 45,
         nOutputs: 2,
         categories: [1],
         contracts: [{ name: 'Ok', scriptId: 2, artifact: okArtifact, seeds: [], abiIndices: [0] }],
@@ -320,5 +329,162 @@ describe('inlineFunctions', () => {
         contracts: [{ name: 'Ok', scriptId: 0, artifact: okArtifact, seeds: [], abiIndices: [0] }],
       }),
     ).toThrow(RangeError);
+  });
+});
+
+describe('bounded symbolic-index case-splitting', () => {
+  it('forks over valid input and output slots for symbolic parameters i and j with exact guards', async () => {
+    const artifact = compileString(`
+      contract SymIdx(bytes32 cat, bytes targetLock) {
+        function spend(int i, int j) {
+          require(tx.inputs[i].tokenCategory == cat);
+          require(tx.outputs[j].lockingBytecode == targetLock);
+        }
+      }
+    `) as Artifact;
+    const built = buildSystem(z3, {
+      nInputs: 2,
+      nOutputs: 3,
+      categories: [1],
+      contracts: [
+        {
+          name: 'SymIdx',
+          scriptId: 2,
+          artifact,
+          seeds: [seedCategory(1), seedScript(3)],
+          abiIndices: [0],
+        },
+      ],
+      trackReads: true,
+    });
+    expect(built.sites).toHaveLength(2);
+    expect(built.sites.every((site) => site.havoc === undefined)).toBe(true);
+    // 2 inputs x 3 outputs = 6 paths at each site
+    expect(built.sites[0].paths).toBe(6);
+    expect([...built.sites[0].readLits.keys()].sort((a, b) => a - b)).toEqual([0, 1]);
+
+    // Check Z3 semantics on site 0: with i == 1 and j == 2, input 1 must be present & hold cat 1,
+    // and output 2 must be present & carry script 3.
+    const argI = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.i`);
+    const argJ = z3.Int.const(`${built.tx.prefix}argval.s2.f0.in0.j`);
+    const satSolver = newSolver(z3);
+    satSolver.add(
+      ...built.base,
+      ...built.definitions,
+      ...built.implications,
+      built.tx.inputs[0].present,
+      built.tx.inputs[0].script.eq(2),
+      argI.eq(1),
+      argJ.eq(2),
+      built.tx.inputs[1].category.eq(1),
+      built.tx.outputs[2].script.eq(3),
+    );
+    expect(await satSolver.check()).toBe('sat');
+
+    // Wrong category on input 1 while i == 1 must be unsat
+    const unsatCat = newSolver(z3);
+    unsatCat.add(
+      ...built.base,
+      ...built.definitions,
+      ...built.implications,
+      built.tx.inputs[0].present,
+      built.tx.inputs[0].script.eq(2),
+      argI.eq(1),
+      argJ.eq(2),
+      built.tx.inputs[1].category.neq(1),
+    );
+    expect(await unsatCat.check()).toBe('unsat');
+
+    // Absent output 2 while j == 2 must be unsat (slot[k].present guard)
+    const unsatAbsent = newSolver(z3);
+    unsatAbsent.add(
+      ...built.base,
+      ...built.definitions,
+      ...built.implications,
+      built.tx.inputs[0].present,
+      built.tx.inputs[0].script.eq(2),
+      argI.eq(1),
+      argJ.eq(2),
+      z3.Not(built.tx.outputs[2].present),
+    );
+    expect(await unsatAbsent.check()).toBe('unsat');
+  });
+
+  it('correlates repeated reads of the same symbolic index and linear offsets (i and i + 1) without quadratic blowup', () => {
+    const artifact = compileString(`
+      contract Correlated() {
+        function spend(int i) {
+          require(tx.inputs[i].tokenCategory == tx.outputs[i].tokenCategory);
+          require(tx.outputs[i + 1].lockingBytecode == tx.inputs[i].lockingBytecode);
+        }
+      }
+    `) as Artifact;
+    const built = buildSystem(z3, {
+      nInputs: 3,
+      nOutputs: 3,
+      categories: [1],
+      contracts: [{ name: 'Correlated', scriptId: 2, artifact, seeds: [], abiIndices: [0] }],
+    });
+    expect(built.sites.every((site) => site.havoc === undefined)).toBe(true);
+    // i = 0 -> out 0 & 1; i = 1 -> out 1 & 2; i = 2 -> out 3 pruned (beyond capacity 3): exactly 2 paths
+    expect(built.sites[0].paths).toBe(2);
+  });
+
+  it('handles opaque ARG indices, concrete inputCount bounds, and degrades cleanly to havoc on path explosion', () => {
+    const tx = declareTx(z3, 3, 2);
+    // Opaque ARG as input index: respects inputCount = 2 -> only slots 0 and 1
+    const paths = interpret(z3, tx, [Op.OP_UTXOVALUE, Op.OP_0, Op.OP_GREATERTHAN], {
+      activeIndex: 0,
+      initialStack: [ARG],
+      inputCount: 2,
+    });
+    expect(paths).toHaveLength(2);
+
+    // Path explosion limit still throws cleanly (preserving havoc soundness in buildSystem)
+    const aLen = z3.Int.const('sym.a.len');
+    const aVal = z3.Int.const('sym.a.val');
+    const bLen = z3.Int.const('sym.b.len');
+    const bVal = z3.Int.const('sym.b.val');
+    const twoSym = [Op.OP_UTXOVALUE, Op.OP_SWAP, Op.OP_OUTPUTVALUE, Op.OP_NUMEQUAL];
+    expect(() =>
+      interpret(z3, tx, twoSym, {
+        activeIndex: 0,
+        initialStack: [argOfLength(bLen, bVal), argOfLength(aLen, aVal)],
+        maxPaths: 2,
+      }),
+    ).toThrow(/path explosion/);
+  });
+
+  it('correlates opaque int constructor arguments across input and output offsets (count + 1)', async () => {
+    const artifact = compileString(`
+      contract Counted(int count) {
+        function spend() {
+          require(tx.inputs[count + 1].tokenCategory == tx.outputs[count + 1].tokenCategory);
+        }
+      }
+    `) as Artifact;
+    const built = buildSystem(z3, {
+      nInputs: 3,
+      nOutputs: 4,
+      categories: [1],
+      contracts: [{ name: 'Counted', scriptId: 2, artifact, seeds: [seedOpaque], abiIndices: [0] }],
+    });
+    expect(built.sites.every((site) => site.havoc === undefined)).toBe(true);
+    // count + 1 ranges over 0..2 (3 inputs), and the output uses the exact same index (no 3x4 blowup)
+    expect(built.sites[0].paths).toBe(3);
+
+    const ctorCount = z3.Int.const(`${built.tx.prefix}ctorval.s2.count`);
+    const s = newSolver(z3);
+    s.add(
+      ...built.base,
+      ...built.definitions,
+      ...built.implications,
+      built.tx.inputs[0].present,
+      built.tx.inputs[0].script.eq(2),
+      ctorCount.eq(1),
+      built.tx.inputs[2].category.eq(1),
+      built.tx.outputs[2].category.neq(1),
+    );
+    expect(await s.check()).toBe('unsat');
   });
 });

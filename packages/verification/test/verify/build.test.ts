@@ -30,8 +30,10 @@ describe('whole-system build', () => {
   });
 
   it('leaves a site it cannot interpret unconstrained, with the reason', () => {
-    const symbolic = contract('contract Pick() { function f(int i) { require(tx.inputs[i].value > 0); } }');
-    const built = buildSystem(z3, { nInputs: 2, nOutputs: 2, categories: [1], contracts: [symbolic] });
+    const symbolicSplit = contract(
+      'contract SplitAt() { function f(int i) { require(tx.inputs[0].nftCommitment.split(i)[0] == 0x); } }',
+    );
+    const built = buildSystem(z3, { nInputs: 2, nOutputs: 2, categories: [1], contracts: [symbolicSplit] });
     expect(built.sites.every((site) => site.havoc !== undefined && site.paths === 1)).toBe(true);
     expect(built.sites[0].havoc).toMatch(/index/);
   });
@@ -51,7 +53,21 @@ describe('whole-system build', () => {
     const atZero = built.sites.find((site) => site.index === 0);
     expect([...(atZero?.readLits.keys() ?? [])]).toEqual([1]);
     const symbolic = contract('contract Pick() { function f(int i) { require(tx.inputs[i].tokenCategory == 0x); } }');
-    const havoc = buildSystem(z3, { nInputs: 2, nOutputs: 2, categories: [1], contracts: [symbolic], trackReads: true });
+    const split = buildSystem(z3, { nInputs: 2, nOutputs: 2, categories: [1], contracts: [symbolic], trackReads: true });
+    expect(split.sites[0].havoc).toBeUndefined();
+    expect(split.sites[0].paths).toBe(2);
+    expect([...(split.sites[0].readLits.keys() ?? [])]).toEqual([0, 1]);
+    const uninterpretable = contract(
+      'contract SplitAt() { function f(int i) { require(tx.inputs[0].nftCommitment.split(i)[0] == 0x); } }',
+    );
+    const havoc = buildSystem(z3, {
+      nInputs: 2,
+      nOutputs: 2,
+      categories: [1],
+      contracts: [uninterpretable],
+      trackReads: true,
+    });
+    expect(havoc.sites[0].havoc).toBeDefined();
     expect([...(havoc.sites[0].readLits.keys() ?? [])]).toEqual([0, 1]);
   });
 

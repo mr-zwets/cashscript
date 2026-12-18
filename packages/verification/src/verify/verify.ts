@@ -2,6 +2,7 @@
 // bound, and composes the solver's verdicts into results.
 
 import os from 'node:os';
+import type { MatchMode } from '../engine/consensus.js';
 import { buildSystem } from '../engine/script/wholeSystem.js';
 import { getContext } from '../engine/z3.js';
 import { generateSpecification, type GeneratorOptions } from '../kinds/generate.js';
@@ -14,7 +15,10 @@ import { loadContracts, makeUniverse } from './system.js';
 
 export const DEFAULT_BOUND: Bound = { inputs: 10, outputs: 13 };
 export const DEFAULT_TIMEOUT_SECONDS = 300;
-const MAX_INPUTS = 12;
+const MAX_INPUTS = 32;
+
+/** Consensus immutable-matching strategy for `verify` / `verifyKinds`. */
+export type VerifyMatchMode = MatchMode | 'demand-driven';
 
 export interface VerifyOptions {
   inputs?: number;
@@ -32,6 +36,15 @@ export interface VerifyOptions {
   /** Allow importing `.js`/`.mjs`/`.cjs` artifact modules (executes code). Disabled by default. */
   allowJsArtifacts?: boolean;
   generator?: GeneratorOptions;
+  /**
+   * Consensus immutable-matching encoding:
+   * - `'full'`: full quadratic `matches[out][inp]` matrix + copy-counting on every query.
+   * - `'copy-only'`: starts with copy-counting only; escalates a query to `'full'` if a `sat` model violates matching.
+   * - `'tally-only'`: starts with token tallies only; escalates to `'full'` if a `sat` model violates matching.
+   * - `'demand-driven'`: starts with `'tally-only'`, escalating `'tally-only' -> 'copy-only' -> 'full'` per query only
+   *   when a `sat` model violates immutable matching (100% sound: `unsat` in any relaxed mode implies `unsat` in `'full'`).
+   */
+  matchMode?: VerifyMatchMode;
 }
 
 export class VerifyOptionError extends Error {}
@@ -48,52 +61,61 @@ export async function verifyKinds(kinds: SystemKinds, options: VerifyOptions = {
   const universe = makeUniverse(kinds);
   const contracts = await loadContracts(kinds, universe, { allowJsArtifacts: options.allowJsArtifacts });
   const z3 = await getContext();
+  const requestedMode = options.matchMode ?? 'full';
+  const initialMatchMode: MatchMode = requestedMode === 'demand-driven' ? 'tally-only' : requestedMode;
   const built = buildSystem(z3, {
     nInputs: bound.inputs,
     nOutputs: bound.outputs,
     categories: [...universe.categories.values()],
     contracts,
     trackReads: spec.properties.some((property) => property.trigger.kind === 'read'),
+    matchMode: initialMatchMode,
   });
-  const { decider, log } = makeZ3Decider(z3, built, spec, kinds, universe, {
+  const { decider, log, close } = makeZ3Decider(z3, built, spec, kinds, universe, {
     timeoutMs: (options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
     concurrency: options.concurrency ?? Math.max(1, Math.min(4, os.cpus().length - 1)),
+    refineOnSpuriousSat: requestedMode !== 'full',
+    perCategoryRefinement: requestedMode === 'demand-driven',
     ...(options.z3 === undefined ? {} : { bin: options.z3 }),
     ...(options.emitSmt === undefined ? {} : { emitOnly: true, smtDir: options.emitSmt }),
     ...(options.emitSmt === undefined && options.smtDir !== undefined ? { smtDir: options.smtDir } : {}),
   });
-  const functions: FunctionInfo[] = contracts.flatMap((contract) =>
-    contract.artifact.abi.map((fn) => ({
-      name: `${contract.name}.${fn.name}`,
-      declaresToken: (kinds.contracts.get(contract.name)?.holds ?? []).some((shape) => shape.capability !== 'fungible'),
-      ...(Object.hasOwn(kinds.contracts.get(contract.name)?.excludeFunctions ?? {}, fn.name)
-        ? { excluded: `trusted never to run: ${kinds.contracts.get(contract.name)?.excludeFunctions[fn.name]}` }
-        : {}),
-    })),
-  );
-  const composed = await compose({ spec, bound, functions, decider, emitOnly: options.emitSmt !== undefined });
-  const unmodelled = [
-    ...new Set(built.sites.filter((site) => site.havoc !== undefined).map((site) => `${site.name}: ${site.havoc}`)),
-  ];
-  const notExamined = built.cutSites.map((cut) => `${cut.name} at input ${cut.index} (reads ${cut.reads.join(', ')})`);
-  return {
-    schemaVersion: RESULT_SCHEMA_VERSION,
-    kindsFile: kinds.file,
-    bound,
-    ...(options.emitSmt === undefined ? {} : { emittedOnly: true }),
-    summary: summaryLine(composed.properties, bound, spec, options.emitSmt),
-    properties: composed.properties,
-    inductiveInvariants: composed.inductive,
-    assumptions: spec.assumptions.map(({ id, statement, sources }) => ({ id, statement, sources })),
-    notUsed: spec.unsupported.filter((entry) => entry.kind === 'assumption'),
-    ledger: spec.ledger,
-    functions: composed.functions,
-    notExamined,
-    unmodelled: unmodelled.map((item) => `${item} (left unconstrained: every behaviour is admitted)`),
-    warnings: built.warnings,
-    queries: log,
-    ms: Date.now() - started,
-  };
+  try {
+    const functions: FunctionInfo[] = contracts.flatMap((contract) =>
+      contract.artifact.abi.map((fn) => ({
+        name: `${contract.name}.${fn.name}`,
+        declaresToken: (kinds.contracts.get(contract.name)?.holds ?? []).some((shape) => shape.capability !== 'fungible'),
+        ...(Object.hasOwn(kinds.contracts.get(contract.name)?.excludeFunctions ?? {}, fn.name)
+          ? { excluded: `trusted never to run: ${kinds.contracts.get(contract.name)?.excludeFunctions[fn.name]}` }
+          : {}),
+      })),
+    );
+    const composed = await compose({ spec, bound, functions, decider, emitOnly: options.emitSmt !== undefined });
+    const unmodelled = [
+      ...new Set(built.sites.filter((site) => site.havoc !== undefined).map((site) => `${site.name}: ${site.havoc}`)),
+    ];
+    const notExamined = built.cutSites.map((cut) => `${cut.name} at input ${cut.index} (reads ${cut.reads.join(', ')})`);
+    return {
+      schemaVersion: RESULT_SCHEMA_VERSION,
+      kindsFile: kinds.file,
+      bound,
+      ...(options.emitSmt === undefined ? {} : { emittedOnly: true }),
+      summary: summaryLine(composed.properties, bound, spec, options.emitSmt),
+      properties: composed.properties,
+      inductiveInvariants: composed.inductive,
+      assumptions: spec.assumptions.map(({ id, statement, sources }) => ({ id, statement, sources })),
+      notUsed: spec.unsupported.filter((entry) => entry.kind === 'assumption'),
+      ledger: spec.ledger,
+      functions: composed.functions,
+      notExamined,
+      unmodelled: unmodelled.map((item) => `${item} (left unconstrained: every behaviour is admitted)`),
+      warnings: built.warnings,
+      queries: log,
+      ms: Date.now() - started,
+    };
+  } finally {
+    await close();
+  }
 }
 
 function checkBound(options: VerifyOptions): Bound {

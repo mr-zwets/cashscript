@@ -5,7 +5,7 @@
 // widens the set of admitted transactions. The dual obligation, that the stack routing feeding it is faithful, belongs
 // to the interpreter.
 
-import { Capability, NO_CATEGORY, Script, type SymbolicTx } from '../model.js';
+import { Capability, NO_CATEGORY, Script, getCommitmentSlice, type SymbolicTx } from '../model.js';
 import type { Bool, Num, Z3 } from '../z3.js';
 import { Op, bytesToBigNum } from './script.js';
 import { bytesToNum, leadingByte, numToBytes, type SVal } from './value.js';
@@ -71,11 +71,58 @@ export interface CapabilityModel {
   outCount: Num;
 }
 
-type CatView = { catId: Num | number; cls: Num | number; outpointGuard?: number };
+/** Options controlling economic-mode slice and arithmetic tracking in the capability model. */
+export interface CapabilityModelOptions {
+  /** Enable fixed-offset commitment slice equality and `OP_NUM2BIN` / `OP_CAT` field extraction. */
+  economicMode?: boolean;
+  /** Fixed-offset commitment slices (e.g. from struct declarations) to propagate across whole/sub-commitment copies. */
+  declaredSlices?: ReadonlyArray<{ offset: number; len: number }>;
+}
+
+/** A canonical byte-slice view of an input or output UTXO's NFT commitment. */
+export interface CommitSlice {
+  side: 'in' | 'out';
+  index: number;
+  offset: number;
+  /** Concrete byte length, or null when the slice runs to the end of the commitment. */
+  len: number | null;
+}
+
+/** Resolve a stack value composed of nested `OP_SPLIT`s on a commitment field to a canonical slice. */
+export function commitSliceView(v: SVal): CommitSlice | null {
+  if (v.k === 'field' && v.f === 'utxoCommit') return { side: 'in', index: v.i, offset: 0, len: null };
+  if (v.k === 'field' && v.f === 'outCommit') return { side: 'out', index: v.i, offset: 0, len: null };
+  if (v.k === 'split') {
+    const inner = commitSliceView(v.v);
+    if (!inner || v.at < 0 || (inner.len !== null && v.at > inner.len)) return null;
+    if (v.side === 'L') return { side: inner.side, index: inner.index, offset: inner.offset, len: v.at };
+    return {
+      side: inner.side,
+      index: inner.index,
+      offset: inner.offset + v.at,
+      len: inner.len === null ? null : inner.len - v.at,
+    };
+  }
+  return null;
+}
+
+type CatView = {
+  catId: Num | number;
+  cls: Num | number;
+  utxo?: { category: Num; capability: Num };
+  outpointGuard?: number;
+};
 type ScriptView = { kind: 'in' | 'out'; i: number } | { kind: 'const'; id: number };
 type HeadView = { head: Num | number; guard: Bool | null; fromSlot: boolean };
 
-export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number): CapabilityModel {
+export function makeCapabilityModel(
+  z3: Z3,
+  tx: SymbolicTx,
+  _activeIndex: number,
+  options: CapabilityModelOptions = {},
+): CapabilityModel {
+  const economic = options.economicMode === true;
+  const declaredSlices = options.declaredSlices ?? [];
   const outCount = countPresent(z3, tx, 'out');
   const inCount = countPresent(z3, tx, 'in');
   const exact = (e: Bool): EqualityResult => ({ e, lossy: false });
@@ -102,8 +149,14 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
   };
 
   function catView(v: SVal): CatView | null {
-    if (v.k === 'field' && v.f === 'utxoCat') return { catId: tx.inputs[v.i].category, cls: catClass(v.i, 'in') };
-    if (v.k === 'field' && v.f === 'outCat') return { catId: tx.outputs[v.i].category, cls: catClass(v.i, 'out') };
+    if (v.k === 'field' && v.f === 'utxoCat') {
+      const utxo = tx.inputs[v.i];
+      return { catId: utxo.category, cls: catClass(v.i, 'in'), utxo };
+    }
+    if (v.k === 'field' && v.f === 'outCat') {
+      const utxo = tx.outputs[v.i];
+      return { catId: utxo.category, cls: catClass(v.i, 'out'), utxo };
+    }
     if (v.k === 'split' && v.at === 32 && v.side === 'L') {
       const inner = catView(v.v);
       // split(32)[0] is always the bare 32 bytes; preserve outpointGuard so non-genesis outpoints are not over-constrained
@@ -151,12 +204,37 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
   }
 
   const eqCategory = (x: CatView, y: CatView): EqualityResult => {
-    const sameClass = eqInt(x.cls, y.cls);
     const sameId = eqInt(x.catId, y.catId);
+    // When comparing two UTXO fields directly, express sameClass without nested `ite`s so the solver immediately
+    // propagates `capability == MUTABLE` and `capability == MINTING` across slot-preserving covenants.
+    let sameClass: Bool;
+    if (x.utxo !== undefined && y.utxo !== undefined) {
+      sameClass = z3.Implies(
+        x.utxo.category.neq(NO_CATEGORY),
+        z3.And(
+          z3.Eq(x.utxo.capability.le(Capability.IMMUTABLE), y.utxo.capability.le(Capability.IMMUTABLE)),
+          z3.Eq(x.utxo.capability.eq(Capability.MUTABLE), y.utxo.capability.eq(Capability.MUTABLE)),
+        ),
+      );
+    } else if (x.utxo !== undefined && typeof y.cls === 'number') {
+      sameClass = constClassMatch(x.utxo, y.cls);
+    } else if (y.utxo !== undefined && typeof x.cls === 'number') {
+      sameClass = constClassMatch(y.utxo, x.cls);
+    } else {
+      sameClass = eqInt(x.cls, y.cls);
+    }
     if (x.outpointGuard === undefined && y.outpointGuard === undefined) return exact(z3.And(sameId, sameClass));
     if (x.outpointGuard !== undefined && y.outpointGuard !== undefined) return exact(z3.And(sameId, sameClass));
     const index = (x.outpointGuard ?? y.outpointGuard) as number;
     return lossy(z3.And(sameClass, z3.Implies(tx.inputs[index].outpointIndex.eq(0), sameId)));
+  };
+
+  const constClassMatch = (utxo: { category: Num; capability: Num }, cls: number): Bool => {
+    if (cls === 0) return utxo.category.eq(NO_CATEGORY);
+    if (cls === 1) return z3.And(utxo.category.neq(NO_CATEGORY), utxo.capability.le(Capability.IMMUTABLE));
+    if (cls === 2) return z3.And(utxo.category.neq(NO_CATEGORY), utxo.capability.eq(Capability.MUTABLE));
+    if (cls === 3) return z3.And(utxo.category.neq(NO_CATEGORY), utxo.capability.ge(Capability.MINTING));
+    return z3.Bool.val(false);
   };
 
   // `tokenCategory.split(32)[1]`: empty for a bare category, 0x01 for mutable, 0x02 for minting, i.e. the suffix
@@ -202,6 +280,7 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
     if (v.k === 'count') return v.of === 'out' ? outCount : inCount;
     if (v.k === 'num') return v.e;
     if (v.k === 'arg') return v.val ?? null;
+    if (v.k === 'seed') return v.seed.kind === 'int' ? (v.seed.expr ?? v.val ?? null) : (v.val ?? null);
     if (v.k !== 'field') return null;
     switch (v.f) {
       case 'utxoValue':
@@ -256,6 +335,7 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
       case 'bytes':
         return v.v.length;
       case 'sized':
+      case 'num2bin':
         return v.len;
       case 'outpoint':
         return 32;
@@ -284,6 +364,7 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
       case 'bytes':
         return v.v.length;
       case 'sized':
+      case 'num2bin':
         return v.len;
       case 'arg':
         return v.len;
@@ -363,12 +444,19 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
     if (numSide?.e && constSide && isMinimalNumber(constSide.v)) {
       return exact(numSide.e.eq(bytesToNum(constSide.v)));
     }
+    if (economic && a.k === 'num' && b.k === 'num' && a.e && b.e) {
+      return exact(a.e.eq(b.e));
+    }
     const ca = catView(a);
     const cb = catView(b);
     if (ca && cb) return eqCategory(ca, cb);
     const sameScript = eqScript(a, b);
     if (sameScript) return lossy(sameScript);
     if (commitSlot(a) || commitSlot(b)) return commitmentEquality(a, b);
+    if (economic) {
+      const sliceEq = sliceEquality(a, b);
+      if (sliceEq.e !== null) return sliceEq;
+    }
     // `commitment.split(1)[0] == 0x01`: both sides have a known first byte
     const headA = headView(a);
     const headB = headView(b);
@@ -376,8 +464,137 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
     return NONE;
   }
 
-  // What is known about both sides of a commitment equality: reading, first byte, length. Each is necessary for byte
-  // equality, none sufficient (the reading identifies 0x00 and 0x80), hence lossy.
+  function knownSlices(): Array<{ offset: number; len: number }> {
+    const unique = new Map<string, { offset: number; len: number }>();
+    for (const s of declaredSlices) unique.set(`${s.offset}_${s.len}`, s);
+    for (const s of tx.slices.values()) unique.set(`${s.offset}_${s.len}`, { offset: s.offset, len: s.len });
+    return [...unique.values()];
+  }
+
+  function flattenCat(v: SVal): SVal[] {
+    if (v.k !== 'cat') return [v];
+    return v.parts.flatMap((part) => flattenCat(part));
+  }
+
+  function sliceSlotUtxo(side: 'in' | 'out', index: number): SymbolicTx['inputs'][number] {
+    return side === 'in' ? tx.inputs[index] : tx.outputs[index];
+  }
+
+  // Equality involving a fixed-length commitment slice (e.g. `identifier == 0x01`, `sliceA == num2bin(x, 6)`).
+  function sliceEquality(a: SVal, b: SVal): EqualityResult {
+    const sa = commitSliceView(a);
+    const sb = commitSliceView(b);
+    if (sa && sa.len !== null && sb && sb.len !== null) {
+      if (sa.len !== sb.len) return exact(z3.Bool.val(false));
+      const ua = sliceSlotUtxo(sa.side, sa.index);
+      const ub = sliceSlotUtxo(sb.side, sb.index);
+      const ea = getCommitmentSlice(z3, tx, sa.side, sa.index, sa.offset, sa.len);
+      const eb = getCommitmentSlice(z3, tx, sb.side, sb.index, sb.offset, sb.len);
+      return lossy(
+        z3.And(ua.commitmentLength.ge(sa.offset + sa.len), ub.commitmentLength.ge(sb.offset + sb.len), ea.eq(eb)),
+      );
+    }
+    const slice = sa && sa.len !== null ? sa : sb && sb.len !== null ? sb : null;
+    const other = sa && sa.len !== null ? b : a;
+    if (!slice || slice.len === null) return NONE;
+    const utxo = sliceSlotUtxo(slice.side, slice.index);
+    const guard = utxo.commitmentLength.ge(slice.offset + slice.len);
+    const expr = getCommitmentSlice(z3, tx, slice.side, slice.index, slice.offset, slice.len);
+    if (other.k === 'bytes') {
+      if (other.v.length !== slice.len) return exact(z3.Bool.val(false));
+      const eqs: Bool[] = [guard, expr.eq(z3.Int.val(bytesToBigNum(other.v)))];
+      if (slice.offset === 0 && slice.len === 1) eqs.push(utxo.commitmentHead.eq(other.v[0]));
+      return lossy(z3.And(...eqs));
+    }
+    if (other.k === 'num2bin') {
+      if (other.len !== slice.len) return exact(z3.Bool.val(false));
+      return lossy(z3.And(guard, expr.eq(other.val)));
+    }
+    return NONE;
+  }
+
+  // Extract fixed-offset slice equalities from `utxo.commitment == rhs` (OP_CAT / OP_NUM2BIN / whole-commitment copy).
+  // Every emitted constraint is a necessary condition of byte-for-byte equality, hence sound inside lossy `commitmentEquality`.
+  function commitmentSliceConstraints(dstSide: 'in' | 'out', dstIndex: number, rhs: SVal): Bool[] {
+    const constraints: Bool[] = [];
+    const dstUtxo = sliceSlotUtxo(dstSide, dstIndex);
+    const rhsSlice = commitSliceView(rhs);
+    if (rhsSlice && rhsSlice.offset === 0 && rhsSlice.len === null) {
+      for (const { offset, len } of knownSlices()) {
+        const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, len);
+        const srcExpr = getCommitmentSlice(z3, tx, rhsSlice.side, rhsSlice.index, offset, len);
+        constraints.push(z3.Implies(dstUtxo.commitmentLength.ge(offset + len), dstExpr.eq(srcExpr)));
+      }
+      return constraints;
+    }
+    const parts = flattenCat(rhs);
+    const slices = knownSlices();
+    let offset = 0;
+    for (let partIdx = 0; partIdx < parts.length; partIdx += 1) {
+      const part = parts[partIdx];
+      if (part.k === 'bytes') {
+        const len = part.v.length;
+        if (len > 0) {
+          const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, len);
+          constraints.push(dstExpr.eq(z3.Int.val(bytesToBigNum(part.v))));
+          if (offset === 0) constraints.push(dstUtxo.commitmentHead.eq(part.v[0]));
+          for (const sub of slices) {
+            if (sub.offset >= offset && sub.offset + sub.len <= offset + len && (sub.offset !== offset || sub.len !== len)) {
+              const subBytes = part.v.subarray(sub.offset - offset, sub.offset - offset + sub.len);
+              const subExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
+              constraints.push(subExpr.eq(z3.Int.val(bytesToBigNum(subBytes))));
+            }
+          }
+        }
+        offset += len;
+      } else if (part.k === 'num2bin') {
+        const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, part.len);
+        constraints.push(dstExpr.eq(part.val));
+        offset += part.len;
+      } else if (part.k === 'sized') {
+        offset += part.len;
+      } else {
+        const src = commitSliceView(part);
+        if (src && src.len !== null) {
+          const dstExpr = getCommitmentSlice(z3, tx, dstSide, dstIndex, offset, src.len);
+          const srcExpr = getCommitmentSlice(z3, tx, src.side, src.index, src.offset, src.len);
+          constraints.push(dstExpr.eq(srcExpr));
+          for (const sub of slices) {
+            if (
+              sub.offset >= offset &&
+              sub.offset + sub.len <= offset + src.len &&
+              (sub.offset !== offset || sub.len !== src.len)
+            ) {
+              const mappedSrcOff = src.offset + (sub.offset - offset);
+              const dstSub = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
+              const srcSub = getCommitmentSlice(z3, tx, src.side, src.index, mappedSrcOff, sub.len);
+              constraints.push(dstSub.eq(srcSub));
+            }
+          }
+          offset += src.len;
+        } else if (src && src.len === null && partIdx === parts.length - 1) {
+          // Final tail slice (`commitment.split(k)[1]`): preserves every declared slice at `sub.offset >= offset`.
+          for (const sub of slices) {
+            if (sub.offset >= offset) {
+              const mappedSrcOff = src.offset + (sub.offset - offset);
+              const dstSub = getCommitmentSlice(z3, tx, dstSide, dstIndex, sub.offset, sub.len);
+              const srcSub = getCommitmentSlice(z3, tx, src.side, src.index, mappedSrcOff, sub.len);
+              constraints.push(z3.Implies(dstUtxo.commitmentLength.ge(sub.offset + sub.len), dstSub.eq(srcSub)));
+            }
+          }
+          break;
+        } else {
+          // Variable-length part (e.g. an unsliced commitment or function argument): stop concrete offset tracking.
+          break;
+        }
+      }
+    }
+    return constraints;
+  }
+
+  // What is known about both sides of a commitment equality: reading, first byte, length, and (in economic mode)
+  // fixed-offset slices. Each is necessary for byte equality, none sufficient (the reading identifies 0x00 and 0x80),
+  // hence lossy.
   function commitmentEquality(a: SVal, b: SVal): EqualityResult {
     const parts: Bool[] = [];
     const ia = commitIntOf(a);
@@ -394,6 +611,15 @@ export function makeCapabilityModel(z3: Z3, tx: SymbolicTx, _activeIndex: number
       const bound = la !== null ? minLengthOf(b) : minLengthOf(a);
       const knownE = typeof known === 'number' ? z3.Int.val(known) : known;
       parts.push(knownE.ge(bound));
+    }
+    if (economic) {
+      const sa = commitSliceView(a);
+      const sb = commitSliceView(b);
+      if (sa && sa.offset === 0 && sa.len === null) {
+        parts.push(...commitmentSliceConstraints(sa.side, sa.index, b));
+      } else if (sb && sb.offset === 0 && sb.len === null) {
+        parts.push(...commitmentSliceConstraints(sb.side, sb.index, a));
+      }
     }
     return parts.length > 0 ? lossy(z3.And(...parts)) : NONE;
   }

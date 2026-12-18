@@ -176,25 +176,52 @@ function countMatching(z3: Z3, slots: Utxo[], matches: UtxoPredicate, polarity: 
 
 // The input spending the outpoint at the companion's offset (same transaction) from a holder's is its companion
 function pairedHypothesis(z3: Z3, tx: SymbolicTx, invariant: PairedInvariant, universe: Universe): Bool {
+  return pairedHypothesisForIndices(z3, tx, invariant, universe);
+}
+
+/**
+ * Paired hypothesis restricted to holder input indices in `holderIndices` (defaults to all inputs).
+ * Soundly equivalent to `pairedHypothesis` whenever dead-site exclusions rule out the holder contract at omitted indices.
+ */
+export function pairedHypothesisForIndices(
+  z3: Z3,
+  tx: SymbolicTx,
+  invariant: PairedInvariant,
+  universe: Universe,
+  holderIndices?: ReadonlySet<number>,
+): Bool {
   const clauses: Bool[] = [];
-  tx.inputs.forEach((first, i) => {
-    tx.inputs.forEach((other, k) => {
+  tx.inputs.forEach((_first, i) => {
+    if (holderIndices !== undefined && !holderIndices.has(i)) return;
+    tx.inputs.forEach((_other, k) => {
       if (i === k) return;
-      const adjacent = z3.And(
-        first.present,
-        other.present,
-        other.outpointTx.eq(first.outpointTx),
-        other.outpointIndex.eq(first.outpointIndex.add(invariant.offset)),
-      );
-      clauses.push(
-        z3.Implies(
-          z3.And(adjacent, encodePredicate(z3, first, invariant.holder, 'under', universe)),
-          encodePredicate(z3, other, invariant.companion, 'over', universe),
-        ),
-      );
+      clauses.push(pairedClauseAt(z3, tx, i, k, invariant, universe));
     });
   });
   return all(z3, clauses);
+}
+
+/** One `(first = i, other = k)` clause of a paired invariant hypothesis. */
+export function pairedClauseAt(
+  z3: Z3,
+  tx: SymbolicTx,
+  i: number,
+  k: number,
+  invariant: PairedInvariant,
+  universe: Universe,
+): Bool {
+  const first = tx.inputs[i];
+  const other = tx.inputs[k];
+  const adjacent = z3.And(
+    first.present,
+    other.present,
+    other.outpointTx.eq(first.outpointTx),
+    other.outpointIndex.eq(first.outpointIndex.add(invariant.offset)),
+  );
+  return z3.Implies(
+    z3.And(adjacent, encodePredicate(z3, first, invariant.holder, 'under', universe)),
+    encodePredicate(z3, other, invariant.companion, 'over', universe),
+  );
 }
 
 function pairedViolation(z3: Z3, tx: SymbolicTx, invariant: PairedInvariant, universe: Universe): Bool {
@@ -297,5 +324,160 @@ export function assumptionHypothesis(z3: Z3, tx: SymbolicTx, hypothesis: Assumpt
   return all(
     z3,
     tx.inputs.map((utxo) => z3.Implies(utxo.present, encodePredicate(z3, utxo, hypothesis.holds, 'over', universe))),
+  );
+}
+
+// ---- exact concrete model evaluation (for sound demand-driven hypothesis CEGAR) ----
+
+function modelBool(model: Map<string, string>, name: string): boolean {
+  return model.get(name) === 'true';
+}
+
+function modelInt(model: Map<string, string>, name: string): bigint {
+  return BigInt(model.get(name) ?? '0');
+}
+
+/** Exact concrete evaluation of `encodePredicate` on a Z3 model (matches `encodePredicate` 1-to-1). */
+export function evalPredicateOnModel(
+  utxo: Utxo,
+  predicate: UtxoPredicate,
+  polarity: Polarity,
+  universe: Universe,
+  model: Map<string, string>,
+): boolean {
+  switch (predicate.op) {
+    case 'true':
+      return true;
+    case 'false':
+      return false;
+    case 'nft':
+      return modelInt(model, utxo.capability.toString()) >= BigInt(Capability.IMMUTABLE);
+    case 'authority':
+      return modelInt(model, utxo.capability.toString()) >= BigInt(Capability.MUTABLE);
+    case 'fungible':
+      return modelInt(model, utxo.fts.toString()) > 0n;
+    case 'category':
+      return modelInt(model, utxo.category.toString()) === BigInt(universe.categoryId(predicate.category));
+    case 'token':
+      return evalTokenOnModel(utxo, predicate.pattern, polarity, universe, model);
+    case 'on':
+      return modelInt(model, utxo.script.toString()) === BigInt(universe.scriptId(predicate.contract));
+    case 'burned':
+      return modelInt(model, utxo.script.toString()) === BigInt(Script.BURN);
+    case 'not':
+      return !evalPredicateOnModel(utxo, predicate.arg, flip(polarity), universe, model);
+    case 'and':
+      return predicate.args.every((arg) => evalPredicateOnModel(utxo, arg, polarity, universe, model));
+    case 'or':
+      return predicate.args.some((arg) => evalPredicateOnModel(utxo, arg, polarity, universe, model));
+  }
+}
+
+function evalTokenOnModel(
+  utxo: Utxo,
+  pattern: TokenPattern,
+  polarity: Polarity,
+  universe: Universe,
+  model: Map<string, string>,
+): boolean {
+  if (modelInt(model, utxo.category.toString()) !== BigInt(universe.categoryId(pattern.category))) return false;
+  if (modelInt(model, utxo.capability.toString()) !== BigInt(CAPABILITY[pattern.capability])) return false;
+  return evalCommitmentOnModel(utxo, pattern.commitment, polarity, model);
+}
+
+function evalCommitmentOnModel(
+  utxo: Utxo,
+  pattern: CommitmentPattern | undefined,
+  polarity: Polarity,
+  model: Map<string, string>,
+): boolean {
+  if (pattern === undefined) return true;
+  const len = modelInt(model, utxo.commitmentLength.toString());
+  if (pattern.length !== undefined) return len === BigInt(pattern.length);
+  if (pattern.minLength !== undefined) return len >= BigInt(pattern.minLength);
+  if (pattern.exact !== undefined) return evalExactCommitmentOnModel(utxo, hexToBytes(pattern.exact), polarity, model);
+  const prefix = hexToBytes(pattern.prefix ?? '');
+  if (prefix.length === 0) return true;
+  if (prefix.length === 1 || polarity === 'over') {
+    return len >= BigInt(prefix.length) && modelInt(model, utxo.commitmentHead.toString()) === BigInt(prefix[0]);
+  }
+  return evalExactCommitmentOnModel(utxo, prefix, 'under', model);
+}
+
+function evalExactCommitmentOnModel(utxo: Utxo, bytes: Uint8Array, polarity: Polarity, model: Map<string, string>): boolean {
+  if (polarity === 'under' && bytes.length >= 2 && isZeroMagnitude(bytes)) return false;
+  return (
+    modelInt(model, utxo.commitmentLength.toString()) === BigInt(bytes.length) &&
+    modelInt(model, utxo.commitmentHead.toString()) === BigInt(bytes.length > 0 ? bytes[0] : 0) &&
+    modelInt(model, utxo.commitment.toString()) === bytesToBigNum(bytes)
+  );
+}
+
+/** Return every `(i, k)` input pair where `model` violates a `PairedInvariant` hypothesis. */
+export function violatedPairedPairsOnModel(
+  tx: SymbolicTx,
+  invariant: PairedInvariant,
+  universe: Universe,
+  model: Map<string, string>,
+): { i: number; k: number }[] {
+  const violated: { i: number; k: number }[] = [];
+  const offset = BigInt(invariant.offset);
+  for (let i = 0; i < tx.inputs.length; i += 1) {
+    const first = tx.inputs[i];
+    if (!modelBool(model, first.present.toString())) continue;
+    if (!evalPredicateOnModel(first, invariant.holder, 'under', universe, model)) continue;
+    const firstTx = modelInt(model, first.outpointTx.toString());
+    const targetIdx = modelInt(model, first.outpointIndex.toString()) + offset;
+    for (let k = 0; k < tx.inputs.length; k += 1) {
+      if (i === k) continue;
+      const other = tx.inputs[k];
+      if (!modelBool(model, other.present.toString())) continue;
+      if (modelInt(model, other.outpointTx.toString()) !== firstTx) continue;
+      if (modelInt(model, other.outpointIndex.toString()) !== targetIdx) continue;
+      if (!evalPredicateOnModel(other, invariant.companion, 'over', universe, model)) {
+        violated.push({ i, k });
+      }
+    }
+  }
+  return violated;
+}
+
+/** Exact concrete check whether `model` satisfies `invariantHypothesis(tx, invariant)`. */
+export function evalInvariantHypothesisOnModel(
+  tx: SymbolicTx,
+  invariant: Invariant,
+  universe: Universe,
+  model: Map<string, string>,
+): boolean {
+  if (invariant.kind === 'paired') return violatedPairedPairsOnModel(tx, invariant, universe, model).length === 0;
+  if (invariant.kind === 'unique') {
+    let count = 0;
+    for (const utxo of tx.inputs) {
+      if (
+        modelBool(model, utxo.present.toString()) &&
+        evalPredicateOnModel(utxo, invariant.matches, 'under', universe, model)
+      ) {
+        count += 1;
+        if (count > 1) return false;
+      }
+    }
+    return true;
+  }
+  return tx.inputs.every(
+    (utxo) =>
+      !modelBool(model, utxo.present.toString()) || evalPredicateOnModel(utxo, invariant.holds, 'over', universe, model),
+  );
+}
+
+/** Exact concrete check whether `model` satisfies `assumptionHypothesis(tx, hypothesis)`. */
+export function evalAssumptionHypothesisOnModel(
+  tx: SymbolicTx,
+  hypothesis: AssumptionHypothesis,
+  universe: Universe,
+  model: Map<string, string>,
+): boolean {
+  return tx.inputs.every(
+    (utxo) =>
+      !modelBool(model, utxo.present.toString()) || evalPredicateOnModel(utxo, hypothesis.holds, 'over', universe, model),
   );
 }

@@ -7,9 +7,9 @@
 // OP_IF / OP_NOTIF on a non-constant condition fork; the interpreter returns one Path per reachable branch. Every limit
 // (paths, branches, loop iterations) throws rather than assumes; so does every opcode it does not handle.
 
-import type { SymbolicTx } from '../model.js';
-import type { Bool, Z3 } from '../z3.js';
-import { makeCapabilityModel } from './capability.js';
+import { getCommitmentSlice, getCommitmentTail, maxScriptNumMagnitude, type SymbolicTx } from '../model.js';
+import type { Bool, Num, Z3 } from '../z3.js';
+import { commitSliceView, makeCapabilityModel } from './capability.js';
 import {
   Op,
   opName,
@@ -21,7 +21,7 @@ import {
 } from './script.js';
 import { OPAQUE, bigNumToBytes, constBytes, num, numToBytes, type SVal } from './value.js';
 
-export { ARG, argOfLength, seedCategory, seedOpaque, seedScript, seedSelector } from './value.js';
+export { ARG, argOfLength, seedCategory, seedInt, seedOpaque, seedScript, seedSelector } from './value.js';
 export type { SVal, Seed } from './value.js';
 
 /** One reachable path of a script. */
@@ -57,8 +57,20 @@ export interface InterpretOptions {
   trackReads?: boolean;
   /** Constant pushes (lowercase hex) that stand for a seeded value, e.g. a category id the source hard-codes. */
   literals?: Map<string, SVal>;
+  /**
+   * Enable full symbolic integer arithmetic (`OP_ADD`/`OP_SUB`/`OP_MUL`/`OP_DIV`/`OP_MOD`/`OP_MIN`/`OP_MAX`),
+   * `OP_BIN2NUM`/`OP_NUM2BIN`, and fixed-offset commitment slice tracking. Off by default so capability proofs stay pure QF_LIA.
+   */
+  economicMode?: boolean;
+  /** Fixed-offset commitment slices (e.g. from struct declarations) to propagate across whole/sub-commitment copies. */
+  declaredSlices?: ReadonlyArray<{ offset: number; len: number }>;
   /** Filled in with what the script touched. */
   stats?: InterpretStats;
+  /**
+   * Fork over valid slots `0 .. capacity - 1` when an introspection opcode receives a symbolic index (default: true).
+   * Whole-system builders set this false while trying exact concrete count strategies first, then enable it as fallback.
+   */
+  allowSymbolicIndices?: boolean;
 }
 
 /** What a script referenced. */
@@ -67,6 +79,10 @@ export interface InterpretStats {
   maxOutputIndex: number;
   /** Every output index any introspection read. */
   outputReads?: Set<number>;
+  /** True when economic mode emitted a nonlinear integer multiplication or symbolic division (requires QF_NIA). */
+  nonlinear?: boolean;
+  /** Commitment slice keys (`${side}${index}.commit_${offset}_${len}`) directly extracted or compared by contract bytecode. */
+  extractedSlices?: Set<string>;
   /**
    * Every read of an index at or beyond the model's capacity, which dropped the path that made it. Within the bound
    * this is faithful (no such UTXO exists), but it marks where the capacity, rather than the contract, decided that a
@@ -83,7 +99,19 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const script = inlineFunctions(rawScript);
   const maxPaths = opts.maxPaths ?? 256;
   const maxBranches = opts.maxBranches ?? 200_000;
-  const cap = makeCapabilityModel(z3, tx, opts.activeIndex);
+  const economic = opts.economicMode === true;
+  const cap = makeCapabilityModel(z3, tx, opts.activeIndex, {
+    economicMode: economic,
+    declaredSlices: opts.declaredSlices,
+  });
+  const markNonlinear = (): void => {
+    if (opts.stats) opts.stats.nonlinear = true;
+  };
+  const recordExtractedSlice = (side: 'in' | 'out', index: number, offset: number, len: number): void => {
+    if (opts.stats) {
+      (opts.stats.extractedSlices ??= new Set()).add(`${side}${index}.commit_${offset}_${len}`);
+    }
+  };
 
   function toIndex(v: SVal): number {
     if (v.k === 'bytes') {
@@ -95,12 +123,15 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     if (v.k === 'num' && v.e === null) throw new Error('symbolic index unsupported');
     throw new Error(`cannot resolve index from ${v.k}`);
   }
-  function outIndex(v: SVal): number {
-    const i = toIndex(v);
+  function recordOutputStat(i: number): void {
     if (opts.stats) {
       if (i > opts.stats.maxOutputIndex) opts.stats.maxOutputIndex = i;
       (opts.stats.outputReads ??= new Set()).add(i);
     }
+  }
+  function outIndex(v: SVal): number {
+    const i = toIndex(v);
+    recordOutputStat(i);
     return i;
   }
 
@@ -108,6 +139,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const truth = (v: SVal): Truth => {
     if (v.k === 'bool') return { e: v.e, lossy: v.lossy === true };
     if (v.k === 'bytes') return { e: z3.Bool.val(isTruthyBytes(v.v)), lossy: false };
+    if (economic && v.k === 'num' && v.e !== null) return { e: v.e.neq(0), lossy: false };
     return { e: null, lossy: false };
   };
   const boolVal = (t: Truth): SVal => ({ k: 'bool', e: t.e, ...(t.lossy ? { lossy: true } : {}) });
@@ -115,16 +147,83 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
   const concreteFlag = (value: boolean): SVal => constBytes(numToBytes(value ? 1 : 0));
 
   // `a + sign*b`: concrete on two constants (index arithmetic must stay concrete), a linear expression on a constant
-  // and a resolved number, opaque otherwise
-  const addSub = (a: SVal, b: SVal, sign: 1 | -1): SVal => {
-    if (a.k === 'bytes' && b.k === 'bytes') {
-      return constBytes(bigNumToBytes(bytesToBigNum(a.v) + BigInt(sign) * bytesToBigNum(b.v)));
+  // and a resolved number (or any two resolved numbers in economic mode), opaque otherwise
+  const addSub = (
+    a: SVal,
+    b: SVal,
+    sign: 1 | -1,
+    resolvedVals: Map<SVal, number>,
+    resolvedExprs: Map<string, number>,
+  ): SVal => {
+    const concretise = (v: SVal): SVal => {
+      if (v.k === 'bytes') return v;
+      if ((v.k === 'num' || v.k === 'arg') && resolvedVals.has(v)) {
+        return constBytes(numToBytes(resolvedVals.get(v) as number));
+      }
+      const expr = cap.numValue(v);
+      const known = expr !== null ? resolvedExprs.get(expr.toString()) : undefined;
+      return known !== undefined ? constBytes(numToBytes(known)) : v;
+    };
+    const ca = concretise(a);
+    const cb = concretise(b);
+    if (ca.k === 'bytes' && cb.k === 'bytes') {
+      return constBytes(bigNumToBytes(bytesToBigNum(ca.v) + BigInt(sign) * bytesToBigNum(cb.v)));
     }
-    if (a.k !== 'bytes' && b.k !== 'bytes') return num(null);
-    const ea = cap.numValue(a);
-    const eb = cap.numValue(b);
+    if (!economic && ca.k !== 'bytes' && cb.k !== 'bytes') return num(null);
+    const ea = cap.numValue(ca);
+    const eb = cap.numValue(cb);
     if (ea === null || eb === null) return num(null);
     return num(sign === 1 ? ea.add(eb) : ea.sub(eb));
+  };
+
+  // Exact BCH VM truncation-toward-zero integer division / modulo:
+  //   a == b * q + r,  b != 0,
+  //   a >= 0 => 0 <= r < |b|,
+  //   a <  0 => -|b| < r <= 0.
+  // Stays linear (QF_LIA) whenever `b` is a concrete constant; marks `stats.nonlinear` when `b` is symbolic.
+  const truncDivMod = (
+    a: SVal,
+    b: SVal,
+    op: typeof Op.OP_DIV | typeof Op.OP_MOD,
+    cons: Bool[],
+  ): { val: SVal; feasible: boolean } => {
+    if (a.k === 'bytes' && b.k === 'bytes') {
+      const av = bytesToBigNum(a.v);
+      const bv = bytesToBigNum(b.v);
+      if (bv === 0n) return { val: num(null), feasible: false };
+      return { val: constBytes(bigNumToBytes(op === Op.OP_DIV ? av / bv : av % bv)), feasible: true };
+    }
+    if (!economic) return { val: num(null), feasible: true };
+    const ea = cap.numValue(a);
+    const eb = cap.numValue(b);
+    if (eb !== null) cons.push(eb.neq(0));
+    if (ea === null || eb === null) return { val: num(null), feasible: true };
+    if (b.k === 'bytes') {
+      const bv = bytesToBigNum(b.v);
+      if (bv === 0n) return { val: num(null), feasible: false };
+      const absB = bv < 0n ? -bv : bv;
+      const divId = tx.nextDivId();
+      const q = z3.Int.const(`${tx.prefix}divq_${divId}`);
+      const r = z3.Int.const(`${tx.prefix}divr_${divId}`);
+      const absExpr = z3.Int.val(absB);
+      cons.push(
+        ea.eq(q.mul(z3.Int.val(bv)).add(r)),
+        z3.Implies(ea.ge(0), z3.And(r.ge(0), r.lt(absExpr))),
+        z3.Implies(ea.lt(0), z3.And(r.le(0), r.gt(z3.Int.val(-absB)))),
+      );
+      return { val: num(op === Op.OP_DIV ? q : r), feasible: true };
+    }
+    markNonlinear();
+    const divId = tx.nextDivId();
+    const q = z3.Int.const(`${tx.prefix}divq_${divId}`);
+    const r = z3.Int.const(`${tx.prefix}divr_${divId}`);
+    const absB: Num = z3.If(eb.ge(0), eb, eb.neg());
+    cons.push(
+      ea.eq(eb.mul(q).add(r)),
+      z3.Implies(ea.ge(0), z3.And(r.ge(0), r.lt(absB))),
+      z3.Implies(ea.lt(0), z3.And(r.le(0), r.gt(absB.neg()))),
+    );
+    return { val: num(op === Op.OP_DIV ? q : r), feasible: true };
   };
 
   const paths: Path[] = [];
@@ -152,6 +251,8 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     decided: Map<SVal, boolean>,
     fuel: number,
     probe?: Probe,
+    resolvedVals: Map<SVal, number> = new Map(),
+    resolvedExprs: Map<string, number> = new Map(),
   ): void {
     explored += 1;
     if (explored > maxBranches) throw new Error('branch explosion');
@@ -182,23 +283,96 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       if (!cuts.some((cut) => cut.side === side && cut.index === index)) cuts.push({ side, index });
     };
     const inSlot = (v: SVal): number => {
-      const i = toIndex(v);
-      if (i >= 0 && i < tx.inputs.length) return i;
-      if (i >= tx.inputs.length) beyond('in', i);
+      const idx = toIndex(v);
+      if (idx >= 0 && idx < tx.inputs.length) {
+        if (economic) cons.push(tx.inputs[idx].present);
+        return idx;
+      }
+      if (idx >= tx.inputs.length) beyond('in', idx);
       feasible = false;
       return 0;
     };
     const outSlot = (v: SVal): number => {
-      const i = outIndex(v);
-      if (i >= 0 && i < tx.outputs.length) return i;
-      if (i >= tx.outputs.length) beyond('out', i);
+      const idx = outIndex(v);
+      if (idx >= 0 && idx < tx.outputs.length) {
+        if (economic) cons.push(tx.outputs[idx].present);
+        return idx;
+      }
+      if (idx >= tx.outputs.length) beyond('out', idx);
       feasible = false;
       return 0;
     };
-    const tokenRead = (v: SVal): number => {
-      const i = inSlot(v);
-      if (feasible) reads.add(i);
-      return i;
+    // Bounded symbolic-index case-splitting for UTXO introspection: concrete bytes resolve directly; symbolic indices
+    // either reuse an index already pinned on this path or fork over every valid slot `0 .. limit - 1` with the guards
+    // `slot[k].present` and (when available) `idxExpr == k`. Returns true when the current execution must return.
+    const introspect = (
+      ipNow: number,
+      side: 'in' | 'out',
+      isTokenRead: boolean,
+      makeResult: (k: number) => SVal,
+    ): boolean => {
+      const v = pop();
+      if (v.k === 'bytes') {
+        const k = side === 'in' ? inSlot(v) : outSlot(v);
+        if (feasible) {
+          if (isTokenRead) reads.add(k);
+          push(makeResult(k));
+        }
+        return false;
+      }
+      if (opts.allowSymbolicIndices === false) {
+        toIndex(v);
+        return false;
+      }
+      const slots = side === 'in' ? tx.inputs : tx.outputs;
+      const fixedCount = side === 'in' ? opts.inputCount : opts.outputCount;
+      const limit = fixedCount === undefined ? slots.length : Math.min(slots.length, fixedCount);
+      const idxExpr = cap.numValue(v);
+      const exprKey = idxExpr !== null ? idxExpr.toString() : null;
+      const correlatable = v.k === 'num' || v.k === 'arg';
+      const known =
+        (correlatable ? resolvedVals.get(v) : undefined) ?? (exprKey !== null ? resolvedExprs.get(exprKey) : undefined);
+      if (known !== undefined) {
+        if (side === 'out') recordOutputStat(known);
+        if (known < 0 || known >= limit) {
+          if (known >= slots.length) beyond(side, known);
+          feasible = false;
+          return false;
+        }
+        cons.push(slots[known].present);
+        if (isTokenRead) reads.add(known);
+        push(makeResult(known));
+        return false;
+      }
+      // Inside a mergeFlatBranch probe, bail out without capturing so branch() falls back to a normal fork.
+      if (probe !== undefined) return true;
+      for (let k = 0; k < limit; k += 1) {
+        if (side === 'out') recordOutputStat(k);
+        const nextStack = stack.slice();
+        nextStack.push(makeResult(k));
+        const nextCons = cons.slice();
+        nextCons.push(slots[k].present);
+        if (idxExpr !== null) nextCons.push(idxExpr.eq(k));
+        const nextReads = new Set(reads);
+        if (isTokenRead) nextReads.add(k);
+        const nextResolvedVals = new Map(resolvedVals);
+        if (correlatable) nextResolvedVals.set(v, k);
+        const nextResolvedExprs = new Map(resolvedExprs);
+        if (exprKey !== null) nextResolvedExprs.set(exprKey, k);
+        run(
+          ipNow + 1,
+          nextStack,
+          altstack.slice(),
+          nextCons,
+          nextReads,
+          new Map(decided),
+          fuel,
+          undefined,
+          nextResolvedVals,
+          nextResolvedExprs,
+        );
+      }
+      return true;
     };
     // a concrete false requirement cannot occur on chain: prune
     const verify = (v: SVal): void => {
@@ -235,34 +409,34 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
 
         // introspection (index on the stack)
         case Op.OP_UTXOTOKENCATEGORY:
-          push({ k: 'field', f: 'utxoCat', i: tokenRead(pop()) });
+          if (introspect(i, 'in', true, (k) => ({ k: 'field', f: 'utxoCat', i: k }))) return;
           break;
         case Op.OP_OUTPUTTOKENCATEGORY:
-          push({ k: 'field', f: 'outCat', i: outSlot(pop()) });
+          if (introspect(i, 'out', false, (k) => ({ k: 'field', f: 'outCat', i: k }))) return;
           break;
         case Op.OP_UTXOTOKENCOMMITMENT:
-          push({ k: 'field', f: 'utxoCommit', i: tokenRead(pop()) });
+          if (introspect(i, 'in', true, (k) => ({ k: 'field', f: 'utxoCommit', i: k }))) return;
           break;
         case Op.OP_OUTPUTTOKENCOMMITMENT:
-          push({ k: 'field', f: 'outCommit', i: outSlot(pop()) });
+          if (introspect(i, 'out', false, (k) => ({ k: 'field', f: 'outCommit', i: k }))) return;
           break;
         case Op.OP_UTXOBYTECODE:
-          push({ k: 'field', f: 'utxoBytecode', i: inSlot(pop()) });
+          if (introspect(i, 'in', false, (k) => ({ k: 'field', f: 'utxoBytecode', i: k }))) return;
           break;
         case Op.OP_OUTPUTBYTECODE:
-          push({ k: 'field', f: 'outBytecode', i: outSlot(pop()) });
+          if (introspect(i, 'out', false, (k) => ({ k: 'field', f: 'outBytecode', i: k }))) return;
           break;
         case Op.OP_UTXOVALUE:
-          push({ k: 'field', f: 'utxoValue', i: inSlot(pop()) });
+          if (introspect(i, 'in', false, (k) => ({ k: 'field', f: 'utxoValue', i: k }))) return;
           break;
         case Op.OP_OUTPUTVALUE:
-          push({ k: 'field', f: 'outValue', i: outSlot(pop()) });
+          if (introspect(i, 'out', false, (k) => ({ k: 'field', f: 'outValue', i: k }))) return;
           break;
         case Op.OP_UTXOTOKENAMOUNT:
-          push({ k: 'field', f: 'utxoAmount', i: inSlot(pop()) });
+          if (introspect(i, 'in', false, (k) => ({ k: 'field', f: 'utxoAmount', i: k }))) return;
           break;
         case Op.OP_OUTPUTTOKENAMOUNT:
-          push({ k: 'field', f: 'outAmount', i: outSlot(pop()) });
+          if (introspect(i, 'out', false, (k) => ({ k: 'field', f: 'outAmount', i: k }))) return;
           break;
         case Op.OP_ACTIVEBYTECODE:
           push({ k: 'activeBytecode' });
@@ -277,10 +451,10 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           push(opts.outputCount === undefined ? { k: 'count', of: 'out' } : constBytes(numToBytes(opts.outputCount)));
           break;
         case Op.OP_OUTPOINTTXHASH:
-          push({ k: 'outpoint', i: inSlot(pop()) });
+          if (introspect(i, 'in', false, (k) => ({ k: 'outpoint', i: k }))) return;
           break;
         case Op.OP_OUTPOINTINDEX:
-          push(num(tx.inputs[inSlot(pop())].outpointIndex));
+          if (introspect(i, 'in', false, (k) => num(tx.inputs[k].outpointIndex))) return;
           break;
         case Op.OP_INPUTSEQUENCENUMBER:
           pop();
@@ -288,10 +462,11 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           break;
         // an input's unlocking bytecode: opaque content; an index outside the transaction fails in the VM
         case Op.OP_INPUTBYTECODE:
-          inSlot(pop());
-          push(OPAQUE);
+          if (introspect(i, 'in', false, () => OPAQUE)) return;
           break;
         case Op.OP_TXLOCKTIME:
+          push(economic ? num(tx.locktime) : num(null));
+          break;
         case Op.OP_TXVERSION:
           push(num(null));
           break;
@@ -306,6 +481,21 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         case Op.OP_SPLIT: {
           const at = toIndex(pop());
           const v = pop();
+          if (economic) {
+            if (at < 0) {
+              feasible = false;
+              break;
+            }
+            const slice = commitSliceView(v);
+            if (slice) {
+              if (slice.len !== null && at > slice.len) {
+                feasible = false;
+                break;
+              }
+              const utxo = slice.side === 'in' ? tx.inputs[slice.index] : tx.outputs[slice.index];
+              cons.push(utxo.commitmentLength.ge(slice.offset + at));
+            }
+          }
           push({ k: 'split', v, at, side: 'L' });
           push({ k: 'split', v, at, side: 'R' });
           break;
@@ -313,18 +503,63 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         case Op.OP_SIZE:
           push(num(cap.lengthOf(peek(0))));
           break;
-        case Op.OP_BIN2NUM:
-          pop();
-          push(num(null));
+        case Op.OP_BIN2NUM: {
+          const v = pop();
+          if (!economic) {
+            push(num(null));
+            break;
+          }
+          if (v.k === 'bytes') {
+            push(constBytes(bigNumToBytes(bytesToBigNum(v.v))));
+          } else if (v.k === 'num') {
+            push(v);
+          } else if (v.k === 'num2bin') {
+            push(num(v.val));
+          } else if (v.k === 'arg' && v.val) {
+            push(num(v.val));
+          } else if (v.k === 'seed' && v.seed.kind === 'int' && v.seed.expr) {
+            push(num(v.seed.expr));
+          } else {
+            const slice = commitSliceView(v);
+            if (slice && slice.offset === 0 && slice.len === null) {
+              const utxo = slice.side === 'in' ? tx.inputs[slice.index] : tx.outputs[slice.index];
+              push(num(utxo.commitment));
+            } else if (slice && slice.len !== null) {
+              recordExtractedSlice(slice.side, slice.index, slice.offset, slice.len);
+              push(num(getCommitmentSlice(z3, tx, slice.side, slice.index, slice.offset, slice.len)));
+            } else if (slice && slice.offset > 0 && slice.len === null) {
+              push(num(getCommitmentTail(z3, tx, slice.side, slice.index, slice.offset)));
+            } else {
+              push(num(null));
+            }
+          }
           break;
+        }
         case Op.OP_NUM2BIN: {
-          // content opaque; the length is the (concrete) size argument
+          // content opaque in capability mode; in economic mode, tracks both byte length and symbolic value
           const size = pop();
-          pop();
+          const val = pop();
           const len = size.k === 'bytes' ? bytesToBigNum(size.v) : null;
-          push(
-            len !== null && len >= 0n && len <= BigInt(Number.MAX_SAFE_INTEGER) ? { k: 'sized', len: Number(len) } : OPAQUE,
-          );
+          if (len === null || len < 0n || len > BigInt(Number.MAX_SAFE_INTEGER)) {
+            if (economic && len !== null && len < 0n) feasible = false;
+            push(OPAQUE);
+            break;
+          }
+          const nLen = Number(len);
+          if (economic) {
+            const ev = cap.numValue(val);
+            if (ev !== null) {
+              if (nLen === 0) {
+                cons.push(ev.eq(0));
+              } else {
+                const maxMag = maxScriptNumMagnitude(nLen);
+                cons.push(ev.ge(z3.Int.val(-maxMag)), ev.le(z3.Int.val(maxMag)));
+              }
+              push({ k: 'num2bin', val: ev, len: nLen });
+              break;
+            }
+          }
+          push({ k: 'sized', len: nLen });
           break;
         }
         // byte-string results of unmodelled content
@@ -344,12 +579,24 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         case Op.OP_EQUAL: {
           const b = pop();
           const a = pop();
+          if (economic) {
+            const sa = commitSliceView(a);
+            if (sa && sa.len !== null) recordExtractedSlice(sa.side, sa.index, sa.offset, sa.len);
+            const sb = commitSliceView(b);
+            if (sb && sb.len !== null) recordExtractedSlice(sb.side, sb.index, sb.offset, sb.len);
+          }
           push(boolVal(cap.equalConstraint(a, b)));
           break;
         }
         case Op.OP_EQUALVERIFY: {
           const b = pop();
           const a = pop();
+          if (economic) {
+            const sa = commitSliceView(a);
+            if (sa && sa.len !== null) recordExtractedSlice(sa.side, sa.index, sa.offset, sa.len);
+            const sb = commitSliceView(b);
+            if (sb && sb.len !== null) recordExtractedSlice(sb.side, sb.index, sb.offset, sb.len);
+          }
           const c = cap.equalConstraint(a, b).e;
           if (c) cons.push(c);
           break;
@@ -383,12 +630,25 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           push(cap.compare(op, b, a));
           break;
         }
-        case Op.OP_WITHIN:
-          pop();
-          pop();
-          pop();
-          push({ k: 'bool', e: null });
+        case Op.OP_WITHIN: {
+          const max = pop();
+          const min = pop();
+          const x = pop();
+          if (!economic) {
+            push({ k: 'bool', e: null });
+            break;
+          }
+          if (x.k === 'bytes' && min.k === 'bytes' && max.k === 'bytes') {
+            const xv = bytesToBigNum(x.v);
+            push(concreteFlag(xv >= bytesToBigNum(min.v) && xv < bytesToBigNum(max.v)));
+            break;
+          }
+          const ex = cap.numValue(x);
+          const emin = cap.numValue(min);
+          const emax = cap.numValue(max);
+          push({ k: 'bool', e: ex && emin && emax ? z3.And(ex.ge(emin), ex.lt(emax)) : null });
           break;
+        }
         // the negation of a lossy predicate is unknown; conjunctions and disjunctions of necessary conditions stay
         // necessary conditions
         case Op.OP_NOT: {
@@ -545,26 +805,74 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         case Op.OP_ADD: {
           const b = pop();
           const a = pop();
-          push(addSub(a, b, 1));
+          push(addSub(a, b, 1, resolvedVals, resolvedExprs));
           break;
         }
         case Op.OP_SUB: {
           const b = pop();
           const a = pop();
-          push(addSub(a, b, -1));
+          push(addSub(a, b, -1, resolvedVals, resolvedExprs));
           break;
         }
         case Op.OP_1ADD:
-          push(addSub(pop(), constBytes(numToBytes(1)), 1));
+          push(addSub(pop(), constBytes(numToBytes(1)), 1, resolvedVals, resolvedExprs));
           break;
         case Op.OP_1SUB:
-          push(addSub(pop(), constBytes(numToBytes(1)), -1));
+          push(addSub(pop(), constBytes(numToBytes(1)), -1, resolvedVals, resolvedExprs));
           break;
-        case Op.OP_MUL:
+        case Op.OP_MUL: {
+          const b = pop();
+          const a = pop();
+          if (a.k === 'bytes' && b.k === 'bytes') {
+            push(constBytes(bigNumToBytes(bytesToBigNum(a.v) * bytesToBigNum(b.v))));
+            break;
+          }
+          if (!economic) {
+            push(num(null));
+            break;
+          }
+          const ea = cap.numValue(a);
+          const eb = cap.numValue(b);
+          if (ea === null || eb === null) {
+            push(num(null));
+            break;
+          }
+          if (a.k !== 'bytes' && b.k !== 'bytes') markNonlinear();
+          push(num(ea.mul(eb)));
+          break;
+        }
         case Op.OP_DIV:
-        case Op.OP_MOD:
+        case Op.OP_MOD: {
+          const b = pop();
+          const a = pop();
+          const res = truncDivMod(a, b, op, cons);
+          if (!res.feasible) feasible = false;
+          push(res.val);
+          break;
+        }
         case Op.OP_MIN:
-        case Op.OP_MAX:
+        case Op.OP_MAX: {
+          const b = pop();
+          const a = pop();
+          if (a.k === 'bytes' && b.k === 'bytes') {
+            const av = bytesToBigNum(a.v);
+            const bv = bytesToBigNum(b.v);
+            push(constBytes(bigNumToBytes(op === Op.OP_MIN ? (av <= bv ? av : bv) : av >= bv ? av : bv)));
+            break;
+          }
+          if (!economic) {
+            push(num(null));
+            break;
+          }
+          const ea = cap.numValue(a);
+          const eb = cap.numValue(b);
+          if (ea === null || eb === null) {
+            push(num(null));
+            break;
+          }
+          push(num(op === Op.OP_MIN ? z3.If(ea.le(eb), ea, eb) : z3.If(ea.ge(eb), ea, eb)));
+          break;
+        }
         case Op.OP_AND:
         case Op.OP_OR:
         case Op.OP_XOR:
@@ -574,11 +882,35 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
           pop();
           push(num(null));
           break;
-        case Op.OP_ABS:
-        case Op.OP_NEGATE:
-          pop();
-          push(num(null));
+        case Op.OP_ABS: {
+          const a = pop();
+          if (a.k === 'bytes') {
+            const av = bytesToBigNum(a.v);
+            push(constBytes(bigNumToBytes(av < 0n ? -av : av)));
+            break;
+          }
+          if (!economic) {
+            push(num(null));
+            break;
+          }
+          const ea = cap.numValue(a);
+          push(num(ea ? z3.If(ea.ge(0), ea, ea.neg()) : null));
           break;
+        }
+        case Op.OP_NEGATE: {
+          const a = pop();
+          if (a.k === 'bytes') {
+            push(constBytes(bigNumToBytes(-bytesToBigNum(a.v))));
+            break;
+          }
+          if (!economic) {
+            push(num(null));
+            break;
+          }
+          const ea = cap.numValue(a);
+          push(num(ea ? ea.neg() : null));
+          break;
+        }
         case Op.OP_HASH160:
         case Op.OP_RIPEMD160:
         case Op.OP_SHA1:
@@ -630,7 +962,7 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
         // control flow
         case Op.OP_IF:
         case Op.OP_NOTIF:
-          branch(i, op === Op.OP_IF, pop(), stack, altstack, cons, reads, decided, fuel, probe);
+          branch(i, op === Op.OP_IF, pop(), stack, altstack, cons, reads, decided, fuel, probe, resolvedVals, resolvedExprs);
           return;
         case Op.OP_ELSE:
           // reached only while executing a then-branch: skip to the matching ENDIF
@@ -662,8 +994,30 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
             exitCons.push(condT.e);
             if (!condT.lossy) loopCons.push(z3.Not(condT.e));
           }
-          run(i + 1, stack.slice(), altstack.slice(), exitCons, new Set(reads), new Map(decided), fuel);
-          run(beginIp + 1, stack.slice(), altstack.slice(), loopCons, new Set(reads), new Map(decided), fuel - 1);
+          run(
+            i + 1,
+            stack.slice(),
+            altstack.slice(),
+            exitCons,
+            new Set(reads),
+            new Map(decided),
+            fuel,
+            undefined,
+            new Map(resolvedVals),
+            new Map(resolvedExprs),
+          );
+          run(
+            beginIp + 1,
+            stack.slice(),
+            altstack.slice(),
+            loopCons,
+            new Set(reads),
+            new Map(decided),
+            fuel - 1,
+            undefined,
+            new Map(resolvedVals),
+            new Map(resolvedExprs),
+          );
           return;
         }
 
@@ -689,12 +1043,14 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     decided: Map<SVal, boolean>,
     fuel: number,
     probe: Probe | undefined,
+    resolvedVals: Map<SVal, number>,
+    resolvedExprs: Map<string, number>,
   ): void {
     const { elseStart, endIp }: Branch = scanBranch(script, i);
-    const condT: Truth = cond.k === 'bool' ? truth(cond) : { e: null, lossy: false };
+    const condT: Truth = cond.k === 'bool' || (economic && cond.k === 'num') ? truth(cond) : { e: null, lossy: false };
     // Only predicates have an identity: ARG / OPAQUE are shared singletons, and correlating two branches on them would
     // prune reachable paths
-    const correlatable = cond.k === 'bool';
+    const correlatable = cond.k === 'bool' || (economic && cond.k === 'num' && cond.e !== null);
     const go = (condValue: boolean): void => {
       const branchDecided = new Map(decided);
       if (correlatable) branchDecided.set(cond, condValue);
@@ -703,7 +1059,18 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       if (condT.e && condValue) c2.push(condT.e);
       else if (condT.e && !condT.lossy) c2.push(z3.Not(condT.e));
       const execThen = isIf ? condValue : !condValue;
-      run(execThen ? i + 1 : (elseStart ?? endIp), stack.slice(), altstack.slice(), c2, new Set(reads), branchDecided, fuel);
+      run(
+        execThen ? i + 1 : (elseStart ?? endIp),
+        stack.slice(),
+        altstack.slice(),
+        c2,
+        new Set(reads),
+        branchDecided,
+        fuel,
+        undefined,
+        new Map(resolvedVals),
+        new Map(resolvedExprs),
+      );
     };
     if (cond.k === 'bytes') {
       go(isTruthyBytes(cond.v));
@@ -722,7 +1089,25 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
       !stack.includes(cond) &&
       !altstack.includes(cond) &&
       flatBody(script, i + 1, endIp);
-    if (mergeable && mergeFlatBranch(i, isIf, condT.e as Bool, endIp, stack, altstack, cons, reads, decided, fuel)) return;
+    if (
+      mergeable &&
+      mergeFlatBranch(
+        i,
+        isIf,
+        condT.e as Bool,
+        endIp,
+        stack,
+        altstack,
+        cons,
+        reads,
+        decided,
+        fuel,
+        resolvedVals,
+        resolvedExprs,
+      )
+    ) {
+      return;
+    }
     go(true);
     go(false);
   }
@@ -741,21 +1126,45 @@ export function interpret(z3: Z3, tx: SymbolicTx, rawScript: ScriptOps, opts: In
     reads: Set<number>,
     decided: Map<SVal, boolean>,
     fuel: number,
+    resolvedVals: Map<SVal, number>,
+    resolvedExprs: Map<string, number>,
   ): boolean {
     let end: { stack: SVal[]; altstack: SVal[]; cons: Bool[]; reads: Set<number> } | null = null;
-    run(i + 1, stack.slice(), altstack.slice(), [], new Set(reads), new Map(decided), fuel, {
-      stopAt: endIp,
-      capture: (st, alt, c, r) => {
-        end = { stack: st, altstack: alt, cons: c, reads: r };
+    run(
+      i + 1,
+      stack.slice(),
+      altstack.slice(),
+      [],
+      new Set(reads),
+      new Map(decided),
+      fuel,
+      {
+        stopAt: endIp,
+        capture: (st, alt, c, r) => {
+          end = { stack: st, altstack: alt, cons: c, reads: r };
+        },
       },
-    });
+      new Map(resolvedVals),
+      new Map(resolvedExprs),
+    );
     const result = end as { stack: SVal[]; altstack: SVal[]; cons: Bool[]; reads: Set<number> } | null;
     const same = (a: SVal[], b: SVal[]): boolean => a.length === b.length && a.every((v, k) => v === b[k]);
     if (result === null || !same(result.stack, stack) || !same(result.altstack, altstack)) return false;
     const taken = isIf ? condition : z3.Not(condition);
     const c2 = cons.slice();
     if (result.cons.length > 0) c2.push(z3.Implies(taken, z3.And(...result.cons)));
-    run(endIp, stack.slice(), altstack.slice(), c2, new Set([...reads, ...result.reads]), new Map(decided), fuel);
+    run(
+      endIp,
+      stack.slice(),
+      altstack.slice(),
+      c2,
+      new Set([...reads, ...result.reads]),
+      new Map(decided),
+      fuel,
+      undefined,
+      new Map(resolvedVals),
+      new Map(resolvedExprs),
+    );
     return true;
   }
 

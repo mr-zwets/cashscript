@@ -12,7 +12,7 @@ import {
 import { program, Option } from 'commander';
 import fs from 'fs';
 import path from 'path';
-import { compileFile, version } from './index.js';
+import { compileFile, compileFileWithIR, compileMast, version } from './index.js';
 import { MAX_INPUT_BYTESIZE } from './constants.js';
 
 program
@@ -27,6 +27,8 @@ program
   .option('-s, --size', 'Display the size in bytes of the compiled bytecode.')
   .option('-S, --skip-enforce-function-parameter-types', 'Do not enforce function parameter types.')
   .option('-L, --skip-enforce-locktime-guard', 'Do not inject a tx.time guard when tx.locktime is used.')
+  .option('-m, --mast', 'Compile multi-arm contract into a May 2026 CashVM MAST artifact.')
+  .option('--ir', 'Compile using the CashIR v2 SSA backend.')
   .addOption(
     new Option('-f, --format <format>', 'Specify the format of the output.').choices(['json', 'ts']).default('json'),
   )
@@ -54,7 +56,40 @@ function run(): void {
   };
 
   try {
-    const artifact = compileFile(sourceFile, compilerOptions);
+    const artifact = opts.ir
+      ? compileFileWithIR(sourceFile, compilerOptions).artifact
+      : compileFile(sourceFile, compilerOptions);
+    if (opts.mast) {
+      const mast = compileMast(artifact, {
+        ...compilerOptions,
+        ...(artifact.debug?.sources ? { files: { ...artifact.debug.sources } } : {}),
+        useIr: Boolean(opts.ir),
+      });
+      if (opts.asm) {
+        console.log(mast.dispatcherAsm);
+        return;
+      }
+      if (opts.hex) {
+        console.log(mast.dispatcherBytecodeHex);
+        return;
+      }
+      if (opts.size) {
+        console.log('MAST dispatcher bytesize:', mast.dispatcherBytesize);
+        console.log('Traditional bytesize:', mast.traditionalBytesize);
+        return;
+      }
+      const mastJson = JSON.stringify(mast, null, 2);
+      if (outputFile) {
+        const outputDir = path.dirname(outputFile);
+        if (!fs.existsSync(outputDir)) {
+          fs.mkdirSync(outputDir, { recursive: true });
+        }
+        fs.writeFileSync(outputFile, mastJson);
+      } else {
+        console.log(mastJson);
+      }
+      return;
+    }
     const script = asmToScript(artifact.bytecode);
 
     const opcount = countOpcodes(script);

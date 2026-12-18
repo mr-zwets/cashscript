@@ -445,7 +445,7 @@ describe('unique, paired, consumed and derived convention encodings', () => {
     );
     const universe = makeUniverse(kinds);
     const derived = generateSpecification(kinds).invariants.filter(
-      (item): item is StateInvariant => item.role === 'derived' && item.kind !== 'unique' && item.kind !== 'paired',
+      (item): item is StateInvariant => item.role === 'derived',
     );
     expect(derived.map((item) => item.id).sort()).toEqual(['holder-shape:sys', 'identity:sys:1']);
 

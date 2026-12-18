@@ -23,7 +23,7 @@ export const NO_CATEGORY = 0;
  * finite problem. The bounds only need to cover the ids the caller assigns; the attacker can still pick any value in
  * range, so bounding hides nothing.
  */
-export const MAX_CATEGORY = 31;
+export const MAX_CATEGORY = 63;
 export const MAX_SCRIPT = 63;
 
 /**
@@ -70,12 +70,41 @@ export interface Utxo {
   present: Bool;
 }
 
+/** A tracked fixed-offset byte slice of a UTXO's NFT commitment, read as a BCH VM script number (`OP_BIN2NUM`). */
+export interface CommitmentSliceVar {
+  side: 'in' | 'out';
+  index: number;
+  offset: number;
+  len: number;
+  /** Z3 integer constant representing `OP_BIN2NUM(utxo.commitment[offset .. offset + len))`. */
+  expr: Num;
+  /** Z3 symbol name of `expr`. */
+  symbol: string;
+}
+
+/** A tracked tail slice `commitment[offset .. end)` of a UTXO's NFT commitment, read as a BCH VM script number (`OP_BIN2NUM`). */
+export interface CommitmentTailVar {
+  side: 'in' | 'out';
+  index: number;
+  offset: number;
+  expr: Num;
+  symbol: string;
+}
+
 /** A symbolic transaction with fixed-capacity input and output vectors. */
 export interface SymbolicTx {
   inputs: Utxo[];
   outputs: Utxo[];
   /** The symbol namespace of this transaction. */
   prefix: string;
+  /** Symbolic transaction locktime (`OP_TXLOCKTIME`, non-negative integer). */
+  locktime: Num;
+  /** Lazily declared fixed-offset commitment slice variables, keyed by `${side}${index}.commit_${offset}_${len}`. */
+  slices: Map<string, CommitmentSliceVar>;
+  /** Lazily declared tail commitment slice variables, keyed by `${side}${index}.tail_${offset}`. */
+  tailSlices: Map<string, CommitmentTailVar>;
+  /** Monotonic per-transaction id allocator for fresh division quotient/remainder symbols. */
+  nextDivId: () => number;
 }
 
 // Every declared transaction gets its own namespace: Z3 identifies constants by name, so two builds in one context
@@ -102,9 +131,115 @@ function declareUtxo(z3: Z3, prefix: string, side: 'in' | 'out', index: number):
 /** Declare a fresh symbolic transaction; no constraints are added here (see `consensusRules`). */
 export function declareTx(z3: Z3, inputs: number, outputs: number): SymbolicTx {
   const prefix = `t${txCounter++}.`;
+  let divCounter = 0;
   return {
     inputs: Array.from({ length: inputs }, (_unused, index) => declareUtxo(z3, prefix, 'in', index)),
     outputs: Array.from({ length: outputs }, (_unused, index) => declareUtxo(z3, prefix, 'out', index)),
     prefix,
+    locktime: z3.Int.const(`${prefix}locktime`),
+    slices: new Map(),
+    tailSlices: new Map(),
+    nextDivId: () => divCounter++,
   };
+}
+
+/**
+ * Get (or lazily declare) the symbolic BCH script-number reading (`OP_BIN2NUM`) of the tail `commitment[offset .. end)`
+ * on `tx.inputs[index]` or `tx.outputs[index]`.
+ */
+export function getCommitmentTail(z3: Z3, tx: SymbolicTx, side: 'in' | 'out', index: number, offset: number): Num {
+  const key = `${side}${index}.tail_${offset}`;
+  const existing = tx.tailSlices.get(key);
+  if (existing) return existing.expr;
+  const symbol = `${tx.prefix}${key}`;
+  const expr = z3.Int.const(symbol);
+  tx.tailSlices.set(key, { side, index, offset, expr, symbol });
+  return expr;
+}
+
+/**
+ * Get (or lazily declare) the symbolic BCH script-number reading (`OP_BIN2NUM`) of `commitment[offset .. offset + len)`
+ * on `tx.inputs[index]` or `tx.outputs[index]`.
+ */
+export function getCommitmentSlice(
+  z3: Z3,
+  tx: SymbolicTx,
+  side: 'in' | 'out',
+  index: number,
+  offset: number,
+  len: number,
+): Num {
+  const key = `${side}${index}.commit_${offset}_${len}`;
+  const existing = tx.slices.get(key);
+  if (existing) return existing.expr;
+  const symbol = `${tx.prefix}${key}`;
+  const expr = z3.Int.const(symbol);
+  tx.slices.set(key, { side, index, offset, len, expr, symbol });
+  return expr;
+}
+
+/** Maximum signed magnitude of a `len`-byte BCH script number (`2^(8*len - 1) - 1`). */
+export function maxScriptNumMagnitude(len: number): bigint {
+  if (len <= 0) return 0n;
+  return (1n << BigInt(8 * len - 1)) - 1n;
+}
+
+/** Options controlling which commitment slices receive axioms in `commitmentSliceAxioms`. */
+export interface CommitmentSliceAxiomOptions {
+  /**
+   * Optional predicate selecting which slices receive axioms. When omitted, every slice on `tx` is included.
+   */
+  filter?: (slice: CommitmentSliceVar) => boolean;
+  /**
+   * Fast-path byte-width cap for emitting signed magnitude bounds (`±(2^(8*len-1) - 1)`).
+   * This is a solver performance heuristic for standard <=8-byte numeric commitment fields, NOT a BCH_2025/2026 VM
+   * limit (the BigInt VM supports much wider script numbers); omitting bounds on wider slices (typically opaque
+   * byte blobs like hashes or pubkeys copied verbatim) is a sound over-approximation that avoids arbitrary-precision
+   * blowup in QF_NIA. Defaults to `8`.
+   */
+  maxNumericSliceBytes?: number;
+}
+
+/**
+ * Sound BCH VM axioms for commitment slices declared on `tx`:
+ *  - signed magnitude bounds for `len`-byte script numbers (`len <= maxNumericSliceBytes`, default 8):
+ *    `[-(2^(8*len-1)-1), +(2^(8*len-1)-1)]`
+ *  - `[0..1)` linked exactly to `utxo.commitmentHead` via sign-magnitude decoding
+ *  - `[0..len)` linked to `utxo.commitment` when `utxo.commitmentLength == len`
+ */
+export function commitmentSliceAxioms(z3: Z3, tx: SymbolicTx, options: CommitmentSliceAxiomOptions = {}): Bool[] {
+  const maxNumericBytes = options.maxNumericSliceBytes ?? 8;
+  const filter = options.filter;
+  const axioms: Bool[] = [];
+  for (const slice of tx.slices.values()) {
+    if (filter && !filter(slice)) continue;
+    const utxo = slice.side === 'in' ? tx.inputs[slice.index] : tx.outputs[slice.index];
+    if (slice.len === 0) {
+      axioms.push(slice.expr.eq(0));
+    } else if (slice.len <= maxNumericBytes) {
+      const maxMag = maxScriptNumMagnitude(slice.len);
+      axioms.push(slice.expr.ge(z3.Int.val(-maxMag)), slice.expr.le(z3.Int.val(maxMag)));
+    }
+    if (slice.offset === 0 && slice.len === 1) {
+      axioms.push(
+        z3.Implies(
+          utxo.commitmentLength.ge(1),
+          slice.expr.eq(z3.If(utxo.commitmentHead.ge(0x80), utxo.commitmentHead.neg().add(0x80), utxo.commitmentHead)),
+        ),
+      );
+    }
+    if (slice.offset === 0 && slice.len <= maxNumericBytes) {
+      axioms.push(z3.Implies(utxo.commitmentLength.eq(slice.len), slice.expr.eq(utxo.commitment)));
+    }
+  }
+  for (const tail of tx.tailSlices.values()) {
+    const utxo = tail.side === 'in' ? tx.inputs[tail.index] : tx.outputs[tail.index];
+    for (const slice of tx.slices.values()) {
+      if (filter && !filter(slice)) continue;
+      if (slice.side === tail.side && slice.index === tail.index && slice.offset === tail.offset) {
+        axioms.push(z3.Implies(utxo.commitmentLength.eq(slice.offset + slice.len), tail.expr.eq(slice.expr)));
+      }
+    }
+  }
+  return axioms;
 }

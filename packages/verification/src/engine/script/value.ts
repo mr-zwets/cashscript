@@ -17,13 +17,15 @@ export type Field =
   | 'utxoAmount'
   | 'outAmount';
 
-type SeedKind = 'script' | 'category' | 'opaque';
+type SeedKind = 'script' | 'category' | 'int' | 'opaque';
 
-/** A constructor-argument seed: a locking-bytecode parameter, a category parameter, or an opaque value. */
+/** A constructor-argument seed: a locking-bytecode parameter, a category parameter, a symbolic integer, or an opaque value. */
 export interface Seed {
   kind: SeedKind;
   /** Script id (kind 'script') or category id (kind 'category'). */
   id?: number;
+  /** Symbolic integer expression (kind 'int'). */
+  expr?: Num;
 }
 
 export type SVal =
@@ -35,7 +37,7 @@ export type SVal =
   | { k: 'split'; v: SVal; at: number; side: 'L' | 'R' }
   // an input's outpoint transaction hash: opaque alone, a genesis category when a capability byte is appended
   | { k: 'outpoint'; i: number }
-  | { k: 'seed'; seed: Seed }
+  | { k: 'seed'; seed: Seed; val?: Num }
   | { k: 'num'; e: Num | null }
   /**
    * A truth value with its predicate (null: unknown). `lossy` marks a predicate that is only a necessary condition for
@@ -44,6 +46,8 @@ export type SVal =
   | { k: 'bool'; e: Bool | null; lossy?: boolean }
   /** Opaque content of a known byte length (an OP_NUM2BIN result, a hash). */
   | { k: 'sized'; len: number }
+  /** An `OP_NUM2BIN(val, len)` result carrying both its exact byte length and its symbolic integer value. */
+  | { k: 'num2bin'; val: Num; len: number }
   /** A function argument: opaque content of a symbolic byte length. */
   | { k: 'arg'; len: Num; val?: Num }
   | { k: 'opaque' };
@@ -69,6 +73,10 @@ export function seedScript(id: number): SVal {
 /** A constructor argument (or literal) that is the 32-byte id of the category with this id. */
 export function seedCategory(id: number): SVal {
   return { k: 'seed', seed: { kind: 'category', id } };
+}
+/** A symbolic integer constructor argument (used in economic verification mode). */
+export function seedInt(expr: Num): SVal {
+  return { k: 'seed', seed: { kind: 'int', expr } };
 }
 /** A constructor argument whose value is not modelled. */
 export const seedOpaque: SVal = { k: 'seed', seed: { kind: 'opaque' } };

@@ -1,0 +1,33 @@
+pragma cashscript ^0.14.0;
+
+// Minter: holds the minting `sysCat` NFT.
+// Requires MintGuard holding `sysCat` authority at input 0, pins outputs 0..2 to MintGuard / Minter / Vault,
+// and clears every trailing output k >= 3 of all tokens.
+//
+// Modeling note (abstract-lock simplification):
+// `Minter` takes `mintGuardLock` while `MintGuard` takes `minterLock`. Mutually embedding each other's
+// P2SH32 hashes is a hash-cycle impossibility on-chain; here the constructor byte arguments serve as an
+// abstract-lock model of fixed, distinct peer script identities for formal verification. A production
+// deployment breaks the cycle (e.g. via a single combined contract, a token-authenticated registry, or
+// dynamic script-hash derivation).
+contract Minter(bytes32 sysCat, bytes mintGuardLock, bytes vaultLock) {
+  function mintVault() {
+    require(tx.inputs[0].lockingBytecode == mintGuardLock);
+    require(tx.inputs[0].tokenCategory == sysCat + 0x01);
+    require(tx.outputs.length >= 3);
+    require(tx.outputs[0].lockingBytecode == mintGuardLock);
+    require(tx.outputs[0].tokenCategory == sysCat + 0x01);
+    require(tx.outputs[1].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
+    require(tx.outputs[1].tokenCategory == sysCat + 0x02);
+    require(tx.outputs[2].lockingBytecode == vaultLock);
+    require(tx.outputs[2].tokenCategory == sysCat + 0x01);
+    int k = 3;
+    if (tx.outputs.length > 3) {
+      do {
+        require(tx.outputs[k].tokenCategory == 0x);
+        k = k + 1;
+      } while (k < tx.outputs.length);
+    }
+    require(k == tx.outputs.length);
+  }
+}

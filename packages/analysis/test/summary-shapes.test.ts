@@ -36,7 +36,7 @@ describe('summary: language shapes', () => {
   it('splits a constraint on an output index assigned in a branch into one constraint per branch', () => {
     const f = summaryOf('shapes/branch-index.cash');
     const lock0 = constrained(output(f, '0'), 'lockingBytecode');
-    expect(lock0.map((e) => [e.value, e.condition])).toEqual([
+    expect(lock0.map((e) => ['value' in e ? e.value : undefined, e.condition])).toEqual([
       ['in[this.activeInputIndex].lockingBytecode', ['!closing']],
       ['LockingBytecodeP2PKH(owner)', ['closing']],
     ]);
@@ -86,8 +86,8 @@ describe('summary: language shapes', () => {
   it('resolves imported constants and helpers, keeping the constant names', () => {
     const f = summaryOf('shapes/imports.cash');
     expect(f.activeInputIndex).toEqual({ kind: 'fixed', index: 0 });
-    expect(constrained(input(f, '0'), 'tokenCategory')[0].value).toEqual('category + MUTABLE');
-    expect(constrained(output(f, '0'), 'value')[0].value).toEqual('DUST');
+    expect(constrained(input(f, '0'), 'tokenCategory')[0]).toMatchObject({ value: 'category + MUTABLE' });
+    expect(constrained(output(f, '0'), 'value')[0]).toMatchObject({ value: 'DUST' });
     expect(constrained(output(f, '0'), 'nftCommitment')[0].source.file).toEqual('lib/shared.cash');
   });
 
