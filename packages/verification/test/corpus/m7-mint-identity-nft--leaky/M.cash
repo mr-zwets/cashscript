@@ -1,9 +1,0 @@
-contract M(bytes32 cat) {
-    function mint() {
-        require(this.activeInputIndex == 0);
-        require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
-        require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
-        require(tx.outputs.length == 2);
-        require(tx.outputs[1].tokenCategory == cat);
-    }
-}

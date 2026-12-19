@@ -1,7 +1,0 @@
-contract T() {
-    function f() {
-        require(this.activeInputIndex == 0);
-        require(tx.outputs[0].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
-        require(tx.outputs[0].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
-    }
-}

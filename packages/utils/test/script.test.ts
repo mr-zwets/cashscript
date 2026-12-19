@@ -450,5 +450,146 @@ describe('script utils', () => {
         { ip: 6, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 29, column: 2 },
       ]);
     });
+
+    it('applies round-2 Z3-verified fixed, parametric, and structural peephole rules while preserving metadata', () => {
+      // Fixed rules
+      expect(runOpt('OP_DUP OP_DUP OP_DUP')).toBe('OP_DUP OP_2DUP');
+      expect(runOpt('OP_DUP OP_1ADD OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_1ADD');
+      expect(runOpt('OP_DUP OP_1SUB OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_1SUB');
+      expect(runOpt('OP_DUP OP_BIN2NUM OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_BIN2NUM');
+      expect(runOpt('OP_DUP OP_NEGATE OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_NEGATE');
+      expect(runOpt('OP_DUP OP_ABS OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_ABS');
+      expect(runOpt('OP_DUP OP_NOT OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_NOT');
+      expect(runOpt('OP_DUP OP_0NOTEQUAL OP_OVER OP_SWAP')).toBe('OP_DUP OP_DUP OP_0NOTEQUAL');
+      expect(runOpt('OP_VERIFY OP_3 OP_ROLL OP_4 OP_ROLL OP_3 OP_ROLL')).toBe(
+        'OP_VERIFY OP_SWAP OP_TOALTSTACK OP_2SWAP OP_SWAP OP_FROMALTSTACK',
+      );
+      expect(runOpt('OP_SUB OP_0 OP_NUMEQUAL')).toBe('OP_SUB OP_NOT');
+      expect(runOpt('OP_ADD OP_0 OP_NUMEQUAL')).toBe('OP_ADD OP_NOT');
+      expect(runOpt('OP_MUL OP_0 OP_NUMEQUAL')).toBe('OP_MUL OP_NOT');
+      expect(runOpt('OP_DIV OP_0 OP_NUMEQUAL')).toBe('OP_DIV OP_NOT');
+      expect(runOpt('OP_MOD OP_0 OP_NUMEQUAL')).toBe('OP_MOD OP_NOT');
+      expect(runOpt('OP_NOT OP_NOT OP_NOT')).toBe('OP_NOT');
+      expect(runOpt('OP_NOT OP_0NOTEQUAL')).toBe('OP_NOT');
+      expect(runOpt('OP_0NOTEQUAL OP_0NOTEQUAL')).toBe('OP_0NOTEQUAL');
+      expect(runOpt('OP_NOT OP_ABS')).toBe('OP_NOT');
+      expect(runOpt('OP_0NOTEQUAL OP_ABS')).toBe('OP_0NOTEQUAL');
+
+      // Parametric rules
+      // OP_DUP OP_N OP_PICK OP_SWAP => OP_(N-1) OP_PICK OP_OVER
+      expect(runOpt('OP_DUP OP_3 OP_PICK OP_SWAP')).toBe('OP_2 OP_PICK OP_OVER');
+      expect(runOpt('OP_DUP OP_16 OP_PICK OP_SWAP')).toBe('OP_15 OP_PICK OP_OVER');
+
+      // OP_N OP_ROLL OP_M OP_ROLL OP_SWAP
+      expect(runOpt('OP_9 OP_ROLL OP_10 OP_ROLL OP_SWAP')).toBe('OP_10 OP_ROLL OP_10 OP_ROLL');
+      expect(runOpt('OP_3 OP_ROLL OP_5 OP_ROLL OP_SWAP')).toBe('OP_5 OP_ROLL OP_4 OP_ROLL');
+      expect(runOpt('OP_4 OP_ROLL OP_4 OP_ROLL OP_SWAP')).toBe('OP_3 OP_ROLL OP_4 OP_ROLL');
+      expect(runOpt('OP_4 OP_ROLL OP_3 OP_ROLL OP_SWAP')).toBe('OP_ROT OP_4 OP_ROLL');
+      expect(runOpt('OP_8 OP_ROLL OP_5 OP_ROLL OP_SWAP')).toBe('OP_4 OP_ROLL OP_8 OP_ROLL');
+
+      // OP_N OP_ROLL OP_3 OP_ROLL => OP_ROT OP_N OP_ROLL OP_SWAP (and cascade with commutative/flippable binary op)
+      expect(runOpt('OP_10 OP_ROLL OP_3 OP_ROLL OP_MUL')).toBe('OP_ROT OP_10 OP_ROLL OP_MUL');
+      expect(runOpt('OP_9 OP_ROLL OP_10 OP_ROLL OP_SWAP OP_3 OP_ROLL OP_MUL')).toBe(
+        'OP_10 OP_ROLL OP_ROT OP_10 OP_ROLL OP_MUL',
+      );
+      expect(runOpt('OP_6 OP_ROLL OP_3 OP_ROLL OP_LESSTHAN')).toBe('OP_ROT OP_6 OP_ROLL OP_GREATERTHAN');
+
+      // OP_N OP_PICK OP_M OP_PICK OP_SWAP
+      expect(runOpt('OP_2 OP_PICK OP_2 OP_PICK OP_SWAP')).toBe('OP_OVER OP_3 OP_PICK');
+      expect(runOpt('OP_4 OP_PICK OP_6 OP_PICK OP_SWAP')).toBe('OP_5 OP_PICK OP_5 OP_PICK');
+
+      // OP_N OP_ROLL/PICK OP_ROT OP_SWAP => OP_SWAP OP_N OP_ROLL/PICK
+      expect(runOpt('OP_3 OP_ROLL OP_ROT OP_SWAP')).toBe('OP_SWAP OP_3 OP_ROLL');
+      expect(runOpt('OP_2 OP_PICK OP_ROT OP_SWAP')).toBe('OP_SWAP OP_2 OP_PICK');
+
+      // OP_N OP_PICK OP_2 OP_PICK <COMM_OR_FLIP> => OP_OVER OP_(N+1) OP_PICK <FLIPPED>
+      expect(runOpt('OP_2 OP_PICK OP_2 OP_PICK OP_ADD')).toBe('OP_OVER OP_3 OP_PICK OP_ADD');
+      expect(runOpt('OP_8 OP_PICK OP_2 OP_PICK OP_LESSTHAN')).toBe('OP_OVER OP_9 OP_PICK OP_GREATERTHAN');
+      expect(runOpt('OP_16 OP_PICK OP_2 OP_PICK OP_ADD')).toBe('OP_16 OP_PICK OP_2 OP_PICK OP_ADD');
+
+      // OP_A OP_SPLIT OP_NIP OP_B OP_SPLIT OP_NIP => OP_(A+B) OP_SPLIT OP_NIP
+      expect(runOpt('OP_1 OP_SPLIT OP_NIP OP_4 OP_SPLIT OP_NIP')).toBe('OP_5 OP_SPLIT OP_NIP');
+      expect(runOpt('OP_8 OP_SPLIT OP_NIP OP_8 OP_SPLIT OP_NIP')).toBe('OP_16 OP_SPLIT OP_NIP');
+      expect(runOpt('OP_9 OP_SPLIT OP_NIP OP_8 OP_SPLIT OP_NIP')).toBe('OP_9 OP_SPLIT OP_NIP OP_8 OP_SPLIT OP_NIP');
+
+      // <NET_POP_1> <PURE_PUSH> OP_DROP => <NET_POP_1>
+      expect(runOpt('OP_DROP 64 OP_DROP')).toBe('OP_DROP');
+      expect(runOpt('OP_VERIFY OP_0 OP_DROP')).toBe('OP_VERIFY');
+
+      // Structural: common leading OP_DROP hoisting
+      expect(runOpt('OP_IF OP_DROP OP_1 OP_ELSE OP_DROP OP_2 OP_ENDIF')).toBe('OP_NIP OP_IF OP_1 OP_ELSE OP_2 OP_ENDIF');
+
+      // Structural: while-loop altstack elimination (flat body peak <= 1)
+      expect(runOpt('OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT')).toBe(
+        'OP_LESSTHAN OP_IF OP_1ADD OP_0 OP_ELSE OP_1 OP_ENDIF',
+      );
+      expect(runOpt('OP_EQUAL OP_NOT OP_DUP OP_TOALTSTACK OP_IF OP_1SUB OP_ENDIF OP_FROMALTSTACK OP_NOT')).toBe(
+        'OP_EQUAL OP_NOTIF OP_1SUB OP_0 OP_ELSE OP_1 OP_ENDIF',
+      );
+      // Body with peak > 1 must NOT be rewritten (preserves 0-assumption stack-depth equivalence)
+      expect(
+        runOpt(
+          'OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_DUP OP_10 OP_LESSTHAN OP_VERIFY OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT',
+        ),
+      ).toBe(
+        'OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_DUP OP_10 OP_LESSTHAN OP_VERIFY OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT',
+      );
+
+      // Structural: conditional default-push folding (with headroom >= 1)
+      expect(runOpt('OP_VERIFY OP_5 OP_SWAP OP_IF OP_DROP OP_7 OP_ENDIF')).toBe(
+        'OP_VERIFY OP_IF OP_7 OP_ELSE OP_5 OP_ENDIF',
+      );
+      // Without net-popping prefix, must NOT rewrite (preserves 0-assumption peak depth)
+      expect(runOpt('OP_5 OP_SWAP OP_IF OP_DROP OP_7 OP_ENDIF')).toBe('OP_5 OP_SWAP OP_IF OP_DROP OP_7 OP_ENDIF');
+
+      // Metadata remapping across while-loop altstack elimination & conditional default-push folding
+      // OP_LESSTHAN(0) OP_DUP(1) OP_TOALTSTACK(2) OP_IF(3) OP_1ADD(4) OP_ENDIF(5) OP_FROMALTSTACK(6) OP_NOT(7) OP_UNTIL(8) OP_EQUALVERIFY(9)
+      // => OP_LESSTHAN(0) OP_IF(1) OP_1ADD(2) OP_0(3) OP_ELSE(4) OP_1(5) OP_ENDIF(6) OP_UNTIL(7) OP_EQUALVERIFY(8)
+      const loopScript = asmToScript(
+        'OP_LESSTHAN OP_DUP OP_TOALTSTACK OP_IF OP_1ADD OP_ENDIF OP_FROMALTSTACK OP_NOT OP_UNTIL OP_EQUALVERIFY',
+      );
+      const loopRes = optimiseBytecode(
+        loopScript,
+        makeLocations(loopScript.length),
+        [{ ip: 9, line: 10, data: [{ stackIndex: 0, type: 'int', ip: 9 }] }],
+        [{ ip: 9, line: 11, message: 'eq' }],
+        [],
+        [],
+        0,
+        1000,
+        [{ ip: 9, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 11, column: 2 }],
+      );
+      expect(scriptToAsm(loopRes.script)).toBe(
+        'OP_LESSTHAN OP_IF OP_1ADD OP_0 OP_ELSE OP_1 OP_ENDIF OP_UNTIL OP_EQUALVERIFY',
+      );
+      expect(loopRes.locationData).toHaveLength(loopRes.script.length);
+      expect(loopRes.requires).toEqual([{ ip: 8, line: 11, message: 'eq' }]);
+      expect(loopRes.logs).toEqual([{ ip: 8, line: 10, data: [{ stackIndex: 0, type: 'int', ip: 8 }] }]);
+      expect(loopRes.proofObligations).toEqual([
+        { ip: 8, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 11, column: 2 },
+      ]);
+
+      // Conditional default-push metadata remapping:
+      // OP_VERIFY(0) OP_5(1) OP_SWAP(2) OP_IF(3) OP_DROP(4) OP_7(5) OP_ENDIF(6) OP_EQUALVERIFY(7)
+      // => OP_VERIFY(0) OP_IF(1) OP_7(2) OP_ELSE(3) OP_5(4) OP_ENDIF(5) OP_EQUALVERIFY(6)
+      const condScript = asmToScript('OP_VERIFY OP_5 OP_SWAP OP_IF OP_DROP OP_7 OP_ENDIF OP_EQUALVERIFY');
+      const condRes = optimiseBytecode(
+        condScript,
+        makeLocations(condScript.length),
+        [],
+        [{ ip: 7, line: 20, message: 'eq' }],
+        [],
+        [],
+        0,
+        1000,
+        [{ ip: 7, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 20, column: 2 }],
+      );
+      expect(scriptToAsm(condRes.script)).toBe('OP_VERIFY OP_IF OP_7 OP_ELSE OP_5 OP_ENDIF OP_EQUALVERIFY');
+      expect(condRes.locationData).toHaveLength(condRes.script.length);
+      expect(condRes.requires).toEqual([{ ip: 6, line: 20, message: 'eq' }]);
+      expect(condRes.proofObligations).toEqual([
+        { ip: 6, stackIndex: 0, struct: 'S', kind: 'exactLength', bytes: 4, line: 20, column: 2 },
+      ]);
+    });
   });
 });

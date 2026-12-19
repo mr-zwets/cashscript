@@ -323,9 +323,6 @@
         "**/package*.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
-        // Recorded test data and the worked example's manifests of the verification package
-        "packages/verification/test/corpus/**/*.json",
-        "packages/verification/examples/*/*.kinds.json",
         "*.log",
         // Do not spellcheck some other config files
         "**/.gitattributes",

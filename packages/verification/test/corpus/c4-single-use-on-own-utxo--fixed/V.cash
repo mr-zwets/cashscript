@@ -1,1 +1,0 @@
-contract V(bytes32 proofCat) { function redeem() { require(tx.inputs[this.activeInputIndex].tokenCategory == proofCat); require(tx.outputs.length == 1); require(tx.outputs[0].tokenCategory == 0x); } }

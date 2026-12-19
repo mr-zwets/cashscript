@@ -1,8 +1,0 @@
-contract Cosigner() { function cosign(bool strict) {
-  require(this.activeInputIndex == 1);
-  require(tx.outputs.length <= 3);
-  require(tx.outputs[1].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
- require(tx.outputs[1].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory);
- require(tx.outputs[1].nftCommitment == tx.inputs[this.activeInputIndex].nftCommitment);
-  if (strict) { require(tx.outputs[2].tokenCategory == 0x); }
-} }

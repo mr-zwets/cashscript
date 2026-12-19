@@ -1,6 +1,0 @@
-contract V(bytes32 cfgCat) { function redeem() {
-  require(this.activeInputIndex == 1);
-  require(tx.inputs[0].tokenCategory == cfgCat);
-  require(tx.inputs[2].tokenCategory == tx.inputs[0].nftCommitment.split(32)[0]);
-  require(tx.outputs.length == 2); require(tx.outputs[1].tokenCategory == 0x);
-} }

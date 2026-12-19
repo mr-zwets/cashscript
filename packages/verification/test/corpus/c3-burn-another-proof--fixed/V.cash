@@ -1,7 +1,0 @@
-contract V(bytes32 proofCat) { function claim() {
-  require(this.activeInputIndex == 0);
-  require(tx.inputs[1].tokenCategory == proofCat);
-  require(int(tx.inputs[1].nftCommitment) >= 1000);
-  require(tx.outputs[0].lockingBytecode == 0x6a);
-  require(tx.outputs[0].tokenCategory == tx.inputs[1].tokenCategory); require(tx.outputs[0].nftCommitment == tx.inputs[1].nftCommitment); require(tx.outputs.length == 1);
-} }

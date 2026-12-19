@@ -784,7 +784,7 @@ describe('Debugging tests', () => {
 
       // The rounds spend most of the budget and the padding sets how large it is, so scanning both moves the point where
       // it runs out across the instructions of the loop and of the require statements after it
-      for (let rounds = 37n; rounds <= 45n; rounds++) {
+      for (let rounds = 68n; rounds <= 76n; rounds++) {
         for (let padding = 0; ; padding++) {
           const utxo = provider.addUtxo(contract.address, randomUtxo());
           const transaction = new TransactionBuilder({ provider })

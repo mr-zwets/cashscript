@@ -267,6 +267,25 @@ export interface IRFunction {
   materializedHints: Set<ValueId>;
 }
 
+export interface IRDispatchLeaf {
+  kind: 'leaf';
+  armIndex: number;
+}
+
+export interface IRDispatchGroup {
+  kind: 'group';
+  /** Optional common prefix statements hoisted once before testing selector for this group */
+  prefixFn?: IRFunction;
+  /** Contract parameter indices (into contract.contractParams) referenced by prefixFn, in order */
+  prefixContractIndices?: number[];
+  /** Selector arm index checked by OP_IF */
+  testArmIndex: number;
+  /** Remaining arms executed in OP_ELSE */
+  elseNode: IRDispatchNode;
+}
+
+export type IRDispatchNode = IRDispatchLeaf | IRDispatchGroup;
+
 export interface IRContract {
   name: string;
   contractParams: Array<{ name: string; type: Type; location?: SingleLocationData }>;
@@ -274,6 +293,7 @@ export interface IRContract {
   endLocation?: SingleLocationData;
   globalFunctions: IRFunction[];
   functions: IRFunction[];
+  dispatchPlan?: IRDispatchNode;
 }
 
 export function getNodeOperands(node: IRNode): ValueId[] {
@@ -504,6 +524,40 @@ export function producesValidVmNumber(node: IRNode): boolean {
         node.fn === GlobalFunction.WITHIN ||
         node.fn === GlobalFunction.CHECKSIG ||
         node.fn === GlobalFunction.CHECKDATASIG
+      );
+    case 'MultiSig':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Returns true if `node` is guaranteed to produce a minimal 0/1 boolean (`0x` or `0x01`),
+ * making it safe to eliminate `OP_IF` without changing BCH-2026 `SCRIPT_ERR_MINIMALIF` behavior.
+ */
+export function producesBool01(node: IRNode): boolean {
+  switch (node.kind) {
+    case 'Const':
+      return node.value.kind === 'bool';
+    case 'Unary':
+      return node.op === UnaryOperator.NOT;
+    case 'Binary':
+      return (
+        node.op === BinaryOperator.LT ||
+        node.op === BinaryOperator.LE ||
+        node.op === BinaryOperator.GT ||
+        node.op === BinaryOperator.GE ||
+        node.op === BinaryOperator.EQ ||
+        node.op === BinaryOperator.NE ||
+        node.op === BinaryOperator.AND ||
+        node.op === BinaryOperator.OR
+      );
+    case 'Cast':
+      return !node.isUnsafe && node.from === PrimitiveType.INT && node.to === PrimitiveType.BOOL;
+    case 'BuiltinCall':
+      return (
+        node.fn === GlobalFunction.WITHIN || node.fn === GlobalFunction.CHECKSIG || node.fn === GlobalFunction.CHECKDATASIG
       );
     case 'MultiSig':
       return true;

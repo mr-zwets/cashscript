@@ -171,82 +171,118 @@ function findMatchingIfBounds(script: Script, ifIdx: number): { elseIdx: number;
 
 /**
  * Slices a multi-arm contract's dispatch tree (`OP_IF arm0 OP_ELSE arm1 ... OP_ENDIF`)
- * into independent per-arm scripts that each execute on the exact same `exactDepth`
- * entry stack when `selector == armIndex`.
+ * into independent per-arm scripts ordered by selector index `0..armCount-1` that each
+ * execute on the exact same `exactDepth` entry stack when `selector == armIndex`.
+ *
+ * Supports top-level and nested hoisted prefix blocks, arbitrary selector dispatch order,
+ * and shared post-`OP_ENDIF` suffixes.
  */
 export function sliceDispatchArms(fullScript: Script, armCount: number): Script[] {
   const { body } = extractDefinedFunctions(fullScript);
   if (armCount <= 1) return [body];
 
-  // Locate the first top-level OP_IF (the start of function selector dispatch)
-  const firstIf = body.findIndex((op) => op === Op.OP_IF);
-  if (firstIf === -1) return [body];
+  const bySelector = new Map<number, Script>();
+  const ordered: Script[] = [];
 
-  const prologue = body.slice(0, firstIf);
-  const { elseIdx, endIdx } = findMatchingIfBounds(body, firstIf);
-  if (elseIdx === -1) {
-    throw new Error('Missing OP_ELSE in multi-arm dispatch at arm 0');
+  const findDispatchIf = (region: Script): number => {
+    let depth = 0;
+    for (let i = 0; i < region.length; i += 1) {
+      const op = region[i];
+      if (op === Op.OP_IF || op === Op.OP_NOTIF) {
+        if (depth === 0 && op === Op.OP_IF && i >= 1 && region[i - 1] === Op.OP_NUMEQUAL) {
+          return i;
+        }
+        depth += 1;
+      } else if (op === Op.OP_ENDIF) {
+        if (depth > 0) depth -= 1;
+      }
+    }
+    return region.findIndex((op) => op === Op.OP_IF);
+  };
+
+  const walk = (region: Script, remainingCount: number, accSetup: Script, accSuffix: Script): void => {
+    if (remainingCount <= 1) {
+      const selVal = extractLeafSelectorVal(region);
+      const leafScript: Script = [...accSetup, ...region, ...accSuffix];
+      if (selVal !== undefined && !bySelector.has(selVal)) bySelector.set(selVal, leafScript);
+      ordered.push(leafScript);
+      return;
+    }
+
+    const relIf = findDispatchIf(region);
+    if (relIf === -1) {
+      ordered.push([...accSetup, ...region, ...accSuffix]);
+      return;
+    }
+    const { elseIdx, endIdx } = findMatchingIfBounds(region, relIf);
+    if (elseIdx === -1) {
+      throw new Error('Missing OP_ELSE in multi-arm dispatch');
+    }
+
+    const beforeIf = region.slice(0, relIf);
+    const { selVal, sharedPrefix } = extractDispatchTestAndPrefix(beforeIf);
+    const localSuffix = region.slice(endIdx + 1);
+    const fullSuffix: Script = [...localSuffix, ...accSuffix];
+
+    const thisArm: Script = [...accSetup, ...beforeIf, Op.OP_VERIFY, ...region.slice(relIf + 1, elseIdx), ...fullSuffix];
+    if (selVal !== undefined && !bySelector.has(selVal)) bySelector.set(selVal, thisArm);
+    ordered.push(thisArm);
+
+    const nextSetup: Script = [...accSetup, ...sharedPrefix];
+    walk(region.slice(elseIdx + 1, endIdx), remainingCount - 1, nextSetup, fullSuffix);
+  };
+
+  walk(body, armCount, [], []);
+
+  if (bySelector.size === armCount) {
+    const sorted: Script[] = [];
+    for (let i = 0; i < armCount; i += 1) {
+      const arm = bySelector.get(i);
+      if (!arm) return ordered;
+      sorted.push(arm);
+    }
+    return sorted;
   }
-
-  // Condition check right before OP_IF is `... OP_NUMEQUAL OP_IF`; replace `OP_IF` with `OP_VERIFY`!
-  const arm0: Script = [...prologue, Op.OP_VERIFY, ...body.slice(firstIf + 1, elseIdx)];
-  const elseRegion = body.slice(elseIdx + 1, endIdx);
-  const sharedSetup = extractSharedDispatchSetup(prologue);
-  return [arm0, ...sliceRemainingDispatch(elseRegion, armCount - 1, sharedSetup)];
+  return ordered;
 }
 
-function sliceRemainingDispatch(region: Script, remainingCount: number, sharedSetup: Script): Script[] {
-  if (remainingCount <= 1) {
-    return [[...sharedSetup, ...region]];
+function decodeSmallSelectorOp(op: OpOrData | undefined): number | undefined {
+  if (op === undefined) return undefined;
+  if (op === Op.OP_0) return 0;
+  if (typeof op === 'number' && op >= Op.OP_1 && op <= Op.OP_16) return op - Op.OP_1 + 1;
+  if (op instanceof Uint8Array) {
+    if (op.byteLength === 0) return 0;
+    if (op.byteLength === 1 && (op[0] & 0x80) === 0) return op[0];
   }
-  const relIf = region.findIndex((op) => op === Op.OP_IF);
-  if (relIf === -1) {
-    return [[...sharedSetup, ...region]];
+  return undefined;
+}
+
+function extractLeafSelectorVal(region: Script): number | undefined {
+  for (let i = 1; i < Math.min(region.length, 8); i += 1) {
+    if (region[i] === Op.OP_NUMEQUALVERIFY) {
+      const val = decodeSmallSelectorOp(region[i - 1]);
+      if (val !== undefined) return val;
+    }
   }
-  const { elseIdx, endIdx } = findMatchingIfBounds(region, relIf);
-  const thisArm: Script = [...sharedSetup, ...region.slice(0, relIf), Op.OP_VERIFY, ...region.slice(relIf + 1, elseIdx)];
-  const nextRegion = region.slice(elseIdx + 1, endIdx);
-  return [thisArm, ...sliceRemainingDispatch(nextRegion, remainingCount - 1, sharedSetup)];
+  return undefined;
 }
 
 /**
- * Extracts the pre-branch setup executed before arm 0's `OP_0 OP_NUMEQUAL OP_IF` test.
- * - Stock `cashc`: `[drop-unused-ctor] OP_k OP_PICK OP_0 OP_NUMEQUAL` -> shared setup is `[drop-unused-ctor]`
- *   (the `OP_k OP_PICK OP_0 OP_NUMEQUAL` only consumes the picked copy, leaving stack untouched for `OP_ELSE`!).
- * - CashIR v2: `[drop-unused-ctor] OP_k OP_ROLL OP_DUP OP_0 OP_NUMEQUAL` -> shared setup is
- *   `[drop-unused-ctor] OP_k OP_ROLL` (the `OP_DUP OP_0 OP_NUMEQUAL` only consumes the duped copy!).
+ * Splits `[prefix] <selectorTest>` right before a dispatch `OP_IF`, returning the tested
+ * selector index and the `sharedPrefix` executed before the non-destructive selector test.
  */
-function extractSharedDispatchSetup(prologue: Script): Script {
-  // Match trailing `OP_DUP OP_0 OP_NUMEQUAL` (CashIR v2: selector was already rolled to top!)
-  if (
-    prologue.length >= 3 &&
-    prologue[prologue.length - 1] === Op.OP_NUMEQUAL &&
-    isZeroPush(prologue[prologue.length - 2]) &&
-    prologue[prologue.length - 3] === Op.OP_DUP
-  ) {
-    return prologue.slice(0, prologue.length - 3);
-  }
-  // Match trailing `OP_0 OP_NUMEQUAL` preceded by `OP_PICK` / `OP_OVER` / `OP_DUP` (Stock cashc)
-  if (
-    prologue.length >= 2 &&
-    prologue[prologue.length - 1] === Op.OP_NUMEQUAL &&
-    isZeroPush(prologue[prologue.length - 2])
-  ) {
-    const beforeZero = prologue[prologue.length - 3];
-    if (beforeZero === Op.OP_DUP || beforeZero === Op.OP_OVER) {
-      return prologue.slice(0, prologue.length - 3);
+function extractDispatchTestAndPrefix(beforeIf: Script): { selVal?: number; sharedPrefix: Script } {
+  if (beforeIf.length >= 3 && beforeIf[beforeIf.length - 1] === Op.OP_NUMEQUAL) {
+    const selVal = decodeSmallSelectorOp(beforeIf[beforeIf.length - 2]);
+    const beforeSel = beforeIf[beforeIf.length - 3];
+    if (beforeSel === Op.OP_DUP || beforeSel === Op.OP_OVER) {
+      return { selVal, sharedPrefix: beforeIf.slice(0, beforeIf.length - 3) };
     }
-    if (beforeZero === Op.OP_PICK && prologue.length >= 4) {
-      return prologue.slice(0, prologue.length - 4);
+    if (beforeSel === Op.OP_PICK && beforeIf.length >= 4) {
+      return { selVal, sharedPrefix: beforeIf.slice(0, beforeIf.length - 4) };
     }
   }
-  return [];
-}
-
-function isZeroPush(op: unknown): boolean {
-  if (op === Op.OP_0) return true;
-  if (op instanceof Uint8Array && op.byteLength === 0) return true;
-  return false;
+  return { sharedPrefix: [] };
 }
 
 /**

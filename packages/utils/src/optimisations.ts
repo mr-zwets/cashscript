@@ -73,8 +73,6 @@ export const optimisationReplacements = [
   // Random optimisations (don't know what I'm targeting with this)
   ['OP_2DUP OP_DROP', 'OP_OVER'],
   ['OP_2DUP OP_NIP', 'OP_DUP'],
-  // Note that this removes OP_CAT's maximum stack item size check, which only matters for unused concatenations
-  ['OP_CAT OP_DROP', 'OP_2DROP'],
   ['OP_NIP OP_DROP', 'OP_2DROP'],
 
   // Far-fetched stuff
@@ -360,4 +358,25 @@ export const optimisationReplacements = [
   ['OP_ABS OP_NOT', 'OP_NOT'],
   ['OP_BIN2NUM OP_BIN2NUM', 'OP_BIN2NUM'],
   ['OP_SWAP OP_SUB OP_NEGATE', 'OP_SUB'],
+
+  // Round-2 mined Z3-verified unconditional rewrites (0 assumptions, opCost(after) <= opCost(before))
+  ['OP_DUP OP_DUP OP_DUP', 'OP_DUP OP_2DUP'],
+  ['OP_DUP OP_1ADD OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_1ADD'],
+  ['OP_DUP OP_1SUB OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_1SUB'],
+  ['OP_DUP OP_BIN2NUM OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_BIN2NUM'],
+  ['OP_DUP OP_NEGATE OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_NEGATE'],
+  ['OP_DUP OP_ABS OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_ABS'],
+  ['OP_DUP OP_NOT OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_NOT'],
+  ['OP_DUP OP_0NOTEQUAL OP_OVER OP_SWAP', 'OP_DUP OP_DUP OP_0NOTEQUAL'],
+  ['OP_VERIFY OP_3 OP_ROLL OP_4 OP_ROLL OP_3 OP_ROLL', 'OP_VERIFY OP_SWAP OP_TOALTSTACK OP_2SWAP OP_SWAP OP_FROMALTSTACK'],
+  ['OP_SUB OP_0 OP_NUMEQUAL', 'OP_SUB OP_NOT'],
+  ['OP_ADD OP_0 OP_NUMEQUAL', 'OP_ADD OP_NOT'],
+  ['OP_MUL OP_0 OP_NUMEQUAL', 'OP_MUL OP_NOT'],
+  ['OP_DIV OP_0 OP_NUMEQUAL', 'OP_DIV OP_NOT'],
+  ['OP_MOD OP_0 OP_NUMEQUAL', 'OP_MOD OP_NOT'],
+  ['OP_NOT OP_NOT OP_NOT', 'OP_NOT'],
+  ['OP_NOT OP_0NOTEQUAL', 'OP_NOT'],
+  ['OP_0NOTEQUAL OP_0NOTEQUAL', 'OP_0NOTEQUAL'],
+  ['OP_NOT OP_ABS', 'OP_NOT'],
+  ['OP_0NOTEQUAL OP_ABS', 'OP_0NOTEQUAL'],
 ] as [string, string][];

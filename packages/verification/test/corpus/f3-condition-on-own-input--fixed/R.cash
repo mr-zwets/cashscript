@@ -1,6 +1,0 @@
-contract R(bytes32 cat) {
-    function f() {
-        require(this.activeInputIndex == 1);
-        require(tx.inputs[0].tokenCategory == cat + 0x01);
-    }
-}

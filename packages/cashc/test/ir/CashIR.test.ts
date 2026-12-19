@@ -219,7 +219,7 @@ describe('CashIR v2 optimising backend', () => {
           require(x + y >= minSum);
         }
         function armB(int targetDiff) {
-          checkSelf(cat);
+          checkSelf(cat + 0x01);
           int x, int y = unpackPair(tx.inputs[this.activeInputIndex].nftCommitment);
           require(x - y == targetDiff);
         }
@@ -233,9 +233,44 @@ describe('CashIR v2 optimising backend', () => {
   });
 
   it('gates cross-arm OP_DEFINE outlining behind opt-in allowOutlineCostOverhead (off by default)', () => {
+    // Function-parameter-dependent shared verification sequence (cannot be hoisted before dispatch)
     const source = `
       pragma cashscript ^0.14.0;
       contract SharedVerifyArms(bytes32 cat) {
+        function armA(int idx, int minVal) {
+          require(tx.inputs[idx].tokenCategory == tx.outputs[idx].tokenCategory);
+          require(tx.outputs[idx].lockingBytecode == tx.inputs[idx].lockingBytecode);
+          require(tx.outputs[idx].nftCommitment == tx.inputs[idx].nftCommitment);
+          require(tx.outputs[idx].tokenAmount == tx.inputs[idx].tokenAmount);
+          require(tx.inputs[idx].value >= 1000);
+          require(tx.outputs[idx].value >= minVal);
+        }
+        function armB(int idx, int maxVal) {
+          require(tx.inputs[idx].tokenCategory == tx.outputs[idx].tokenCategory);
+          require(tx.outputs[idx].lockingBytecode == tx.inputs[idx].lockingBytecode);
+          require(tx.outputs[idx].nftCommitment == tx.inputs[idx].nftCommitment);
+          require(tx.outputs[idx].tokenAmount == tx.inputs[idx].tokenAmount);
+          require(tx.inputs[idx].value >= 1000);
+          require(tx.outputs[idx].value <= maxVal);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    // Default CashIR: zero OP_DEFINE / OP_INVOKE opCost overhead!
+    const irDefault = compileStringWithIR(source);
+    expect(irDefault.scheduled.definedFunctions).toHaveLength(0);
+    expect(irDefault.artifact.bytecode).not.toContain('OP_DEFINE');
+
+    // Opt-in allowOutlineCostOverhead: outlines shared verification sequences cleanly
+    const irOutlined = compileStringWithIR(source, { allowOutlineCostOverhead: true });
+    expect(irOutlined.scheduled.definedFunctions.some((f) => f.name.startsWith('__cashir_outline_'))).toBe(true);
+    expect(metrics(irOutlined.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+  });
+
+  it('hoists shared zero-cost cross-arm prefixes and factors symmetric branches without OP_DEFINE overhead', () => {
+    const sharedPrefixSrc = `
+      pragma cashscript ^0.14.0;
+      contract HoistedPrefixArms(bytes32 cat) {
         function armA(int minVal) {
           require(this.activeInputIndex == 0);
           require(tx.inputs[0].tokenCategory == cat);
@@ -254,16 +289,35 @@ describe('CashIR v2 optimising backend', () => {
         }
       }
     `;
-    const stock = compileString(source);
-    // Default CashIR: zero OP_DEFINE / OP_INVOKE opCost overhead!
-    const irDefault = compileStringWithIR(source);
-    expect(irDefault.scheduled.definedFunctions).toHaveLength(0);
-    expect(irDefault.artifact.bytecode).not.toContain('OP_DEFINE');
+    const stock = compileString(sharedPrefixSrc);
+    const ir = compileStringWithIR(sharedPrefixSrc);
+    expect(ir.scheduled.definedFunctions).toHaveLength(0);
+    expect(ir.artifact.bytecode).not.toContain('OP_DEFINE');
+    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes - 15);
 
-    // Opt-in allowOutlineCostOverhead: outlines shared verification sequences cleanly
-    const irOutlined = compileStringWithIR(source, { allowOutlineCostOverhead: true });
-    expect(irOutlined.scheduled.definedFunctions.some((f) => f.name.startsWith('__cashir_outline_'))).toBe(true);
-    expect(metrics(irOutlined.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+    // Symmetric single-require comparison branch factoring + identical-arm collapse
+    const branchFactorSrc = `
+      pragma cashscript ^0.14.0;
+      contract BranchFactor(int target) {
+        function check(int a, int b) {
+          if (a > 0) {
+            require(target == 5);
+          } else {
+            require(target == 15);
+          }
+          if (b < 5) {
+            require(a != 0);
+          } else {
+            require(a != 0);
+          }
+        }
+      }
+    `;
+    const bStock = compileString(branchFactorSrc);
+    const bIr = compileStringWithIR(branchFactorSrc);
+    expect(metrics(bIr.artifact.bytecode).bytes).toBeLessThan(metrics(bStock.bytecode).bytes);
+    // Identical-arm branch collapsed: only one OP_IF remains (for target == 5 vs 15)
+    expect(bIr.artifact.bytecode.match(/OP_IF/g)?.length ?? 0).toBe(1);
   });
 
   it('compiles all valid-contract-files fixtures without errors', () => {
@@ -1023,7 +1077,7 @@ describe('CashIR v2 optimising backend', () => {
 
     const splitCount = (asm: string): number => asm.split(/\s+/).filter((t) => t === 'OP_SPLIT').length;
     expect(splitCount(structIr.bytecode)).toBe(3);
-    expect(structIr.bytecode).toContain('OP_1 OP_SPLIT OP_8 OP_SPLIT OP_8 OP_SPLIT');
+    expect(structIr.bytecode).toMatch(/OP_1 OP_SPLIT\b.*OP_8 OP_SPLIT\b.*OP_8 OP_SPLIT\b/);
     expect(metrics(structIr.bytecode).bytes).toBeLessThan(metrics(structStock.bytecode).bytes - 15);
     expect(metrics(structIr.bytecode).bytes).toBe(metrics(manualIr.bytecode).bytes);
 
@@ -1324,27 +1378,31 @@ describe('CashIR v2 optimising backend', () => {
     const collisionSrc = `
       pragma cashscript ^0.14.0;
       contract OutlineNameCollision() {
-        function armA(int x) {
-          require(tx.inputs[0].tokenCategory == tx.outputs[0].tokenCategory);
-          require(tx.inputs[0].lockingBytecode == tx.outputs[0].lockingBytecode);
-          require(tx.inputs[0].value >= 1000);
-          require(tx.outputs[0].value >= 1000);
+        function armA(int idx, int x) {
+          require(tx.inputs[idx].tokenCategory == tx.outputs[idx].tokenCategory);
+          require(tx.inputs[idx].lockingBytecode == tx.outputs[idx].lockingBytecode);
+          require(tx.inputs[idx].nftCommitment == tx.outputs[idx].nftCommitment);
+          require(tx.inputs[idx].value >= 1000);
+          require(tx.outputs[idx].value >= 1000);
           require(x > 0);
-          require(tx.inputs[1].tokenCategory == tx.outputs[1].tokenCategory);
-          require(tx.inputs[1].lockingBytecode == tx.outputs[1].lockingBytecode);
-          require(tx.inputs[1].value >= 2000);
-          require(tx.outputs[1].value >= 2000);
+          require(tx.inputs[idx + 1].tokenCategory == tx.outputs[idx + 1].tokenCategory);
+          require(tx.inputs[idx + 1].lockingBytecode == tx.outputs[idx + 1].lockingBytecode);
+          require(tx.inputs[idx + 1].nftCommitment == tx.outputs[idx + 1].nftCommitment);
+          require(tx.inputs[idx + 1].value >= 2000);
+          require(tx.outputs[idx + 1].value >= 2000);
         }
-        function armB(int y) {
-          require(tx.inputs[0].tokenCategory == tx.outputs[0].tokenCategory);
-          require(tx.inputs[0].lockingBytecode == tx.outputs[0].lockingBytecode);
-          require(tx.inputs[0].value >= 1000);
-          require(tx.outputs[0].value >= 1000);
+        function armB(int idx, int y) {
+          require(tx.inputs[idx].tokenCategory == tx.outputs[idx].tokenCategory);
+          require(tx.inputs[idx].lockingBytecode == tx.outputs[idx].lockingBytecode);
+          require(tx.inputs[idx].nftCommitment == tx.outputs[idx].nftCommitment);
+          require(tx.inputs[idx].value >= 1000);
+          require(tx.outputs[idx].value >= 1000);
           require(y > 10);
-          require(tx.inputs[1].tokenCategory == tx.outputs[1].tokenCategory);
-          require(tx.inputs[1].lockingBytecode == tx.outputs[1].lockingBytecode);
-          require(tx.inputs[1].value >= 2000);
-          require(tx.outputs[1].value >= 2000);
+          require(tx.inputs[idx + 1].tokenCategory == tx.outputs[idx + 1].tokenCategory);
+          require(tx.inputs[idx + 1].lockingBytecode == tx.outputs[idx + 1].lockingBytecode);
+          require(tx.inputs[idx + 1].nftCommitment == tx.outputs[idx + 1].nftCommitment);
+          require(tx.inputs[idx + 1].value >= 2000);
+          require(tx.outputs[idx + 1].value >= 2000);
         }
       }
     `;
@@ -2623,5 +2681,623 @@ describe('Stock vs CashIR v2 differential BCH-2026 VM behavior', () => {
 
     expect(totalVectors).toBeGreaterThanOrEqual(40);
     expect(totalIrBytes).toBeLessThan(totalStockBytes);
+  });
+});
+
+describe('Loop micro-architecture optimizations', () => {
+  it('uses altstack-free while loop skeleton and folds negated condition into OP_NOTIF', () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+      contract WhileSkeleton() {
+        function spend(bytes tag, int expected) {
+          int i = tx.inputs.length;
+          while (tx.inputs[i - 1].tokenCategory != tag) {
+            i = i - 1;
+          }
+          require(i == expected);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    const ir = compileStringWithIR(source).artifact;
+
+    expect(ir.bytecode).not.toContain('OP_TOALTSTACK');
+    expect(ir.bytecode).not.toContain('OP_FROMALTSTACK');
+    expect(ir.bytecode).toContain('OP_NOTIF');
+    expect(asmToBytecode(ir.bytecode).length).toBeLessThan(asmToBytecode(stock.bytecode).length);
+
+    const txSpec: DifferentialTxSpec = {
+      inputValue: 10_000n,
+      inputToken: { category: new Uint8Array(32).fill(0x11), amount: 0n },
+      extraInputs: [{ valueSatoshis: 10_000n }, { valueSatoshis: 10_000n }],
+    };
+    const cat = new Uint8Array(32).fill(0x11);
+    expect(evalContractDetailed(stock.bytecode, [cat, encodeInt(1n)], [], undefined, txSpec).ok).toBe(true);
+    expect(evalContractDetailed(ir.bytecode, [cat, encodeInt(1n)], [], undefined, txSpec).ok).toBe(true);
+    expect(evalContractDetailed(ir.bytecode, [cat, encodeInt(2n)], [], undefined, txSpec).ok).toBe(false);
+  });
+
+  it('converts provably-entered while loops into do-while loops', () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+      contract GuaranteedWhile() {
+        function spend(int expected) {
+          int acc = 0;
+          int i = 0;
+          while (i < 4) {
+            acc = acc + i;
+            i = i + 1;
+          }
+          require(acc == expected);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    const ir = compileStringWithIR(source).artifact;
+
+    expect(ir.bytecode).not.toContain('OP_IF');
+    expect(ir.bytecode).not.toContain('OP_TOALTSTACK');
+    expect(asmToBytecode(ir.bytecode).length).toBeLessThan(asmToBytecode(stock.bytecode).length);
+
+    expect(evalContract(ir.bytecode, [encodeInt(6n)])).toBe(true);
+    expect(evalContract(ir.bytecode, [encodeInt(5n)])).toBe(false);
+  });
+
+  it('rotates pre-stepped do-while induction variables and preserves exit value', () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+      contract PreSteppedDoWhile() {
+        function spend(int expectedSum) {
+          int sum = 0;
+          int idx = tx.inputs.length;
+          do {
+            idx = idx - 1;
+            sum = sum + tx.inputs[idx].value;
+          } while (tx.inputs[idx - 1].value > 5000);
+          require(idx == 1);
+          require(sum == expectedSum);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    const ir = compileStringWithIR(source).artifact;
+
+    const loopMatch = ir.bytecode.match(/OP_BEGIN\s+([\s\S]*?)\s+OP_UNTIL/);
+    expect(loopMatch).not.toBeNull();
+    // Pre-step rotation fuses the top and bottom OP_1SUB into a single OP_1SUB per iteration
+    const loopSubCount = loopMatch![1].split(/\s+/).filter((t) => t === 'OP_1SUB').length;
+    expect(loopSubCount).toBe(1);
+
+    const txSpec: DifferentialTxSpec = {
+      inputValue: 1_000n,
+      extraInputs: [{ valueSatoshis: 10_000n }, { valueSatoshis: 20_000n }, { valueSatoshis: 30_000n }],
+    };
+    const stockRes = evalContractDetailed(stock.bytecode, [encodeInt(60_000n)], [], undefined, txSpec);
+    const irRes = evalContractDetailed(ir.bytecode, [encodeInt(60_000n)], [], undefined, txSpec);
+    expect(stockRes.ok).toBe(true);
+    expect(irRes.ok).toBe(true);
+    expect(irRes.opCost).toBeLessThan(stockRes.opCost);
+    expect(evalContractDetailed(ir.bytecode, [encodeInt(59_999n)], [], undefined, txSpec).ok).toBe(false);
+  });
+
+  it('searches loop-phi layouts with altstack accumulator and hoists independent loop-body requires', () => {
+    const source = `
+      pragma cashscript ^0.14.0;
+      contract LoopAccumulatorAndRequires(int divisor, int expectedVal) {
+        function spend(bytes tag, int expectedSum) {
+          int total = 0;
+          int idx = tx.inputs.length;
+          do {
+            idx = idx - 1;
+            bytes a, bytes b = tx.inputs[idx].lockingBytecode.split(1);
+            require(a.length == 1);
+            require(tx.inputs[idx].tokenCategory == tag);
+            require(b.length >= 0);
+            int share = tx.inputs[idx].value / divisor;
+            require(tx.inputs[idx].value >= expectedVal + share - expectedVal);
+            total = total + share;
+          } while (idx > 0);
+          require(total == expectedSum);
+        }
+      }
+    `;
+    const stock = compileString(source);
+    const ir = compileStringWithIR(source).artifact;
+
+    const ctorArgs = [encodeInt(2n), encodeInt(1000n)];
+    const txSpec: DifferentialTxSpec = {
+      inputValue: 10_000n,
+      extraInputs: [{ valueSatoshis: 20_000n }, { valueSatoshis: 30_000n }],
+    };
+    const stockRes = evalContractDetailed(
+      stock.bytecode,
+      [new Uint8Array(0), encodeInt(30_000n)],
+      ctorArgs,
+      undefined,
+      txSpec,
+    );
+    const irRes = evalContractDetailed(ir.bytecode, [new Uint8Array(0), encodeInt(30_000n)], ctorArgs, undefined, txSpec);
+    expect(stockRes.ok).toBe(true);
+    expect(irRes.ok).toBe(true);
+    expect(irRes.opCost).toBeLessThan(stockRes.opCost);
+    expect(evalContractDetailed(ir.bytecode, [new Uint8Array(0), encodeInt(29_999n)], ctorArgs, undefined, txSpec).ok).toBe(
+      false,
+    );
+  });
+});
+
+describe('CashIR stack allocation & split-chain scheduling passes', () => {
+  it('optimizes deep-stack split deferral, branch-join alignment, hot promotion, and altstack spilling across branches', () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract DeepStackAlloc(int k0, int k1, int k2, int k3) {
+        function spend(bytes packed, int x, int y, bool flag) {
+          bytes1 tag, bytes r1 = packed.split(1);
+          require(tag == 0x01);
+          bytes4 f1, bytes r2 = r1.split(4);
+          bytes4 f2, bytes f3 = r2.split(4);
+          int v1 = int(f1);
+          int v2 = int(f2);
+          int v3 = int(f3);
+          int acc = k0 + x;
+          int other = k1 + y;
+          if (flag) {
+            acc = acc + v1 + k0;
+            other = other + k2;
+          } else {
+            acc = acc + v2 + k0;
+            other = other + k3;
+          }
+          require(acc + k0 > v3);
+          require(other + k0 > 0);
+          require(k0 * 2 + acc > other);
+        }
+      }
+    `;
+
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src).artifact;
+    expect(asmToBytecode(ir.bytecode).length).toBeLessThan(asmToBytecode(stock.bytecode).length);
+
+    // Demand-driven split deferral checks `tag == 0x01` right after `OP_1 OP_SPLIT` before splitting `r1`
+    expect(ir.bytecode).toMatch(/OP_1 OP_SPLIT\b.*OP_EQUALVERIFY\b.*OP_4 OP_SPLIT\b/);
+
+    const packed = new Uint8Array(13);
+    packed[0] = 0x01;
+    packed[1] = 10; // f1 = 10
+    packed[5] = 20; // f2 = 20
+    packed[9] = 5; // f3 = 5
+    const ctorArgs = [encodeInt(10n), encodeInt(2n), encodeInt(3n), encodeInt(4n)];
+
+    for (const flag of [true, false]) {
+      const args = [packed, encodeInt(7n), encodeInt(8n), encodeInt(flag ? 1n : 0n)];
+      const stockRes = evalContractDetailed(stock.bytecode, args, ctorArgs);
+      const irRes = evalContractDetailed(ir.bytecode, args, ctorArgs);
+      expect(stockRes.ok).toBe(true);
+      expect(irRes.ok).toBe(true);
+      expect(irRes.opCost).toBeLessThanOrEqual(stockRes.opCost);
+    }
+
+    // Wrong tag fails identically on both backends
+    const badPacked = new Uint8Array(packed);
+    badPacked[0] = 0x02;
+    const badArgs = [badPacked, encodeInt(7n), encodeInt(8n), encodeInt(1n)];
+    expect(evalContractDetailed(stock.bytecode, badArgs, ctorArgs).ok).toBe(false);
+    expect(evalContractDetailed(ir.bytecode, badArgs, ctorArgs).ok).toBe(false);
+  });
+});
+
+describe('CashIR dominating facts, branch optimizations, lazy sinking & slice-cat passes', () => {
+  it('propagates dominating exact byte-constant equalities and folds known branch conditions', () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract DomConstAndPred() {
+        function spend(bytes payload, int x) {
+          bytes1 tag, bytes rest = payload.split(1);
+          require(tag == 0x01);
+          bool positive = x > 0;
+          require(positive);
+          int adjusted = x;
+          if (positive) {
+            adjusted = x + 1;
+          }
+          require(tag + rest == payload);
+          require(adjusted == x + 1);
+        }
+      }
+    `;
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src);
+    // Known-true branch should be folded away completely (no OP_IF)
+    expect(ir.artifact.bytecode).not.toContain('OP_IF');
+    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+
+    const validPayload = new Uint8Array([0x01, 0xaa, 0xbb]);
+    const badTagPayload = new Uint8Array([0x02, 0xaa, 0xbb]);
+    expect(evalContract(stock.bytecode, [validPayload, encodeInt(5n)])).toBe(true);
+    expect(evalContract(ir.artifact.bytecode, [validPayload, encodeInt(5n)])).toBe(true);
+    expect(evalContract(stock.bytecode, [badTagPayload, encodeInt(5n)])).toBe(false);
+    expect(evalContract(ir.artifact.bytecode, [badTagPayload, encodeInt(5n)])).toBe(false);
+    expect(evalContract(stock.bytecode, [validPayload, encodeInt(0n)])).toBe(false);
+    expect(evalContract(ir.artifact.bytecode, [validPayload, encodeInt(0n)])).toBe(false);
+  });
+
+  it('synthesizes branchless OP_MIN/OP_MAX/OP_ABS and conditional +1 without breaking edge cases', () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract BranchlessMath() {
+        function spend(int a, int b, bytes1 statusBytes) {
+          int capped = a;
+          if (a > b) {
+            capped = b;
+          }
+          int mag = a;
+          if (a < 0) {
+            mag = -a;
+          }
+          int st = int(statusBytes);
+          if (st < 2) {
+            st = st + 1;
+          }
+          require(capped <= b);
+          require(mag >= 0);
+          require(st >= 0);
+        }
+      }
+    `;
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src);
+    expect(ir.artifact.bytecode).toContain('OP_MIN');
+    expect(ir.artifact.bytecode).toContain('OP_ABS');
+    expect(ir.artifact.bytecode).not.toContain('OP_IF');
+    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+
+    for (const [a, b, s] of [
+      [10n, 5n, new Uint8Array([0x01])],
+      [-7n, 5n, new Uint8Array([0x02])],
+      [0n, 0n, new Uint8Array([0x00])],
+      [3n, 3n, new Uint8Array([0x05])],
+    ] as const) {
+      expect(evalContract(ir.artifact.bytecode, [encodeInt(a), encodeInt(b), s])).toBe(
+        evalContract(stock.bytecode, [encodeInt(a), encodeInt(b), s]),
+      );
+    }
+  });
+
+  it('factors common OP_CAT prefix out of empty branch phis and hoists shared branch requires', () => {
+    const src = `
+      pragma cashscript ^0.14.0;
+      contract BranchFactoring() {
+        function spend(bool flag, bytes4 a, bytes4 b, int n, bytes expected) {
+          bytes built = 0x;
+          if (flag) {
+            built = 0x01 + toPaddedBytes(n, 4) + a + 0x02;
+          } else {
+            built = 0x01 + toPaddedBytes(n, 4) + b;
+          }
+          if (flag) {
+            require(n > 0);
+            require(built == expected);
+          } else {
+            require(n > 0);
+            require(built == expected);
+          }
+        }
+      }
+    `;
+    const stock = compileString(src);
+    const ir = compileStringWithIR(src);
+    // `OP_4 OP_NUM2BIN` for the shared prefix should only be emitted once, and shared requires hoisted
+    expect([...ir.artifact.bytecode.matchAll(/OP_NUM2BIN/g)]).toHaveLength(1);
+    expect([...ir.artifact.bytecode.matchAll(/OP_GREATERTHAN/g)]).toHaveLength(1);
+    expect(metrics(ir.artifact.bytecode).bytes).toBeLessThan(metrics(stock.bytecode).bytes);
+
+    const a = new Uint8Array([1, 2, 3, 4]);
+    const b = new Uint8Array([5, 6, 7, 8]);
+    const expTrue = new Uint8Array([1, 7, 0, 0, 0, 1, 2, 3, 4, 2]);
+    const expFalse = new Uint8Array([1, 7, 0, 0, 0, 5, 6, 7, 8]);
+    for (const [flag, n, exp] of [
+      [true, 7n, expTrue],
+      [false, 7n, expFalse],
+      [true, 0n, expTrue],
+      [false, 0n, expFalse],
+    ] as const) {
+      expect(evalContract(ir.artifact.bytecode, [encodeBool(flag), a, b, encodeInt(n), exp])).toBe(
+        evalContract(stock.bytecode, [encodeBool(flag), a, b, encodeInt(n), exp]),
+      );
+    }
+  });
+
+  it('lazily sinks conditionally-total LockingBytecodeP2PKH into else arm and simplifies slice-cat rebuilds', () => {
+    const sinkSrc = `
+      pragma cashscript ^0.14.0;
+      contract LazyLockingBytecode() {
+        function spend(bytes hash) {
+          bytes lb = new LockingBytecodeP2PKH(unsafe_bytes20(hash));
+          if (hash.length == 32) {
+            lb = new LockingBytecodeP2SH32(unsafe_bytes32(hash));
+          }
+          require(lb.length == 25 || lb.length == 35);
+        }
+      }
+    `;
+    const sinkStock = compileString(sinkSrc);
+    const sinkIr = compileStringWithIR(sinkSrc);
+    expect(sinkIr.artifact.bytecode).toContain('OP_ELSE');
+    expect(metrics(sinkIr.artifact.bytecode).bytes).toBeLessThan(metrics(sinkStock.bytecode).bytes);
+
+    const h20 = new Uint8Array(20).fill(0x11);
+    const h32 = new Uint8Array(32).fill(0x22);
+    const h9996 = new Uint8Array(9996).fill(0x33); // P2PKH traps at 9996 + 5 > 10000 on else arm!
+    expect(evalContract(sinkIr.artifact.bytecode, [h20])).toBe(evalContract(sinkStock.bytecode, [h20]));
+    expect(evalContract(sinkIr.artifact.bytecode, [h32])).toBe(evalContract(sinkStock.bytecode, [h32]));
+    expect(evalContract(sinkIr.artifact.bytecode, [h9996])).toBe(false);
+    expect(evalContract(sinkStock.bytecode, [h9996])).toBe(false);
+
+    const sliceSrc = `
+      pragma cashscript ^0.14.0;
+      contract SliceCatEquiv(bytes10 initial) {
+        function spend(bytes10 next) {
+          bytes1 tag = initial.split(1)[0];
+          bytes1 unused head, bytes9 tail = next.split(1);
+          bytes4 mid, bytes5 end = tail.split(4);
+          require(tag + mid + end == next);
+          require(int(mid) > 0);
+        }
+      }
+    `;
+    const sliceStock = compileString(sliceSrc);
+    const sliceIr = compileStringWithIR(sliceSrc);
+    expect(sliceIr.artifact.bytecode).not.toContain('OP_CAT');
+    expect(metrics(sliceIr.artifact.bytecode).bytes).toBeLessThan(metrics(sliceStock.bytecode).bytes);
+
+    const init = new Uint8Array([0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const goodNext = new Uint8Array([0x01, 0x05, 0, 0, 0, 9, 8, 7, 6, 5]);
+    const badTagNext = new Uint8Array([0x02, 0x05, 0, 0, 0, 9, 8, 7, 6, 5]);
+    expect(evalContract(sliceIr.artifact.bytecode, [goodNext], [init])).toBe(true);
+    expect(evalContract(sliceIr.artifact.bytecode, [badTagNext], [init])).toBe(false);
+  });
+
+  it('preserves BCH-2026 soundness across rotated do..while sibling phis, 10KB loop boundaries, min/max traps, unused multi-returns, MINIMALIF, and dead-phi KeepAlives', () => {
+    // 1. Blocker #1: do..while pre-step rotation must rewrite sibling phi sharing oldNextVal (`i = i + 1; j = i;`)
+    const siblingPhiSrc = `
+      pragma cashscript ^0.14.0;
+      contract DoWhileSiblingPhi() {
+        function spend(int n, int expectedJ) {
+          int i = 0;
+          int j = 0;
+          do {
+            i = i + 1;
+            j = i;
+          } while (i + 1 < n);
+          require(j == expectedJ);
+        }
+      }
+    `;
+    const sibStock = compileString(siblingPhiSrc);
+    const sibIr = compileStringWithIR(siblingPhiSrc).artifact;
+    expect(evalContract(sibStock.bytecode, [encodeInt(2n), encodeInt(1n)])).toBe(true);
+    expect(evalContract(sibIr.bytecode, [encodeInt(2n), encodeInt(1n)])).toBe(true);
+    expect(evalContract(sibStock.bytecode, [encodeInt(2n), encodeInt(2n)])).toBe(false);
+    expect(evalContract(sibIr.bytecode, [encodeInt(2n), encodeInt(2n)])).toBe(false);
+    expect(evalContract(sibStock.bytecode, [encodeInt(4n), encodeInt(3n)])).toBe(true);
+    expect(evalContract(sibIr.bytecode, [encodeInt(4n), encodeInt(3n)])).toBe(true);
+    expect(evalContract(sibStock.bytecode, [encodeInt(4n), encodeInt(4n)])).toBe(false);
+    expect(evalContract(sibIr.bytecode, [encodeInt(4n), encodeInt(4n)])).toBe(false);
+
+    // 2. Blocker #2: absorbWhileInitOffset must NOT assume 0-trip while loops ran or ignore 10,000-byte int boundaries
+    //    Construct exact 10,000-byte ints in-script from a 4,999-byte half so unlockingBytecode stays well under 10KB!
+    const fill4999 = new Uint8Array(4_999).fill(0xff);
+
+    const zeroTripWhileSrc = `
+      pragma cashscript ^0.14.0;
+      contract ZeroTripWhileOffset() {
+        function spend(bytes1 first, bytes mid, bytes1 last) {
+          int k = 0;
+          do {
+            k = k + 1;
+          } while (k + 1 < 2);
+          int x = int(first + mid + mid + last);
+          while (x < 0) {
+            x = x - 1;
+          }
+          int y = x + 1;
+          while (y < 0) {
+            y = y - 1;
+          }
+          require(k == 1);
+        }
+      }
+    `;
+    const ztwStock = compileString(zeroTripWhileSrc);
+    const ztwIr = compileStringWithIR(zeroTripWhileSrc).artifact;
+    // MAX_10000_BYTE_INT (0xff + 9998*0xff + 0x7f) skips first while (0 trips), then `x + 1` MUST overflow and trap!
+    expect(evalContract(ztwStock.bytecode, [Uint8Array.of(0xff), fill4999, Uint8Array.of(0x7f)])).toBe(false);
+    expect(evalContract(ztwIr.bytecode, [Uint8Array.of(0xff), fill4999, Uint8Array.of(0x7f)])).toBe(false);
+    // MAX_10000_BYTE_INT - 1 (0xfe + 9998*0xff + 0x7f) does NOT overflow `x + 1` and MUST succeed!
+    expect(evalContract(ztwStock.bytecode, [Uint8Array.of(0xfe), fill4999, Uint8Array.of(0x7f)])).toBe(true);
+    expect(evalContract(ztwIr.bytecode, [Uint8Array.of(0xfe), fill4999, Uint8Array.of(0x7f)])).toBe(true);
+
+    const doWhileBoundSrc = `
+      pragma cashscript ^0.14.0;
+      contract DoWhileBoundaryOffset() {
+        function spend(bytes1 first, bytes mid, bytes1 last) {
+          int k = 0;
+          do {
+            k = k + 1;
+          } while (k + 1 < 2);
+          int x = int(first + mid + mid + last);
+          do {
+            x = x - 1;
+          } while (x > 0);
+          int y = x + 1;
+          while (y == 0) {
+            y = y - 1;
+          }
+          require(k == 1);
+        }
+      }
+    `;
+    const dwbStock = compileString(doWhileBoundSrc);
+    const dwbIr = compileStringWithIR(doWhileBoundSrc).artifact;
+    // MIN_10000_BYTE_INT + 1 (0xfe + 9998*0xff + 0xff): x - 1 = MIN, then y = x + 1 = MIN + 1 -> succeeds!
+    expect(evalContract(dwbStock.bytecode, [Uint8Array.of(0xfe), fill4999, Uint8Array.of(0xff)])).toBe(true);
+    expect(evalContract(dwbIr.bytecode, [Uint8Array.of(0xfe), fill4999, Uint8Array.of(0xff)])).toBe(true);
+    // MIN_10000_BYTE_INT (0xff + 9998*0xff + 0xff): x - 1 overflows -> traps!
+    expect(evalContract(dwbStock.bytecode, [Uint8Array.of(0xff), fill4999, Uint8Array.of(0xff)])).toBe(false);
+    expect(evalContract(dwbIr.bytecode, [Uint8Array.of(0xff), fill4999, Uint8Array.of(0xff)])).toBe(false);
+
+    // 3. Blocker #3: dominatingFacts min/max folding must NEVER drop an unevaluated trapping operand
+    const minOutOfBoundsSrc = `
+      pragma cashscript ^0.14.0;
+      contract MinIntrospectTrap() {
+        function spend(int idx) {
+          require(min(0, tx.outputs[idx].lockingBytecode.length) == 0);
+        }
+      }
+    `;
+    const mobStock = compileString(minOutOfBoundsSrc);
+    const mobIr = compileStringWithIR(minOutOfBoundsSrc).artifact;
+    expect(evalContract(mobStock.bytecode, [encodeInt(99n)])).toBe(false);
+    expect(evalContract(mobIr.bytecode, [encodeInt(99n)])).toBe(false);
+    expect(evalContract(mobStock.bytecode, [encodeInt(0n)])).toBe(true);
+    expect(evalContract(mobIr.bytecode, [encodeInt(0n)])).toBe(true);
+
+    const minAbsDivZeroSrc = `
+      pragma cashscript ^0.14.0;
+      contract MinAbsDivZeroTrap() {
+        function spend(int d) {
+          require(min(-1, abs(10 / d)) == -1);
+        }
+      }
+    `;
+    const madStock = compileString(minAbsDivZeroSrc);
+    const madIr = compileStringWithIR(minAbsDivZeroSrc).artifact;
+    expect(evalContract(madStock.bytecode, [encodeInt(0n)])).toBe(false);
+    expect(evalContract(madIr.bytecode, [encodeInt(0n)])).toBe(false);
+    expect(evalContract(madStock.bytecode, [encodeInt(2n)])).toBe(true);
+    expect(evalContract(madIr.bytecode, [encodeInt(2n)])).toBe(true);
+
+    // 4. Blocker #4: multi-return global function inlining must NOT drop a trapping caller arg for an unused return slot
+    const multiRetUnusedSrc = `
+      pragma cashscript ^0.14.0;
+      function pair(int a, int b) returns (int, int) {
+        return a, b;
+      }
+      contract MultiRetUnusedTrap() {
+        function spend(int x, int d) {
+          int r0, int unused r1 = pair(x, 10 / d);
+          require(r0 == 1);
+        }
+      }
+    `;
+    const mruStock = compileString(multiRetUnusedSrc);
+    const mruIr = compileStringWithIR(multiRetUnusedSrc).artifact;
+    expect(evalContract(mruStock.bytecode, [encodeInt(1n), encodeInt(0n)])).toBe(false);
+    expect(evalContract(mruIr.bytecode, [encodeInt(1n), encodeInt(0n)])).toBe(false);
+    expect(evalContract(mruStock.bytecode, [encodeInt(1n), encodeInt(2n)])).toBe(true);
+    expect(evalContract(mruIr.bytecode, [encodeInt(1n), encodeInt(2n)])).toBe(true);
+
+    // 5. Blocker #5: identical-arm branch collapse preserves OP_IF for non-producesBool01 bool Params
+    //    and preserves OP_0NOTEQUAL minimal-encoding traps for function bool Params
+    const minimalIfSrc = `
+      pragma cashscript ^0.14.0;
+      contract MinimalIfPreserved(bool c) {
+        function spend(int x) {
+          if (c) {
+            require(x == 1);
+          } else {
+            require(x == 1);
+          }
+        }
+      }
+    `;
+    const mifStock = compileString(minimalIfSrc);
+    const mifIr = compileStringWithIR(minimalIfSrc).artifact;
+    expect(mifIr.bytecode).toContain('OP_IF');
+    for (const cVal of [Uint8Array.of(0x02), encodeBool(true), encodeBool(false)]) {
+      expect(evalContract(mifIr.bytecode, [encodeInt(1n)], [cVal])).toBe(
+        evalContract(mifStock.bytecode, [encodeInt(1n)], [cVal]),
+      );
+      expect(evalContract(mifIr.bytecode, [encodeInt(2n)], [cVal])).toBe(false);
+    }
+
+    const fnBoolParamSrc = `
+      pragma cashscript ^0.14.0;
+      contract FnBoolParamMinimal() {
+        function spend(bool c, int x) {
+          if (c) {
+            require(x == 1);
+          } else {
+            require(x == 1);
+          }
+        }
+      }
+    `;
+    const fbpStock = compileString(fnBoolParamSrc);
+    const fbpIr = compileStringWithIR(fnBoolParamSrc).artifact;
+    // Non-minimal VM numbers (`0x00`, `0x0100`) MUST trap on OP_0NOTEQUAL in both Stock and CashIR
+    expect(evalContract(fbpStock.bytecode, [Uint8Array.of(0x00), encodeInt(1n)])).toBe(false);
+    expect(evalContract(fbpIr.bytecode, [Uint8Array.of(0x00), encodeInt(1n)])).toBe(false);
+    expect(evalContract(fbpStock.bytecode, [Uint8Array.of(0x01, 0x00), encodeInt(1n)])).toBe(false);
+    expect(evalContract(fbpIr.bytecode, [Uint8Array.of(0x01, 0x00), encodeInt(1n)])).toBe(false);
+    expect(evalContract(fbpStock.bytecode, [encodeBool(true), encodeInt(1n)])).toBe(true);
+    expect(evalContract(fbpIr.bytecode, [encodeBool(true), encodeInt(1n)])).toBe(true);
+
+    // 6. Blocker #6: lazyBranchSinking must NOT delete KeepAlive(x) based on a branch phi whose only use is a deleted KeepAlive
+    //    Use a 3,000-byte param (`a = half + half` = 6,000B, `x = a + a` = 12,000B > 10,000B) so unlockingBytecode < 10KB!
+    const deadPhiKeepAliveSrc = `
+      pragma cashscript ^0.14.0;
+      contract DeadPhiKeepAliveTrap() {
+        function spend(bytes half, bool c) {
+          bytes a = half + half;
+          bytes x = a + a;
+          bytes y = 0x;
+          if (c) {
+            y = x;
+          } else {
+            y = x;
+          }
+          bool unused u = (tx.inputs[0].lockingBytecode == y);
+          require(true);
+        }
+      }
+    `;
+    const dpkStock = compileString(deadPhiKeepAliveSrc);
+    const dpkIr = compileStringWithIR(deadPhiKeepAliveSrc).artifact;
+    const b3000 = new Uint8Array(3_000).fill(0x41);
+    const b2500 = new Uint8Array(2_500).fill(0x41); // 4 * 2500 = 10,000B -> exact max valid!
+    expect(evalContract(dpkStock.bytecode, [b3000, encodeBool(true)])).toBe(false);
+    expect(evalContract(dpkIr.bytecode, [b3000, encodeBool(true)])).toBe(false);
+    expect(evalContract(dpkStock.bytecode, [b3000, encodeBool(false)])).toBe(false);
+    expect(evalContract(dpkIr.bytecode, [b3000, encodeBool(false)])).toBe(false);
+    expect(evalContract(dpkStock.bytecode, [b2500, encodeBool(true)])).toBe(true);
+    expect(evalContract(dpkIr.bytecode, [b2500, encodeBool(true)])).toBe(true);
+
+    // Also test non-OP_CAT trap (division by zero) through a dead branch phi + deleted total KeepAlive
+    const deadPhiDivSrc = `
+      pragma cashscript ^0.14.0;
+      contract DeadPhiDivTrap() {
+        function spend(int d, bool c) {
+          int x = 10 / d;
+          int y = 0;
+          if (c) {
+            y = x;
+          } else {
+            y = x;
+          }
+          bool unused u = (tx.inputs[0].value == y);
+          require(true);
+        }
+      }
+    `;
+    const dpdStock = compileString(deadPhiDivSrc);
+    const dpdIr = compileStringWithIR(deadPhiDivSrc).artifact;
+    expect(evalContract(dpdStock.bytecode, [encodeInt(0n), encodeBool(true)])).toBe(false);
+    expect(evalContract(dpdIr.bytecode, [encodeInt(0n), encodeBool(true)])).toBe(false);
+    expect(evalContract(dpdStock.bytecode, [encodeInt(0n), encodeBool(false)])).toBe(false);
+    expect(evalContract(dpdIr.bytecode, [encodeInt(0n), encodeBool(false)])).toBe(false);
+    expect(evalContract(dpdStock.bytecode, [encodeInt(2n), encodeBool(true)])).toBe(true);
+    expect(evalContract(dpdIr.bytecode, [encodeInt(2n), encodeBool(true)])).toBe(true);
   });
 });

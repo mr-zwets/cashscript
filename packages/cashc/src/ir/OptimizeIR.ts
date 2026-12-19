@@ -3,6 +3,15 @@ import { BytesType, decodeIntFromFixedBytes, encodeInt, PrimitiveType, TupleType
 import { Class, GlobalFunction } from '../ast/Globals.js';
 import { BinaryOperator, NullaryOperator, UnaryOperator } from '../ast/Operator.js';
 import { compileCast } from '../generation/utils.js';
+import { optimizeBranches } from './passes/branchOptimizations.js';
+import { propagateDominatingFacts } from './passes/dominatingFacts.js';
+import { factorBranches } from './passes/FactorBranches.js';
+import { factorDispatchArms } from './passes/FactorDispatchArms.js';
+import { inlineGlobalFunctions } from './passes/InlineGlobalFunctions.js';
+import { runLazyBranchSinking } from './passes/lazyBranchSinking.js';
+import { scheduleLoopBodyRequires } from './passes/LoopBodySchedule.js';
+import { runLoopTransforms } from './passes/LoopTransform.js';
+import { simplifySliceCats } from './passes/sliceCatSimplify.js';
 import {
   computeUseCounts,
   constByteSize,
@@ -52,6 +61,7 @@ export function optimizeIRContract(contract: IRContract, options: OptimizeIROpti
   };
 
   if (result.globalFunctions.length > 0) {
+    inlineGlobalFunctions(result, rewriteFunctionValues, optimizeIRFunction);
     const paramBounds = computeGlobalParamMaxIntBytes(result);
     if (paramBounds.size > 0) {
       for (let i = 0; i < result.globalFunctions.length; i += 1) {
@@ -62,6 +72,11 @@ export function optimizeIRContract(contract: IRContract, options: OptimizeIROpti
         }
       }
     }
+  }
+
+  // Zero-cost cross-arm prefix hoisting & dispatch-tree factoring (no OP_DEFINE/OP_INVOKE overhead!)
+  if (result.functions.length >= 2) {
+    factorDispatchArms(result, optimizeIRFunction);
   }
 
   // Automatic cross-arm OP_DEFINE outlining (opt-in because OP_DEFINE + OP_INVOKE adds runtime opCost)
@@ -94,13 +109,32 @@ export function optimizeIRFunction(fn: IRFunction, paramMaxIntBytes?: Map<ValueI
   // Pass 3.5: Dominated fact-based simplifications (non-zero signed intN round-trip elision,
   // dominated exact-length OP_SIZE folding, dominated signed intN equality collapse)
   simplifyWithDominatingFacts(fn);
+  propagateDominatingFacts(fn);
+  simplifySliceCats(fn);
   foldConstantsAndSimplifications(fn, paramMaxIntBytes);
   factorBooleanChains(fn);
   splitConjunctionRequires(fn);
   runPureCSE(fn);
 
+  // Pass 3.75: Intra-function branch factoring (identical-arm collapse, prefix/suffix factoring,
+  // symmetric single-require comparison factoring)
+  if (factorBranches(fn, rewriteFunctionValues)) {
+    runPureCSE(fn);
+  }
+
   // Pass 4: Dead-phi, dead-code & redundant KeepAlive elimination
   eliminateDeadCode(fn);
+
+  // Pass 4.5: Structured branch optimizations (after DCE strips dead phis/KeepAlives)
+  // and loop transforms (provable while->doWhile, doWhile pre-step IV rotation)
+  const branchOptChanged = optimizeBranches(fn);
+  const branchFactoredAfterOpt = branchOptChanged && factorBranches(fn, rewriteFunctionValues);
+  const loopTransformed = runLoopTransforms(fn);
+  if (branchOptChanged || branchFactoredAfterOpt || loopTransformed) {
+    foldConstantsAndSimplifications(fn, paramMaxIntBytes);
+    runPureCSE(fn);
+    eliminateDeadCode(fn);
+  }
 
   // Pass 5: Loop-Invariant Code Motion (LICM)
   runLICM(fn);
@@ -108,8 +142,16 @@ export function optimizeIRFunction(fn: IRFunction, paramMaxIntBytes?: Map<ValueI
   // Pass 5.5: Re-run dead-code & KeepAlive cleanup now that loop.hoisted is populated
   eliminateDeadCode(fn);
 
+  // Pass 5.75: Lazy branch sinking & enhanced KeepAlive cleanup
+  runLazyBranchSinking(fn);
+
   // Pass 6: Profitability analysis for materializing shared subexpressions
   computeMaterializedHints(fn);
+
+  // Pass 6.5: Loop-body live-range-aware Require scheduling (header-only checks before split chains)
+  if (scheduleLoopBodyRequires(fn)) {
+    computeMaterializedHints(fn);
+  }
 
   return fn;
 }

@@ -31,6 +31,7 @@ import {
   SourceTagEntry,
   SourceTagKind,
   StackItem,
+  Type,
 } from '@cashscript/utils';
 import { Class, GlobalFunction } from '../ast/Globals.js';
 import { compileBinaryOp, compileCast, compileNullaryOp, compileTimeOp, compileUnaryOp } from '../generation/utils.js';
@@ -45,6 +46,7 @@ import {
   IRBlock,
   IRBranchStmt,
   IRContract,
+  IRDispatchNode,
   IRFunction,
   IRLockingBytecodeNode,
   IRLoopStmt,
@@ -59,6 +61,20 @@ import {
   replaceNodeOperands,
   ValueId,
 } from './CashIR.js';
+
+import { shouldParkTopOnAltStack } from './passes/AltStackSpiller.js';
+import { orderPreMatByBeladyHotness } from './passes/BeladyOrderer.js';
+import { selectPreStmtDeadMask } from './passes/DeadSlotCleaner.js';
+import {
+  generateLoopLayoutCandidates,
+  isBetterLoopScore,
+  LoopLayoutCandidate,
+  LoopLayoutScore,
+  scoreLoopScript,
+} from './passes/LoopLayoutSearch.js';
+import { selectEagerSplitChainTarget } from './passes/SplitChainPlanner.js';
+import { chooseOptimalBranchJoinOrder, planSmallPrefixPermutation } from './passes/StackPermuter.js';
+import { selectHotStackPromotion } from './passes/StackRegisterAllocator.js';
 
 const ANON = -1;
 const PHI_SLOT_BASE = -100_000;
@@ -185,16 +201,41 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
     sched.schedule();
     appendScheduler(sched);
   } else {
-    // Drop contract parameters unused across ALL functions once upfront
+    // Drop contract parameters unused across ALL functions and hoisted prefixes once upfront
     const usedContractIndices = new Set<number>();
-    for (const fn of contract.functions) {
+    const armUsedContractIndices: Array<Set<number>> = contract.functions.map((fn) => {
       const usedInFn = collectAllReferencedIds(fn);
+      const set = new Set<number>();
       fn.contractParams.forEach((id, idx) => {
-        if (usedInFn.has(id)) usedContractIndices.add(idx);
+        if (usedInFn.has(id)) {
+          usedContractIndices.add(idx);
+          set.add(idx);
+        }
       });
+      return set;
+    });
+
+    const collectDispatchUsedContractIndices = (node: IRDispatchNode | undefined, usedOut: Set<number>): void => {
+      if (!node) return;
+      if (node.kind === 'leaf') {
+        for (const cIdx of armUsedContractIndices[node.armIndex]) usedOut.add(cIdx);
+        return;
+      }
+      if (node.prefixContractIndices) {
+        for (const cIdx of node.prefixContractIndices) usedOut.add(cIdx);
+      }
+      for (const cIdx of armUsedContractIndices[node.testArmIndex]) usedOut.add(cIdx);
+      collectDispatchUsedContractIndices(node.elseNode, usedOut);
+    };
+
+    const countDispatchArms = (node: IRDispatchNode): number =>
+      node.kind === 'leaf' ? 1 : 1 + countDispatchArms(node.elseNode);
+
+    if (contract.dispatchPlan) {
+      collectDispatchUsedContractIndices(contract.dispatchPlan, usedContractIndices);
     }
 
-    const survivingContractIndices: number[] = [];
+    let survivingContractIndices: number[] = [];
     let currentDepth = 0;
     for (let idx = 0; idx < contract.contractParams.length; idx += 1) {
       if (!usedContractIndices.has(idx)) {
@@ -206,50 +247,183 @@ export function scheduleIRContract(contract: IRContract, options: ScheduleOption
       }
     }
 
-    // Roll selector to top ONCE before dispatch so every arm checks index 0
-    const selectorLoc = contract.functions[0]?.location ?? contract.location ?? DEFAULT_LOC;
-    emitRoll(out, outLocs, survivingContractIndices.length, selectorLoc);
-
-    for (let i = 0; i < contract.functions.length; i += 1) {
-      const fn = contract.functions[i];
-      const isLast = i === contract.functions.length - 1;
-      const fnStartLoc = fn.location ?? contract.location ?? DEFAULT_LOC;
-      const fnEndLoc = fn.endLocation ?? fnStartLoc;
-
-      if (isLast) {
-        pushOut(encodeInt(BigInt(i)), fnStartLoc);
-        pushOut(Op.OP_NUMEQUALVERIFY, fnStartLoc);
-      } else {
-        pushOut(Op.OP_DUP, fnStartLoc);
-        pushOut(encodeInt(BigInt(i)), fnStartLoc);
-        pushOut(Op.OP_NUMEQUAL, fnStartLoc);
-        pushOut(Op.OP_IF, fnStartLoc);
+    const runDispatchPrefix = (
+      prefixFn: IRFunction,
+      prefixContractIndices: number[],
+      survC: number[],
+      hasSelectorOnTop: boolean,
+      neededAfter: Set<number>,
+    ): number[] => {
+      if (prefixContractIndices.length === 0) {
+        const sched = new FunctionScheduler(prefixFn, [], compiledGlobals, ipOffset + out.length);
+        sched.schedulePrefix([]);
+        appendScheduler(sched);
+        return survC;
       }
 
+      const prefixUsedSet = new Set<number>(prefixContractIndices);
+      let maxPos = -1;
+      for (let pos = 0; pos < survC.length; pos += 1) {
+        if (prefixUsedSet.has(survC[pos])) maxPos = pos;
+      }
+      if (maxPos === -1) {
+        const sched = new FunctionScheduler(prefixFn, [], compiledGlobals, ipOffset + out.length);
+        sched.schedulePrefix([]);
+        appendScheduler(sched);
+        return survC;
+      }
+
+      const cloneValues = new Map<ValueId, IRNode>(prefixFn.values);
+      let nextSynthId = prefixFn.nextValueId;
+      const allocPassthrough = (name: string, type: Type = new BytesType()): ValueId => {
+        const id = nextSynthId++;
+        cloneValues.set(id, {
+          id,
+          kind: 'Param',
+          type,
+          paramName: name,
+          paramRole: 'contract',
+          entryIndex: 0,
+          name,
+        });
+        return id;
+      };
+
+      const entryStack: ValueId[] = [];
+      const targetExit: ValueId[] = [];
+      let selToken: ValueId | undefined;
+      if (hasSelectorOnTop) {
+        selToken = allocPassthrough('(selector)', PrimitiveType.INT);
+        entryStack.push(selToken);
+        targetExit.push(selToken);
+      }
+
+      const nextSurvC: number[] = [];
+      for (let pos = 0; pos <= maxPos; pos += 1) {
+        const cIdx = survC[pos];
+        const idxInPrefix = prefixContractIndices.indexOf(cIdx);
+        const slotId =
+          idxInPrefix !== -1
+            ? prefixFn.contractParams[idxInPrefix]
+            : allocPassthrough(contract.contractParams[cIdx]?.name ?? `c${cIdx}`);
+        entryStack.push(slotId);
+        if (neededAfter.has(cIdx)) {
+          targetExit.push(slotId);
+          nextSurvC.push(cIdx);
+        }
+      }
+      for (let pos = maxPos + 1; pos < survC.length; pos += 1) {
+        nextSurvC.push(survC[pos]);
+      }
+
+      const cloneFn: IRFunction = {
+        ...prefixFn,
+        entryStack,
+        values: cloneValues,
+        nextValueId: nextSynthId,
+      };
+      const sched = new FunctionScheduler(cloneFn, entryStack, compiledGlobals, ipOffset + out.length);
+      sched.schedulePrefix(targetExit);
+      appendScheduler(sched);
+      return nextSurvC;
+    };
+
+    const buildDefaultDispatchPlan = (idx: number): IRDispatchNode => {
+      if (idx === contract.functions.length - 1) return { kind: 'leaf', armIndex: idx };
+      return {
+        kind: 'group',
+        testArmIndex: idx,
+        elseNode: buildDefaultDispatchPlan(idx + 1),
+      };
+    };
+
+    const dispatchRoot = contract.dispatchPlan ?? buildDefaultDispatchPlan(0);
+    const selectorLoc = contract.functions[0]?.location ?? contract.location ?? DEFAULT_LOC;
+    const contractEndLoc = contract.endLocation ?? contract.location ?? DEFAULT_LOC;
+
+    // Execute root-level hoisted prefix BEFORE rolling selector to top so contract params sit at depth 0
+    if (dispatchRoot.kind === 'group' && dispatchRoot.prefixFn) {
+      const neededAfterRoot = new Set<number>();
+      for (const cIdx of armUsedContractIndices[dispatchRoot.testArmIndex]) neededAfterRoot.add(cIdx);
+      collectDispatchUsedContractIndices(dispatchRoot.elseNode, neededAfterRoot);
+      survivingContractIndices = runDispatchPrefix(
+        dispatchRoot.prefixFn,
+        dispatchRoot.prefixContractIndices ?? [],
+        survivingContractIndices,
+        false,
+        neededAfterRoot,
+      );
+    }
+
+    // Roll selector to top ONCE before dispatch so every arm checks index 0
+    emitRoll(out, outLocs, survivingContractIndices.length, selectorLoc);
+
+    const scheduleArmLeaf = (armIndex: number, isLast: boolean, survC: number[]): void => {
+      const fn = contract.functions[armIndex];
+      const fnStartLoc = fn.location ?? contract.location ?? DEFAULT_LOC;
       const armEntryStack: ValueId[] = [];
       if (!isLast && fn.selectorParam !== undefined) {
         armEntryStack.push(fn.selectorParam);
       }
-      for (const cIdx of survivingContractIndices) {
+      for (const cIdx of survC) {
         armEntryStack.push(fn.contractParams[cIdx]);
       }
       for (const fId of fn.functionParams) {
         armEntryStack.push(fId);
       }
-
+      if (isLast) {
+        pushOut(encodeInt(BigInt(armIndex)), fnStartLoc);
+        pushOut(Op.OP_NUMEQUALVERIFY, fnStartLoc);
+      }
       const sched = new FunctionScheduler(fn, armEntryStack, compiledGlobals, ipOffset + out.length);
       sched.schedule();
       appendScheduler(sched);
+    };
 
-      if (!isLast) {
-        pushOut(Op.OP_ELSE, fnEndLoc);
+    const scheduleDispatchNode = (node: IRDispatchNode, isRoot: boolean, survC: number[]): void => {
+      if (node.kind === 'leaf') {
+        scheduleArmLeaf(node.armIndex, true, survC);
+        return;
       }
-    }
 
-    const contractEndLoc = contract.endLocation ?? contract.location ?? DEFAULT_LOC;
-    for (let i = 0; i < contract.functions.length - 1; i += 1) {
+      let curSurv = survC;
+      if (!isRoot) {
+        const neededInSubtree = new Set<number>();
+        collectDispatchUsedContractIndices(node, neededInSubtree);
+        const remainingArms = countDispatchArms(node);
+        // Drop dead depth-1 contract params once via OP_NIP when >= 3 arms remain
+        if (remainingArms >= 3) {
+          while (curSurv.length > 0 && !neededInSubtree.has(curSurv[0])) {
+            const paramLoc = contract.contractParams[curSurv[0]]?.location ?? contract.location ?? DEFAULT_LOC;
+            pushOut(Op.OP_NIP, paramLoc);
+            curSurv = curSurv.slice(1);
+          }
+        }
+        if (node.prefixFn) {
+          const neededAfterPrefix = new Set<number>();
+          for (const cIdx of armUsedContractIndices[node.testArmIndex]) neededAfterPrefix.add(cIdx);
+          collectDispatchUsedContractIndices(node.elseNode, neededAfterPrefix);
+          curSurv = runDispatchPrefix(node.prefixFn, node.prefixContractIndices ?? [], curSurv, true, neededAfterPrefix);
+        }
+      }
+
+      const fn = contract.functions[node.testArmIndex];
+      const fnStartLoc = fn.location ?? contract.location ?? DEFAULT_LOC;
+      const fnEndLoc = fn.endLocation ?? fnStartLoc;
+
+      pushOut(Op.OP_DUP, fnStartLoc);
+      pushOut(encodeInt(BigInt(node.testArmIndex)), fnStartLoc);
+      pushOut(Op.OP_NUMEQUAL, fnStartLoc);
+      pushOut(Op.OP_IF, fnStartLoc);
+
+      scheduleArmLeaf(node.testArmIndex, false, curSurv);
+
+      pushOut(Op.OP_ELSE, fnEndLoc);
+      scheduleDispatchNode(node.elseNode, false, curSurv);
       pushOut(Op.OP_ENDIF, contractEndLoc);
-    }
+    };
+
+    scheduleDispatchNode(dispatchRoot, true, survivingContractIndices);
   }
 
   mergeInlinedDebugInfo(outInlineRanges, outRequires, outLogs, outSourceTags, outProofObligations, ipOffset);
@@ -349,6 +523,12 @@ function compileGlobalFunctions(contract: IRContract, options: ScheduleOptions):
 
   for (const fn of contract.globalFunctions) scanCalls(fn);
   for (const fn of contract.functions) scanCalls(fn);
+  const scanDispatchPlan = (node: IRDispatchNode | undefined): void => {
+    if (!node || node.kind === 'leaf') return;
+    if (node.prefixFn) scanCalls(node.prefixFn);
+    scanDispatchPlan(node.elseNode);
+  };
+  scanDispatchPlan(contract.dispatchPlan);
 
   // Pre-assign IDs to recursive functions first (matches stock cashc ordering)
   let nextFnId = 0;
@@ -504,6 +684,7 @@ class FunctionScheduler {
   private readonly splitChain = new Map<ValueId, ValueId>();
   private readonly pendingSizeChecks = new Map<ValueId, number>();
   private controlFlowDepth = 0;
+  private inSpeculativeLoopSearch = false;
 
   constructor(
     private readonly fn: IRFunction,
@@ -596,6 +777,23 @@ class FunctionScheduler {
           this.splitChain.set(node.input, splitId);
         }
       }
+    }
+  }
+
+  schedulePrefix(targetExitValues: ValueId[]): void {
+    const liveOut = new Set<ValueId>(targetExitValues);
+    this.scheduleBlock(this.fn.body, liveOut, false);
+    this.restoreAltToBase();
+    this.normalizeToValueList(targetExitValues, targetExitValues);
+    if (this.altStack.length !== 0) {
+      throw new Error(
+        `CashIR internal error: altstack not empty at dispatch prefix '${this.fn.name}' exit (${this.altStack.length})`,
+      );
+    }
+    if (this.mainStack.length !== targetExitValues.length) {
+      throw new Error(
+        `CashIR internal error: dispatch prefix '${this.fn.name}' expected exit stack depth ${targetExitValues.length}, got ${this.mainStack.length}`,
+      );
     }
   }
 
@@ -765,6 +963,8 @@ class FunctionScheduler {
       return refs;
     };
 
+    let currentPlanStmtIdx = 0;
+
     const addPreMatDeps = (
       id: ValueId,
       target: ValueId[],
@@ -801,28 +1001,29 @@ class FunctionScheduler {
           if (siblingNeeded && sibling !== undefined) {
             avail.add(sibling);
           }
-          // Split-chain affinity: if part1 (TOS!) immediately feeds another Split needed unconditionally in this block,
-          // schedule that downstream Split immediately while part1 is at depth 0!
+          // Demand-driven split-chain affinity: decide whether to eagerly chain a downstream Split
+          // while part1 is at depth 0, or defer it to keep the stack shallower until needed.
           const part1Id = pair?.part1;
           if (part1Id !== undefined && avail.has(part1Id)) {
             const chainSplitId = this.splitChain.get(part1Id);
             if (chainSplitId !== undefined) {
               const chainParts = this.splitParts.get(chainSplitId);
-              const c0 = chainParts?.part0;
-              const c1 = chainParts?.part1;
-              const c0Needed =
-                c0 !== undefined && !avail.has(c0) && ((stmtExprCounts.get(c0) ?? 0) > 0 || futureUncondRefs.has(c0));
-              const c1Needed =
-                c1 !== undefined && !avail.has(c1) && ((stmtExprCounts.get(c1) ?? 0) > 0 || futureUncondRefs.has(c1));
-              const chainSplitNode = this.values.get(chainSplitId);
-              const idxConst = chainSplitNode?.kind === 'Split' && this.values.get(chainSplitNode.index)?.kind === 'Const';
-              const exclusiveChainUse = (this.valueUseCounts.get(part1Id) ?? 0) <= 1;
-              if (
-                idxConst &&
-                (stmtExprCounts.get(part1Id) ?? 0) <= 1 &&
-                ((c0Needed && c1Needed) || (exclusiveChainUse && (c0Needed || c1Needed)))
-              ) {
-                const chainTarget = c0Needed ? c0! : c1!;
+              const chainTarget = selectEagerSplitChainTarget({
+                part0Id: pair?.part0,
+                part1Id,
+                chainSplitId,
+                c0: chainParts?.part0,
+                c1: chainParts?.part1,
+                avail,
+                stmtExprCounts,
+                futureUncondRefs,
+                valueUseCounts: this.valueUseCounts,
+                values: this.values,
+                stmts,
+                stmtIdx: currentPlanStmtIdx,
+                collectStmtAllRefs: (s, out) => this.collectStmtAllRefs(s, out),
+              });
+              if (chainTarget !== undefined) {
                 addPreMatDeps(chainTarget, target, futureRefs, futureUncondRefs, stmtExprCounts, true, visited);
               }
             }
@@ -867,6 +1068,7 @@ class FunctionScheduler {
     };
 
     for (let i = 0; i < n; i += 1) {
+      currentPlanStmtIdx = i;
       availableBefore[i] = new Set(avail);
       const stmt = stmts[i];
       const futureRefs = futureRefsFrom(i + 1);
@@ -1003,7 +1205,15 @@ class FunctionScheduler {
       // push farther-used items deeper (earlier) and nearest-used items closer to top (later),
       // while strictly preserving data dependencies!
       if (preMat[i].length >= 2) {
-        preMat[i] = this.orderPreMatByBelady(preMat[i], stmts, i);
+        preMat[i] = orderPreMatByBeladyHotness({
+          ids: preMat[i],
+          stmts,
+          stmtIdx: i,
+          values: this.values,
+          splitParts: this.splitParts,
+          callParts: this.callParts,
+          collectStmtAllRefs: (s, out) => this.collectStmtAllRefs(s, out),
+        });
       }
     }
 
@@ -1127,136 +1337,6 @@ class FunctionScheduler {
     }
   }
 
-  /**
-   * Topological sort of `preMat[stmtIdx]` preferring farthest-next-use first (so nearest-used
-   * values land closest to top of stack) while keeping chained splits adjacent!
-   */
-  private orderPreMatByBelady(ids: ValueId[], stmts: IRStatement[], stmtIdx: number): ValueId[] {
-    const idSet = new Set(ids);
-    const producedBy = new Map<ValueId, ValueId>();
-    for (const id of ids) {
-      producedBy.set(id, id);
-      const node = this.values.get(id);
-      if (node?.kind === 'SplitPart') {
-        const pair = this.splitParts.get(node.split);
-        if (pair?.part0 !== undefined) producedBy.set(pair.part0, id);
-        if (pair?.part1 !== undefined) producedBy.set(pair.part1, id);
-      } else if (node?.kind === 'CallPart') {
-        const map = this.callParts.get(node.call);
-        if (map) {
-          for (const pId of map.values()) producedBy.set(pId, id);
-        }
-      }
-    }
-
-    // Build dependency graph among items in `ids`
-    const deps = new Map<ValueId, Set<ValueId>>();
-    for (const id of ids) deps.set(id, new Set());
-
-    const findDeps = (exprId: ValueId, owner: ValueId, visited = new Set<ValueId>()): void => {
-      const prod = producedBy.get(exprId);
-      if (prod !== undefined && prod !== owner && idSet.has(prod)) {
-        deps.get(owner)!.add(prod);
-        return;
-      }
-      if (visited.has(exprId)) return;
-      visited.add(exprId);
-      const node = this.values.get(exprId);
-      if (!node) return;
-      for (const opId of getNodeOperands(node)) findDeps(opId, owner, visited);
-    };
-
-    for (const id of ids) {
-      const node = this.values.get(id);
-      if (!node) continue;
-      if (node.kind === 'SplitPart') {
-        const sn = this.values.get(node.split);
-        if (sn?.kind === 'Split') {
-          findDeps(sn.input, id);
-          findDeps(sn.index, id);
-        }
-      } else if (node.kind === 'CallPart') {
-        const cn = this.values.get(node.call);
-        if (cn?.kind === 'UserCall') {
-          for (const a of cn.args) findDeps(a, id);
-        }
-      } else {
-        for (const opId of getNodeOperands(node)) findDeps(opId, id);
-      }
-    }
-
-    // Compute first use distance (higher = farther away -> materialize EARLIER so it sits deeper!)
-    const firstUseDist = new Map<ValueId, number>();
-    for (const id of ids) {
-      const targets = [id];
-      const node = this.values.get(id);
-      if (node?.kind === 'SplitPart') {
-        const pair = this.splitParts.get(node.split);
-        if (pair?.part0 !== undefined) targets.push(pair.part0);
-        if (pair?.part1 !== undefined) targets.push(pair.part1);
-      }
-      let bestDist = 10_000;
-      for (let j = stmtIdx; j < stmts.length; j += 1) {
-        const refs = new Set<ValueId>();
-        this.collectStmtAllRefs(stmts[j], refs);
-        if (targets.some((t) => refs.has(t))) {
-          bestDist = j - stmtIdx;
-          break;
-        }
-      }
-      firstUseDist.set(id, bestDist);
-    }
-
-    // Kahn's topological sort breaking ties by:
-    // 1. Immediate split-chain successor of the last emitted item (keeps OP_SPLIT OP_SPLIT fused!)
-    // 2. Farthest first-use distance (higher distance emitted earlier -> deeper on stack!)
-    // 3. Original index (stable!)
-    const origPos = new Map<ValueId, number>(ids.map((id, idx) => [id, idx]));
-    const remaining = new Set(ids);
-    const ordered: ValueId[] = [];
-    let lastEmitted: ValueId | undefined;
-
-    while (remaining.size > 0) {
-      const ready: ValueId[] = [];
-      for (const id of remaining) {
-        let ok = true;
-        for (const d of deps.get(id)!) {
-          if (remaining.has(d)) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) ready.push(id);
-      }
-
-      if (ready.length === 0) {
-        // Fallback if any cycle (should never happen)
-        return ids;
-      }
-
-      const prevEmitted = lastEmitted;
-      ready.sort((a, b) => {
-        // Prefer direct split-chain continuation of `prevEmitted`
-        if (prevEmitted !== undefined) {
-          const aChain = deps.get(a)!.has(prevEmitted) && this.values.get(a)?.kind === 'SplitPart' ? 1 : 0;
-          const bChain = deps.get(b)!.has(prevEmitted) && this.values.get(b)?.kind === 'SplitPart' ? 1 : 0;
-          if (aChain !== bChain) return bChain - aChain;
-        }
-        const da = firstUseDist.get(a) ?? 0;
-        const db = firstUseDist.get(b) ?? 0;
-        if (da !== db) return db - da; // farther first -> deeper on stack!
-        return origPos.get(a)! - origPos.get(b)!;
-      });
-
-      const pick = ready[0];
-      ordered.push(pick);
-      remaining.delete(pick);
-      lastEmitted = pick;
-    }
-
-    return ordered;
-  }
-
   private scheduleBlock(block: IRBlock, liveOut: Set<ValueId>, isTail: boolean, deferExitCleanup = false): void {
     const stmts = block.statements;
     if (stmts.length === 0) {
@@ -1287,6 +1367,19 @@ class FunctionScheduler {
 
       this.dropTopDeadItems(liveBefore[i]);
 
+      const earlyDeadMask = selectPreStmtDeadMask({
+        mainStack: this.mainStack,
+        stmts,
+        curIdx: i,
+        preMatLen: preMat[i].length,
+        liveBefore: liveBefore[i],
+        liveAfter: afterSet,
+        planDeadMaskBytes: (mask) => this.planDeadMask(mask).bytes,
+      });
+      if (earlyDeadMask) {
+        this.dropDeadMask(earlyDeadMask);
+      }
+
       if (preMat[i].length > 0) {
         const preMatAvail = new Set<ValueId>(evaluatedInBlock);
         this.addPreMatToAvail(preMat[i], preMatAvail);
@@ -1297,8 +1390,44 @@ class FunctionScheduler {
       const stmtLive = this.computeStmtAndAfterLive(stmt, afterSet, evaluatedInBlock);
       this.dropTopDeadItems(stmtLive);
 
-      if (stmt.kind !== 'Branch' && stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
-        this.maybeParkOnAltStack(stmts, i, liveAfter);
+      if (stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
+        while (
+          shouldParkTopOnAltStack({
+            mainStack: this.mainStack,
+            altStack: this.altStack,
+            altBaseDepth: this.altBaseDepth,
+            stmts,
+            curIdx: i,
+            preMat,
+            liveAfter,
+            values: this.values,
+            splitParts: this.splitParts,
+            pendingSizeChecks: this.pendingSizeChecks,
+            availableNow: this.currentAvailableSet(),
+            collectStmtAllRefs: (s, out) => this.collectStmtAllRefs(s, out),
+          })
+        ) {
+          this.pushToAlt();
+        }
+      }
+
+      if (stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
+        const promoIdx = selectHotStackPromotion({
+          mainStack: this.mainStack,
+          stmts,
+          curIdx: i,
+          preMat,
+          liveAfter,
+          liveOut,
+          controlFlowDepth: this.controlFlowDepth,
+          values: this.values,
+          splitParts: this.splitParts,
+          pendingSizeChecks: this.pendingSizeChecks,
+          availableNow: this.currentAvailableSet(),
+        });
+        if (promoIdx >= 2) {
+          this.rollIndex(promoIdx);
+        }
       }
 
       if (stmt.kind === 'Require') {
@@ -1453,7 +1582,7 @@ class FunctionScheduler {
       }
 
       if (stmt.kind === 'Branch') {
-        this.scheduleBranch(stmt, afterSet, isTail && isLastStmt);
+        this.scheduleBranch(stmt, afterSet, isTail && isLastStmt, i + 1 < stmts.length ? stmts[i + 1] : undefined);
         for (const phi of stmt.phis) evaluatedInBlock.add(phi.id);
         continue;
       }
@@ -1507,9 +1636,37 @@ class FunctionScheduler {
     }
   }
 
-  private scheduleBranch(stmt: IRBranchStmt, afterSet: Set<ValueId>, isTailLast: boolean): void {
-    this.restoreAltToBase();
+  private scheduleBranch(stmt: IRBranchStmt, afterSet: Set<ValueId>, isTailLast: boolean, nextStmt?: IRStatement): void {
+    // Preserve parked altstack items that are unused inside this branch and live after it,
+    // protecting them with `altBaseDepth` across both arms so they stay off mainStack!
+    const prevAltBase = this.altBaseDepth;
+    if (isTailLast) {
+      this.restoreAltToBase();
+    } else if (this.altStack.length > this.altBaseDepth) {
+      const branchRefs = new Set<ValueId>();
+      this.collectStmtAllRefs(stmt, branchRefs);
+      const activeCount = this.altStack.length - this.altBaseDepth;
+      let deepestRestore = -1;
+      for (let k = 0; k < activeCount; k += 1) {
+        const altId = this.altStack[k];
+        if (altId === ANON || branchRefs.has(altId) || !afterSet.has(altId)) {
+          deepestRestore = k;
+        }
+      }
+      for (let k = 0; k <= deepestRestore; k += 1) {
+        this.popFromAlt();
+      }
+      this.altBaseDepth = this.altStack.length;
+    }
 
+    try {
+      this.scheduleBranchBody(stmt, afterSet, isTailLast, nextStmt);
+    } finally {
+      this.altBaseDepth = prevAltBase;
+    }
+  }
+
+  private scheduleBranchBody(stmt: IRBranchStmt, afterSet: Set<ValueId>, isTailLast: boolean, nextStmt?: IRStatement): void {
     if (this.pendingSizeChecks.size > 0) {
       const branchInnerRefs = new Set<ValueId>();
       this.collectBlockAllRefs(stmt.thenBlock, branchInnerRefs);
@@ -1727,9 +1884,38 @@ class FunctionScheduler {
     }
 
     const survivingOuter = savedMain.filter((id) => id !== ANON && afterSet.has(id));
-    const targetExitLabels: ValueId[] = [...livePhis.map((p) => p.id), ...survivingOuter];
-    const thenTargetValues: ValueId[] = [...livePhis.map((p) => p.thenVal), ...survivingOuter];
-    const elseTargetValues: ValueId[] = [...livePhis.map((p) => p.elseVal), ...survivingOuter];
+    const defaultExitLabels: ValueId[] = [...livePhis.map((p) => p.id), ...survivingOuter];
+    const defaultThenValues: ValueId[] = [...livePhis.map((p) => p.thenVal), ...survivingOuter];
+    const defaultElseValues: ValueId[] = [...livePhis.map((p) => p.elseVal), ...survivingOuter];
+
+    // If the immediately following statement is a Loop, compute its exact target entry stack
+    // so the branch join aligns directly to the loop header (avoiding post-ENDIF shuffles!).
+    let exactNextTarget: ValueId[] | undefined;
+    if (nextStmt?.kind === 'Loop') {
+      const condRefs = new Set<ValueId>();
+      this.collectExprAllRefs(nextStmt.condition, condRefs);
+      const loopPhis = [...nextStmt.phis].sort((a, b) => {
+        const aInCond = condRefs.has(a.id) || condRefs.has(a.nextVal) ? 1 : 0;
+        const bInCond = condRefs.has(b.id) || condRefs.has(b.nextVal) ? 1 : 0;
+        if (aInCond !== bInCond) return bInCond - aInCond;
+        return a.id - b.id;
+      });
+      const exitAvail = new Set<ValueId>(defaultExitLabels);
+      const insideLoopAvail = new Set<ValueId>(exitAvail);
+      for (const p of loopPhis) insideLoopAvail.add(p.id);
+      const loopNeed = new Set<ValueId>();
+      this.collectExprExternalRefs(nextStmt.condition, insideLoopAvail, loopNeed);
+      this.collectBlockExternalRefs(nextStmt.body, insideLoopAvail, loopNeed);
+      for (const p of loopPhis) this.collectExprExternalRefs(p.nextVal, insideLoopAvail, loopNeed);
+      const phiInitSet = new Set<ValueId>(loopPhis.map((p) => p.initVal));
+      const loopOuter = defaultExitLabels.filter((id) => !phiInitSet.has(id) && (loopNeed.has(id) || afterSet.has(id)));
+      // Place loop-used outer invariants before post-loop-only items (matching scheduleLoop's invariant promotion)
+      const hotLoopOuter = loopOuter.filter((id) => loopNeed.has(id));
+      const coldLoopOuter = loopOuter.filter((id) => !loopNeed.has(id));
+      exactNextTarget = [...loopPhis.map((p) => p.initVal), ...hotLoopOuter, ...coldLoopOuter];
+    }
+
+    let chosenLabels = defaultExitLabels;
 
     this.controlFlowDepth += 1;
     try {
@@ -1739,7 +1925,15 @@ class FunctionScheduler {
       }
       this.scheduleBlock(stmt.thenBlock, thenLiveOut, false, true);
       this.restoreAltToBase();
-      this.normalizeToValueList(thenTargetValues, targetExitLabels);
+
+      const thenNormInsertIdx = this.script.length;
+      const thenExitMain = [...this.mainStack];
+      const thenExitAlt = [...this.altStack];
+      const reqMark = this.requires.length;
+      const logMark = this.logs.length;
+      const tagMark = this.sourceTags.length;
+      const inlineMark = this.inlineRanges.length;
+      const proofMark = this.proofObligations.length;
 
       this.appendRaw(Op.OP_ELSE, stmt.elseLocation ?? stmt.location);
       this.mainStack = [...savedMain];
@@ -1751,13 +1945,95 @@ class FunctionScheduler {
       }
       this.scheduleBlock(stmt.elseBlock!, elseLiveOut, false, true);
       this.restoreAltToBase();
-      this.normalizeToValueList(elseTargetValues, targetExitLabels);
+
+      const elseExitMain = [...this.mainStack];
+      const best = chooseOptimalBranchJoinOrder({
+        thenStack: thenExitMain,
+        elseStack: elseExitMain,
+        defaultLabels: defaultExitLabels,
+        defaultThenVals: defaultThenValues,
+        defaultElseVals: defaultElseValues,
+        livePhiCount: livePhis.length,
+        exactNextTarget,
+      });
+      chosenLabels = best.labels;
+
+      this.normalizeToValueList(best.elseVals, best.labels);
+
+      // Emit `then`-arm normalization temporarily at tail, then splice into `thenNormInsertIdx`
+      const endOfElseScriptIdx = this.script.length;
+      const endOfElseReq = this.requires.length;
+      const endOfElseLog = this.logs.length;
+      const endOfElseTag = this.sourceTags.length;
+      const endOfElseInline = this.inlineRanges.length;
+      const endOfElseProof = this.proofObligations.length;
+
+      this.mainStack = [...thenExitMain];
+      this.altStack = [...thenExitAlt];
+      this.normalizeToValueList(best.thenVals, best.labels);
+
+      const thenNormLen = this.script.length - endOfElseScriptIdx;
+      if (thenNormLen > 0) {
+        const elseTotalLen = endOfElseScriptIdx - thenNormInsertIdx;
+        const thenNormOps = this.script.splice(endOfElseScriptIdx, thenNormLen);
+        const thenNormLocs = this.locationData.splice(endOfElseScriptIdx, thenNormLen);
+        this.script.splice(thenNormInsertIdx, 0, ...thenNormOps);
+        this.locationData.splice(thenNormInsertIdx, 0, ...thenNormLocs);
+
+        // Shift else-block metadata by +thenNormLen and then-norm metadata by -elseTotalLen
+        for (let idx = reqMark; idx < endOfElseReq; idx += 1) this.requires[idx].ip += thenNormLen;
+        const thenNormReqs = this.requires.splice(endOfElseReq);
+        for (const r of thenNormReqs) r.ip -= elseTotalLen;
+        if (thenNormReqs.length > 0) this.requires.splice(reqMark, 0, ...thenNormReqs);
+
+        for (let idx = logMark; idx < endOfElseLog; idx += 1) {
+          this.logs[idx].ip += thenNormLen;
+          for (const d of this.logs[idx].data) {
+            if (typeof d !== 'string') d.ip += thenNormLen;
+          }
+        }
+        const thenNormLogs = this.logs.splice(endOfElseLog);
+        for (const l of thenNormLogs) {
+          l.ip -= elseTotalLen;
+          for (const d of l.data) {
+            if (typeof d !== 'string') d.ip -= elseTotalLen;
+          }
+        }
+        if (thenNormLogs.length > 0) this.logs.splice(logMark, 0, ...thenNormLogs);
+
+        for (let idx = tagMark; idx < endOfElseTag; idx += 1) {
+          this.sourceTags[idx].startIndex += thenNormLen;
+          this.sourceTags[idx].endIndex += thenNormLen;
+        }
+        const thenNormTags = this.sourceTags.splice(endOfElseTag);
+        for (const t of thenNormTags) {
+          t.startIndex -= elseTotalLen;
+          t.endIndex -= elseTotalLen;
+        }
+        if (thenNormTags.length > 0) this.sourceTags.splice(tagMark, 0, ...thenNormTags);
+
+        for (let idx = inlineMark; idx < endOfElseInline; idx += 1) {
+          this.inlineRanges[idx].startIp += thenNormLen;
+          this.inlineRanges[idx].endIp += thenNormLen;
+        }
+        const thenNormInlines = this.inlineRanges.splice(endOfElseInline);
+        for (const ir of thenNormInlines) {
+          ir.startIp -= elseTotalLen;
+          ir.endIp -= elseTotalLen;
+        }
+        if (thenNormInlines.length > 0) this.inlineRanges.splice(inlineMark, 0, ...thenNormInlines);
+
+        for (let idx = proofMark; idx < endOfElseProof; idx += 1) this.proofObligations[idx].ip += thenNormLen;
+        const thenNormProofs = this.proofObligations.splice(endOfElseProof);
+        for (const p of thenNormProofs) p.ip -= elseTotalLen;
+        if (thenNormProofs.length > 0) this.proofObligations.splice(proofMark, 0, ...thenNormProofs);
+      }
     } finally {
       this.controlFlowDepth -= 1;
     }
 
     this.appendRaw(Op.OP_ENDIF, stmt.endLocation ?? stmt.location);
-    this.mainStack = [...targetExitLabels];
+    this.mainStack = [...chosenLabels];
     this.altStack = [...savedAlt];
   }
 
@@ -1801,127 +2077,333 @@ class FunctionScheduler {
       }
     }
 
-    // For single-phi loops, slot 1 (`outerLive[0]`) is reachable via 1-byte `OP_OVER`/`OP_2DUP`
-    // instead of 2-byte `OP_N OP_PICK`. If `outerLive[0]` is unused inside the loop (only needed
-    // after the loop) while a deeper `outerLive` item is used inside the loop, promote the most-used
-    // loop invariant to `outerLive[0]`!
-    if (orderedPhis.length === 1 && outerLive.length >= 2) {
-      const loopBodyCounts = new Map<ValueId, number>();
-      const bumpLoopRefs = (exprId: ValueId, visited = new Set<ValueId>()): void => {
-        if (insideAvail.has(exprId)) {
-          loopBodyCounts.set(exprId, (loopBodyCounts.get(exprId) ?? 0) + 1);
-          return;
-        }
-        if (visited.has(exprId)) return;
-        visited.add(exprId);
-        const node = this.values.get(exprId);
-        if (!node) return;
-        for (const opId of getNodeOperands(node)) bumpLoopRefs(opId, visited);
-      };
-      const scanBlockCounts = (blk: IRBlock): void => {
-        for (const s of blk.statements) {
-          if (s.kind === 'Require') bumpLoopRefs(s.condition);
-          else if (s.kind === 'TimeCheck') bumpLoopRefs(s.value);
-          else if (s.kind === 'KeepAlive') bumpLoopRefs(s.value);
-          else if (s.kind === 'UserCallStmt') {
-            for (const a of s.args) bumpLoopRefs(a);
-          } else if (s.kind === 'Branch') {
-            bumpLoopRefs(s.condition);
-            scanBlockCounts(s.thenBlock);
-            if (s.elseBlock) scanBlockCounts(s.elseBlock);
-            for (const p of s.phis) {
-              bumpLoopRefs(p.thenVal);
-              bumpLoopRefs(p.elseVal);
-            }
-          } else if (s.kind === 'Loop') {
-            bumpLoopRefs(s.condition);
-            scanBlockCounts(s.body);
-          }
-        }
-      };
-      bumpLoopRefs(stmt.condition);
-      scanBlockCounts(stmt.body);
-      for (const p of orderedPhis) bumpLoopRefs(p.nextVal);
+    const candidates = generateLoopLayoutCandidates(
+      stmt,
+      orderedPhis,
+      outerLive,
+      this.values,
+      insideAvail,
+      this.valueUseCounts,
+    );
 
-      const curScore = loopBodyCounts.get(outerLive[0]) ?? 0;
-      let bestIdx = -1;
-      let bestScore = curScore;
-      for (let idx = 1; idx < outerLive.length; idx += 1) {
-        const c = loopBodyCounts.get(outerLive[idx]) ?? 0;
-        if (c > bestScore) {
-          bestScore = c;
-          bestIdx = idx;
-        }
-      }
-      if (bestIdx !== -1 && (curScore === 0 || bestScore >= curScore + 2)) {
-        const [promoted] = outerLive.splice(bestIdx, 1);
-        outerLive.unshift(promoted);
-      }
+    if (this.inSpeculativeLoopSearch || candidates.length <= 1) {
+      this.scheduleLoopWithLayout(stmt, candidates[0], afterSet, isTailLast);
+      return;
     }
 
-    // Normalize stack right BEFORE OP_BEGIN to: [phi_0, ..., phi_{p-1}, ...outerLive]
-    const entryValues = [...orderedPhis.map((p) => p.initVal), ...outerLive];
-    const headerLabels = [...orderedPhis.map((p) => p.id), ...outerLive];
-    this.normalizeToValueList(entryValues, headerLabels);
+    // Bounded exact layout search: trial each candidate layout and keep the best by
+    // (bodyOpCount, totalBytes, bodyBytes, totalOpCount).
+    const snap = this.captureSchedulerSnapshot();
+    const startScriptLen = this.script.length;
+    let bestLayout = candidates[0];
+    let baselineScore: LoopLayoutScore | undefined;
+    let bestScore: LoopLayoutScore | undefined;
+
+    this.inSpeculativeLoopSearch = true;
+    try {
+      for (const candidate of candidates) {
+        this.restoreSchedulerSnapshot(snap);
+        this.scheduleLoopWithLayout(stmt, candidate, afterSet, isTailLast);
+        const score = scoreLoopScript(this.script.slice(startScriptLen));
+        if (!baselineScore || !bestScore) {
+          baselineScore = score;
+          bestScore = score;
+          bestLayout = candidate;
+        } else if (isBetterLoopScore(score, bestScore, baselineScore)) {
+          bestScore = score;
+          bestLayout = candidate;
+        }
+      }
+    } finally {
+      this.inSpeculativeLoopSearch = false;
+      this.restoreSchedulerSnapshot(snap);
+    }
+
+    this.scheduleLoopWithLayout(stmt, bestLayout, afterSet, isTailLast);
+  }
+
+  private captureSchedulerSnapshot(): {
+    scriptLen: number;
+    locationLen: number;
+    logsLen: number;
+    requiresLen: number;
+    sourceTagsLen: number;
+    inlineRangesLen: number;
+    proofObligationsLen: number;
+    mainStack: ValueId[];
+    altStack: ValueId[];
+    altBaseDepth: number;
+    currentLoc: SingleLocationData;
+    nextTempId: ValueId;
+    controlFlowDepth: number;
+    pendingSizeChecks: Map<ValueId, number>;
+    lastStackSnapshot: Map<ValueId, StackItem>;
+  } {
+    return {
+      scriptLen: this.script.length,
+      locationLen: this.locationData.length,
+      logsLen: this.logs.length,
+      requiresLen: this.requires.length,
+      sourceTagsLen: this.sourceTags.length,
+      inlineRangesLen: this.inlineRanges.length,
+      proofObligationsLen: this.proofObligations.length,
+      mainStack: [...this.mainStack],
+      altStack: [...this.altStack],
+      altBaseDepth: this.altBaseDepth,
+      currentLoc: this.currentLoc,
+      nextTempId: this.nextTempId,
+      controlFlowDepth: this.controlFlowDepth,
+      pendingSizeChecks: new Map(this.pendingSizeChecks),
+      lastStackSnapshot: new Map(this.lastStackSnapshot),
+    };
+  }
+
+  private restoreSchedulerSnapshot(snap: ReturnType<FunctionScheduler['captureSchedulerSnapshot']>): void {
+    this.script.length = snap.scriptLen;
+    this.locationData.length = snap.locationLen;
+    this.logs.length = snap.logsLen;
+    this.requires.length = snap.requiresLen;
+    this.sourceTags.length = snap.sourceTagsLen;
+    this.inlineRanges.length = snap.inlineRangesLen;
+    this.proofObligations.length = snap.proofObligationsLen;
+    this.mainStack = [...snap.mainStack];
+    this.altStack = [...snap.altStack];
+    this.altBaseDepth = snap.altBaseDepth;
+    this.currentLoc = snap.currentLoc;
+    for (let id = snap.nextTempId; id < this.nextTempId; id += 1) {
+      this.values.delete(id);
+    }
+    this.nextTempId = snap.nextTempId;
+    this.controlFlowDepth = snap.controlFlowDepth;
+    this.pendingSizeChecks.clear();
+    for (const [k, v] of snap.pendingSizeChecks) this.pendingSizeChecks.set(k, v);
+    this.lastStackSnapshot.clear();
+    for (const [k, v] of snap.lastStackSnapshot) this.lastStackSnapshot.set(k, v);
+  }
+
+  private collectAltPhiLiveInputs(exprId: ValueId, altPhiId: ValueId, out: ValueId[]): void {
+    const containsAlt = (id: ValueId, visited = new Set<ValueId>()): boolean => {
+      if (id === altPhiId) return true;
+      if (visited.has(id)) return false;
+      visited.add(id);
+      const n = this.values.get(id);
+      if (!n) return false;
+      return getNodeOperands(n).some((op) => containsAlt(op, visited));
+    };
+    const walk = (id: ValueId): void => {
+      if (id === altPhiId) return;
+      if (!containsAlt(id)) {
+        if (!out.includes(id)) out.push(id);
+        return;
+      }
+      const n = this.values.get(id);
+      if (!n) return;
+      for (const op of getNodeOperands(n)) walk(op);
+    };
+    walk(exprId);
+  }
+
+  private scheduleLoopWithLayout(
+    stmt: IRLoopStmt,
+    layout: LoopLayoutCandidate,
+    afterSet: Set<ValueId>,
+    isTailLast: boolean,
+  ): void {
+    const { mainPhis, altPhi, outerLive } = layout;
+
+    // Normalize stack right BEFORE OP_BEGIN
+    const prevAltBase = this.altBaseDepth;
+    if (altPhi) {
+      const restEntryValues = [...mainPhis.map((p) => p.initVal), ...outerLive];
+      const restHeaderLabels = [...mainPhis.map((p) => p.id), ...outerLive];
+      // Pre-materialize any shared multi-output Split/Call roots before parking altPhi.initVal
+      this.preMaterializeForRoots([altPhi.initVal, ...restEntryValues]);
+      const availPreLoop = this.currentAvailableSet();
+      const restExternalRefs = new Set<ValueId>();
+      for (const v of restEntryValues) {
+        this.collectExprExternalRefs(v, availPreLoop, restExternalRefs);
+      }
+      // Evaluate altPhi.initVal directly onto TOS and park on altStack BEFORE normalizing
+      // mainPhis + outerLive so altPhi never buries subsequent rolls or needs a trailing OP_ROT!
+      this.withLocation(stmt.location, () => {
+        const initReads = this.countExprReads(altPhi.initVal);
+        this.evalValue(altPhi.initVal, initReads, restExternalRefs);
+        this.mainStack[0] = altPhi.id;
+        this.pushToAlt();
+      });
+      this.altBaseDepth = this.altStack.length;
+      this.normalizeToValueList(restEntryValues, restHeaderLabels);
+    } else {
+      const entryValues = [...mainPhis.map((p) => p.initVal), ...outerLive];
+      const headerLabels = [...mainPhis.map((p) => p.id), ...outerLive];
+      this.normalizeToValueList(entryValues, headerLabels);
+    }
 
     const loopHeaderStack = [...this.mainStack];
     const loopHeaderSet = new Set<ValueId>(loopHeaderStack.filter((id) => id !== ANON));
+
+    const altInputs: ValueId[] = [];
+    if (altPhi) {
+      this.collectAltPhiLiveInputs(altPhi.nextVal, altPhi.id, altInputs);
+    }
 
     this.appendRaw(Op.OP_BEGIN, stmt.location);
 
     this.controlFlowDepth += 1;
     try {
+      const updateLoopPhis = (forDoWhile: boolean): void => {
+        if (!altPhi) {
+          const nextValues = [...mainPhis.map((p) => p.nextVal), ...outerLive];
+          const nextLabels = forDoWhile ? nextValues : loopHeaderStack;
+          this.normalizeToValueList(nextValues, nextLabels);
+          return;
+        }
+
+        // Pre-evaluate any missing altPhi update inputs while mainStack is still 1 slot shallower
+        const missingAltInputs = altInputs.filter((id) => !this.isOnMainStack(id));
+        if (missingAltInputs.length > 0) {
+          const keepLive = new Set<ValueId>([...outerLive, ...altInputs]);
+          const availBeforeAlt = this.currentAvailableSet();
+          for (const p of mainPhis) {
+            this.collectExprExternalRefs(p.nextVal, availBeforeAlt, keepLive);
+          }
+          const reads = new Map<ValueId, number>();
+          for (const id of missingAltInputs) this.mergeCounts(reads, this.countExprReads(id));
+          for (const id of missingAltInputs) {
+            if (!this.isOnMainStack(id)) {
+              this.evalValue(id, reads, keepLive);
+              this.mainStack[0] = id;
+            }
+          }
+        }
+
+        // Update altPhi in place IMMEDIATELY (OP_FROMALTSTACK <op> OP_TOALTSTACK) before
+        // normalizing mainPhis so altPhi never buries mainPhis during their update!
+        const keepAfterAlt = new Set<ValueId>(outerLive);
+        const availForMain = this.currentAvailableSet();
+        for (const p of mainPhis) {
+          this.collectExprExternalRefs(p.nextVal, availForMain, keepAfterAlt);
+        }
+
+        const updateLoc = stmt.bodyEndLocation ?? stmt.endLocation ?? stmt.location;
+        this.altBaseDepth = prevAltBase;
+        this.withLocation(updateLoc, () => {
+          this.popFromAlt();
+          const altReads = this.countExprReads(altPhi.nextVal);
+          this.evalValue(altPhi.nextVal, altReads, keepAfterAlt);
+          this.mainStack[0] = forDoWhile ? altPhi.nextVal : altPhi.id;
+          this.pushToAlt();
+        });
+        this.altBaseDepth = this.altStack.length;
+
+        const nextValues = [...mainPhis.map((p) => p.nextVal), ...outerLive];
+        const nextLabels = forDoWhile ? nextValues : loopHeaderStack;
+        this.normalizeToValueList(nextValues, nextLabels);
+      };
+
+      const bodyLiveOut = new Set<ValueId>(outerLive);
+      for (const p of mainPhis) {
+        bodyLiveOut.add(p.nextVal);
+      }
+      for (const id of altInputs) {
+        bodyLiveOut.add(id);
+      }
+
+      const scheduleLoopBodyAndUpdate = (forDoWhile: boolean): void => {
+        if (
+          altPhi &&
+          layout.eagerAltUpdate &&
+          altInputs.length === 1 &&
+          stmt.body.statements.length >= 1 &&
+          stmt.body.statements[stmt.body.statements.length - 1].kind === 'Require'
+        ) {
+          const deltaId = altInputs[0];
+          const prefixBlock: IRBlock = { statements: stmt.body.statements.slice(0, -1) };
+          const lastReq = stmt.body.statements[stmt.body.statements.length - 1] as IRRequireStmt;
+
+          const prefixLiveOut = new Set<ValueId>(outerLive);
+          for (const p of mainPhis) prefixLiveOut.add(p.nextVal);
+          prefixLiveOut.add(deltaId);
+          prefixLiveOut.add(lastReq.condition);
+
+          this.scheduleBlock(prefixBlock, prefixLiveOut, false);
+          this.restoreAltToBase();
+
+          const afterLastLive = new Set<ValueId>(outerLive);
+          for (const p of mainPhis) afterLastLive.add(p.nextVal);
+
+          // Evaluate deltaId onto TOS so altPhi can absorb it immediately before lastReq
+          if (!this.isOnMainStack(deltaId)) {
+            const availWithDelta = new Set<ValueId>(this.currentAvailableSet());
+            availWithDelta.add(deltaId);
+            const keepWhileDelta = new Set<ValueId>(outerLive);
+            const availNow = this.currentAvailableSet();
+            for (const p of mainPhis) this.collectExprExternalRefs(p.nextVal, availNow, keepWhileDelta);
+            this.collectExprExternalRefs(lastReq.condition, availWithDelta, keepWhileDelta);
+            keepWhileDelta.delete(deltaId);
+            const deltaReads = this.countExprReads(deltaId);
+            this.evalValue(deltaId, deltaReads, keepWhileDelta);
+            this.mainStack[0] = deltaId;
+          }
+
+          // Eagerly update altPhi while preserving deltaId + lastReq refs
+          const keepAfterAlt = new Set<ValueId>(outerLive);
+          const availAfterDelta = this.currentAvailableSet();
+          for (const p of mainPhis) this.collectExprExternalRefs(p.nextVal, availAfterDelta, keepAfterAlt);
+          this.collectExprExternalRefs(lastReq.condition, availAfterDelta, keepAfterAlt);
+
+          const updateLoc = stmt.bodyEndLocation ?? stmt.endLocation ?? stmt.location;
+          this.altBaseDepth = prevAltBase;
+          this.withLocation(updateLoc, () => {
+            this.popFromAlt();
+            const altReads = this.countExprReads(altPhi.nextVal);
+            this.evalValue(altPhi.nextVal, altReads, keepAfterAlt);
+            this.mainStack[0] = forDoWhile ? altPhi.nextVal : altPhi.id;
+            this.pushToAlt();
+          });
+          this.altBaseDepth = this.altStack.length;
+
+          // Schedule final Require with deltaId now free to be consumed (not in afterLastLive!)
+          this.scheduleBlock({ statements: [lastReq] }, afterLastLive, false);
+          this.restoreAltToBase();
+
+          const nextValues = [...mainPhis.map((p) => p.nextVal), ...outerLive];
+          const nextLabels = forDoWhile ? nextValues : loopHeaderStack;
+          this.normalizeToValueList(nextValues, nextLabels);
+          return;
+        }
+
+        this.scheduleBlock(stmt.body, bodyLiveOut, false);
+        this.restoreAltToBase();
+        updateLoopPhis(forDoWhile);
+      };
+
       if (stmt.loopKind === 'while') {
         // Evaluate loop condition while keeping ALL loopHeaderStack items intact!
         this.evalStatementExpr(stmt.condition, loopHeaderSet);
-
-        // Save condition boolean on altstack and protect it via altBaseDepth
-        this.withLocation(stmt.condEndLocation ?? stmt.location, () => {
-          this.emitDup();
-          this.pushToAlt();
-        });
-        const prevAltBase = this.altBaseDepth;
-        this.altBaseDepth = this.altStack.length;
 
         this.withLocation(stmt.bodyLocation ?? stmt.location, () => {
           this.emitOp(Op.OP_IF, 1, 0);
         });
 
-        // Schedule loop body
-        const bodyLiveOut = new Set<ValueId>(outerLive);
-        for (const p of orderedPhis) {
-          bodyLiveOut.add(p.nextVal);
-        }
-        this.scheduleBlock(stmt.body, bodyLiveOut, false);
-        this.restoreAltToBase();
+        scheduleLoopBodyAndUpdate(false);
 
-        // Update phi slots in place to nextVal, preserving outerLive at the bottom!
-        const nextValues = [...orderedPhis.map((p) => p.nextVal), ...outerLive];
-        this.normalizeToValueList(nextValues, loopHeaderStack);
-
+        const condEndLoc = stmt.bodyEndLocation ?? stmt.endLocation ?? stmt.location;
         this.tagged(SourceTagKind.LOOP_CONDITION, () => {
-          this.appendRaw(Op.OP_ENDIF, stmt.bodyEndLocation ?? stmt.endLocation ?? stmt.location);
-          this.altBaseDepth = prevAltBase;
-          this.withLocation(stmt.bodyEndLocation ?? stmt.endLocation ?? stmt.location, () => {
-            this.popFromAlt();
+          this.withLocation(condEndLoc, () => {
+            this.pushOp(Op.OP_0, ANON);
+            this.appendRaw(Op.OP_ELSE, condEndLoc);
+            this.mainStack = [...loopHeaderStack];
+            this.pushOp(Op.OP_1, ANON);
+            this.appendRaw(Op.OP_ENDIF, condEndLoc);
           });
           this.withLocation(stmt.endLocation ?? stmt.location, () => {
-            this.emitOp(Op.OP_NOT, 1, 1);
             this.emitOp(Op.OP_UNTIL, 1, 0);
           });
         });
       } else {
         // do..while loop: body runs first, updates phi slots to nextVal, then condition runs!
-        const bodyLiveOut = new Set<ValueId>(outerLive);
-        for (const p of orderedPhis) {
-          bodyLiveOut.add(p.nextVal);
-        }
-        this.scheduleBlock(stmt.body, bodyLiveOut, false);
-        this.restoreAltToBase();
-
-        const nextValues = [...orderedPhis.map((p) => p.nextVal), ...outerLive];
-        const condLabels = [...orderedPhis.map((p) => p.nextVal), ...outerLive];
-        this.normalizeToValueList(nextValues, condLabels);
+        scheduleLoopBodyAndUpdate(true);
 
         const keepForLoop = new Set<ValueId>(this.mainStack.filter((id) => id !== ANON));
         this.evalStatementExpr(stmt.condition, keepForLoop);
@@ -1931,11 +2413,28 @@ class FunctionScheduler {
         });
       }
     } finally {
+      this.altBaseDepth = prevAltBase;
       this.controlFlowDepth -= 1;
     }
 
     // Zero-cost LCSSA slot rename on loop exit: phi.id -> phi.exitId
-    this.mainStack = [...orderedPhis.map((p) => p.exitId), ...outerLive];
+    this.mainStack = [...mainPhis.map((p) => p.exitId), ...outerLive];
+    if (altPhi) {
+      // Drop dead loop-only invariants while altPhi is still parked on altStack so
+      // dropDeadMask carries one fewer live item past dead slots!
+      if (!isTailLast) {
+        this.dropAllDead(afterSet);
+      }
+      this.withLocation(stmt.endLocation ?? stmt.location, () => {
+        this.popFromAlt();
+      });
+      this.mainStack[0] = altPhi.exitId;
+      if (!afterSet.has(altPhi.exitId) && !isTailLast) {
+        this.emitOp(Op.OP_DROP, 1, 0);
+      }
+    } else if (!isTailLast) {
+      this.dropAllDead(afterSet);
+    }
 
     if (isTailLast) {
       this.restoreAltToBase();
@@ -2078,7 +2577,18 @@ class FunctionScheduler {
         this.rollIndex(2);
         this.rollIndex(2);
       }
-    } else if (prefixLen > 3) {
+    } else if (prefixLen > 3 && prefixLen <= 6) {
+      const plan = planSmallPrefixPermutation(this.mainStack.slice(0, prefixLen), targetValues.slice(0, prefixLen));
+      if (plan) {
+        for (const op of plan.ops) {
+          if (op.kind === 'swap') this.emitSwap();
+          else if (op.kind === 'rot') this.rollIndex(2);
+          else if (op.kind === '2swap') this.emit2Swap();
+          else if (op.kind === '2rot') this.emit2Rot();
+          else this.rollIndex(op.index);
+        }
+      }
+    } else if (prefixLen > 6) {
       // Minimal-roll permutation: pin the longest suffix of `targetValues[0..prefixLen-1]`
       // that already appears as a subsequence of `mainStack[0..prefixLen-1]`, and only roll
       // the remaining elements to the top in reverse target order!
@@ -3175,10 +3685,30 @@ class FunctionScheduler {
           }
         }
       } else {
+        // Account for internal +1 depth of `second.left`'s pushed result when `second` is a Binary op
+        // and `first` already added `netDepthChange > 0`: a kept item at stack[0] read in `second.right`
+        // gets pushed from depth 1 (OP_OVER, 1B) to depth 2 (OP_2 OP_PICK, 2B)!
+        const secondNode = this.values.get(secondId);
+        let rightSubReads: Map<ValueId, number> | undefined;
+        let leftSubNetDelta = 0;
+        if (netDepthChange > 0 && secondNode?.kind === 'Binary') {
+          const leftSubReads = this.countExprReads(secondNode.left);
+          leftSubNetDelta = 1;
+          for (const [subLeftId, leftCount] of leftSubReads) {
+            if (this.mainStack.indexOf(subLeftId) === -1) continue;
+            const remAfterLeft = (stmtReads.get(subLeftId) ?? leftCount) - (firstMap.get(subLeftId) ?? 0) - leftCount;
+            if (remAfterLeft <= 0 && !liveAfterStmt.has(subLeftId)) leftSubNetDelta -= 1;
+          }
+          if (leftSubNetDelta >= 0) {
+            rightSubReads = this.countExprReads(secondNode.right);
+          }
+        }
+
         for (const [vid, cnt] of secondMap) {
           const idx = this.mainStack.indexOf(vid);
           if (idx === -1) continue;
-          const adjIdx = Math.max(0, idx + netDepthChange);
+          const extraBinDepth = rightSubReads?.has(vid) ? 1 : 0;
+          const adjIdx = Math.max(0, idx + netDepthChange + extraBinDepth);
           const remaining = (stmtReads.get(vid) ?? cnt) - (firstMap.get(vid) ?? 0) - cnt;
           const lastRoll = remaining <= 0 && !liveAfterStmt.has(vid);
           cost +=
@@ -3301,82 +3831,6 @@ class FunctionScheduler {
     }
 
     throw new Error(`CashIR internal error: unsupported LockingBytecode ${node.className}`);
-  }
-
-  /**
-   * opCost- & byte-aware selective altstack parking for long-lived single-remaining-use values
-   * sitting at index 0 of mainStack across deep intermediate computations.
-   */
-  private maybeParkOnAltStack(stmts: IRStatement[], curIdx: number, liveAfter: Set<ValueId>[]): void {
-    if (this.mainStack.length < 2) return;
-    const topId = this.mainStack[0];
-    if (topId === ANON) return;
-
-    const curUses = this.collectDirectStmtUses(stmts[curIdx]);
-    if (curUses.has(topId)) return;
-
-    let nextUseIdx = -1;
-    let totalFutureUsesInRun = 0;
-    for (let j = curIdx + 1; j < stmts.length; j += 1) {
-      if (stmts[j].kind === 'Branch' || stmts[j].kind === 'Loop' || stmts[j].kind === 'Return') break;
-      const usesJ = this.collectDirectStmtUses(stmts[j]);
-      if (usesJ.has(topId)) {
-        if (nextUseIdx === -1) nextUseIdx = j;
-        totalFutureUsesInRun += 1;
-      }
-    }
-
-    if (nextUseIdx === -1 || totalFutureUsesInRun !== 1) return;
-    if (liveAfter[nextUseIdx].has(topId)) return;
-
-    // Enforce strict LIFO order with existing user-parked altStack items (above altBaseDepth)
-    const activeAltCount = this.altStack.length - this.altBaseDepth;
-    if (activeAltCount > 0) {
-      const altTop = this.altStack[0];
-      let altTopUse = -1;
-      for (let j = curIdx + 1; j < stmts.length; j += 1) {
-        if (stmts[j].kind === 'Branch' || stmts[j].kind === 'Loop' || stmts[j].kind === 'Return') break;
-        if (this.collectDirectStmtUses(stmts[j]).has(altTop)) {
-          altTopUse = j;
-          break;
-        }
-      }
-      if (altTopUse === -1 || nextUseIdx >= altTopUse) return;
-    }
-
-    // Count intervening accesses to items at depth 1..2 whose access drops from 2B->1B or 1B->0B
-    // (each saved index push saves BOTH 1 byte AND 100 opCost!)
-    let savedBytes = 0;
-    for (let j = curIdx; j < nextUseIdx; j += 1) {
-      const usesJ = this.collectDirectStmtUses(stmts[j]);
-      if (usesJ.has(this.mainStack[1])) savedBytes += 1;
-      if (this.mainStack.length > 2 && usesJ.has(this.mainStack[2])) savedBytes += 1;
-    }
-
-    if (savedBytes >= 2 && nextUseIdx - curIdx >= 2) {
-      this.pushToAlt();
-    }
-  }
-
-  private collectDirectStmtUses(stmt: IRStatement): Set<ValueId> {
-    const out = new Set<ValueId>();
-    const avail = this.currentAvailableSet();
-    if (stmt.kind === 'Require') this.collectExprExternalRefs(stmt.condition, avail, out);
-    else if (stmt.kind === 'TimeCheck') this.collectExprExternalRefs(stmt.value, avail, out);
-    else if (stmt.kind === 'ParamSizeCheck') out.add(stmt.param);
-    else if (stmt.kind === 'KeepAlive') this.collectExprExternalRefs(stmt.value, avail, out);
-    else if (stmt.kind === 'Log') {
-      for (const a of stmt.args) {
-        if (a.kind === 'value' && this.values.get(a.value)?.kind !== 'Const') {
-          this.collectExprExternalRefs(a.value, avail, out);
-        }
-      }
-    } else if (stmt.kind === 'UserCallStmt') {
-      for (const a of stmt.args) this.collectExprExternalRefs(a, avail, out);
-    } else if (stmt.kind === 'Return') {
-      for (const v of stmt.values) this.collectExprExternalRefs(v, avail, out);
-    } else if (stmt.kind === 'Branch') this.collectExprExternalRefs(stmt.condition, avail, out);
-    return out;
   }
 
   private collectExprAllRefs(id: ValueId, out: Set<ValueId>): void {

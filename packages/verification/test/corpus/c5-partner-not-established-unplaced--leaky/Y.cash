@@ -1,1 +1,0 @@
-contract Y(bytes xLock) { function f() { require(this.activeInputIndex == 1); require(tx.outputs[tx.inputs.length - 2].lockingBytecode == xLock); require(tx.outputs[tx.inputs.length - 2].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); require(tx.version == 2); } }

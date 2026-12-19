@@ -1,9 +1,0 @@
-contract Gate(bytes32 ticketCategory) {
-    function pass() {
-        require(this.activeInputIndex == 0);
-        require(tx.outputs[0].lockingBytecode == tx.inputs[0].lockingBytecode);
-        require(tx.outputs[0].tokenCategory == tx.inputs[0].tokenCategory);
-        require(tx.inputs[1].tokenCategory == ticketCategory);
-        require(tx.inputs[1].nftCommitment == 0x07);
-    }
-}

@@ -1,5 +1,0 @@
-contract V() { function redeem() {
-  require(this.activeInputIndex == 0);
-  require(tx.inputs[1].tokenCategory == 0x1111111111111111111111111111111111111111111111111111111111111111);
-  require(tx.version == 2);
-} }

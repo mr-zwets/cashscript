@@ -1,2 +1,0 @@
-contract T(bytes32 cat, bytes dLock) { function f() { require(tx.inputs.length == 2); require(tx.outputs.length == 2); require(tx.outputs[this.activeInputIndex].lockingBytecode == tx.inputs[this.activeInputIndex].lockingBytecode);
- require(tx.outputs[this.activeInputIndex].tokenCategory == tx.inputs[this.activeInputIndex].tokenCategory); } }

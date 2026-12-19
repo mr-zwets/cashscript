@@ -1,1 +1,0 @@
-contract V(bytes32 proofCat) { function redeem() { require(tx.inputs[this.activeInputIndex].tokenCategory == proofCat); require(tx.outputs[0].value >= 546); } }

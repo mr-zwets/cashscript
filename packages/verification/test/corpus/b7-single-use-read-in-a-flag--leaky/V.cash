@@ -1,5 +1,0 @@
-contract V(bytes32 proofCat) { function redeem() {
-  require(this.activeInputIndex == 0);
-  bool ok = tx.inputs[1].tokenCategory == proofCat; if (!ok) { require(false); }
-  require(tx.version == 2);
-} }

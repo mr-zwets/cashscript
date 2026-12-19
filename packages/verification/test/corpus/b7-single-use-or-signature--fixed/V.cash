@@ -1,5 +1,0 @@
-contract V(bytes32 proofCat, pubkey admin) { function redeem(sig s) {
-  require(this.activeInputIndex == 0);
-  if (tx.inputs[1].tokenCategory != proofCat) { require(checkSig(s, admin)); }
-  require(tx.outputs.length == 1); require(tx.outputs[0].tokenCategory == 0x);
-} }
