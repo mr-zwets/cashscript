@@ -29,6 +29,14 @@ export interface MockNetworkProviderOptions {
 }
 
 /**
+ * A transaction accepted by `MockNetworkProvider.sendRawTransaction`, recorded in broadcast order.
+ */
+export interface SentTransaction {
+  txid: string;
+  txHex: string;
+}
+
+/**
  * An in-memory `NetworkProvider` useful for tests and examples. It does not connect to any
  * external server; instead UTXOs are manually added via `addUtxo` and transactions are tracked
  * in memory.
@@ -37,6 +45,7 @@ export default class MockNetworkProvider implements NetworkProvider {
   // we use lockingBytecode hex as the key for utxoMap to make cash addresses and token addresses interchangeable
   private utxoSet: Array<[string, SpendableUtxo]> = [];
   private transactionMap: Record<string, string> = {};
+  private sentTransactions: SentTransaction[] = [];
   private blockHeight: number = 133700;
   public network: Network = Network.MOCKNET;
   public options: MockNetworkProviderOptions;
@@ -81,6 +90,15 @@ export default class MockNetworkProvider implements NetworkProvider {
     return this.transactionMap[txid];
   }
 
+  /**
+   * Return all transactions accepted by `sendRawTransaction`, in broadcast order.
+   *
+   * @returns A defensive copy of the recorded `{ txid, txHex }` entries.
+   */
+  getSentTransactions(): SentTransaction[] {
+    return this.sentTransactions.map((tx) => ({ ...tx }));
+  }
+
   async sendRawTransaction(txHex: string): Promise<string> {
     const transactionBin = hexToBin(txHex);
 
@@ -94,6 +112,7 @@ export default class MockNetworkProvider implements NetworkProvider {
     // Without validation or UTXO set updates, the spent UTXOs are not needed (so they don't need to exist either)
     if (!this.options.validateTransactions && !this.options.updateUtxoSet) {
       this.transactionMap[txid] = txHex;
+      this.sentTransactions.push({ txid, txHex });
       return txid;
     }
 
@@ -105,6 +124,7 @@ export default class MockNetworkProvider implements NetworkProvider {
     }
 
     this.transactionMap[txid] = txHex;
+    this.sentTransactions.push({ txid, txHex });
 
     // If updateUtxoSet is false, the UTXO set stays the same
     if (!this.options.updateUtxoSet) return txid;
@@ -198,6 +218,7 @@ export default class MockNetworkProvider implements NetworkProvider {
   reset(): void {
     this.utxoSet = [];
     this.transactionMap = {};
+    this.sentTransactions = [];
   }
 }
 

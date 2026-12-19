@@ -33,10 +33,16 @@ export * as utils from '@cashscript/utils';
 export * from './interfaces.js';
 export * from './Errors.js';
 export * from './network/errors.js';
-export { type NetworkProvider, ElectrumNetworkProvider, MockNetworkProvider } from './network/index.js';
+export {
+  type NetworkProvider,
+  type SentTransaction,
+  ElectrumNetworkProvider,
+  MockNetworkProvider,
+} from './network/index.js';
 export { calculateDust, randomUtxo, randomToken, randomNFT } from './utils.js';
 export * from './walletconnect-utils.js';
 export {
+  buildGenesisCategoryPrepTxs,
   continueOutput,
   gatherBchUtxos,
   gatherFungibleTokenUtxos,
@@ -47,4 +53,7 @@ export {
   type ContinueOutputTokenOverride,
   type GatherBchUtxosOptions,
   type GatherUtxosResult,
+  type GenesisCategoryPrepOptions,
+  type GenesisCategoryPrepResult,
+  type PreparedGenesisCategory,
 } from './transaction-utils.js';

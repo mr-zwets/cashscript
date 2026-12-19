@@ -224,4 +224,68 @@ describe.skipIf(Boolean(process.env.TESTS_USE_CHIPNET))('MockNetworkProvider', (
       expect(await provider.getUtxos(p2pkhInstance.address)).toHaveLength(1);
     });
   });
+
+  describe('getSentTransactions', () => {
+    it('records accepted transactions in broadcast order, returns defensive copies, and clears on reset', async () => {
+      const provider = new MockNetworkProvider();
+      expect(provider.getSentTransactions()).toEqual([]);
+
+      const sigTemplate = new SignatureTemplate(alicePriv);
+      const utxo1 = provider.addUtxo(aliceAddress, randomUtxo({ satoshis: 10_000n }));
+      const utxo2 = provider.addUtxo(aliceAddress, randomUtxo({ satoshis: 20_000n }));
+
+      const tx1 = new TransactionBuilder({ provider })
+        .addInput(utxo1, sigTemplate.unlockP2PKH())
+        .addOutput({ to: bobAddress, amount: 9_000n })
+        .build();
+
+      const tx2 = new TransactionBuilder({ provider })
+        .addInput(utxo2, sigTemplate.unlockP2PKH())
+        .addOutput({ to: bobAddress, amount: 19_000n })
+        .build();
+
+      // Rejected transaction (invalid hex / missing UTXO) must not be recorded
+      await expect(provider.sendRawTransaction(tx1.slice(0, -2))).rejects.toThrow();
+      expect(provider.getSentTransactions()).toEqual([]);
+
+      const txid1 = await provider.sendRawTransaction(tx1);
+      const txid2 = await provider.sendRawTransaction(tx2);
+
+      // Duplicate resubmission must not append a duplicate entry
+      await expect(provider.sendRawTransaction(tx1)).resolves.toBe(txid1);
+
+      const history = provider.getSentTransactions();
+      expect(history).toEqual([
+        { txid: txid1, txHex: tx1 },
+        { txid: txid2, txHex: tx2 },
+      ]);
+
+      // Mutating the returned array or its entries must not affect provider state
+      history[0].txid = 'mutated';
+      history[0].txHex = '00';
+      history.push({ txid: 'extra', txHex: 'ff' });
+
+      expect(provider.getSentTransactions()).toEqual([
+        { txid: txid1, txHex: tx1 },
+        { txid: txid2, txHex: tx2 },
+      ]);
+
+      // reset() clears sent transaction history
+      provider.reset();
+      expect(provider.getSentTransactions()).toEqual([]);
+    });
+
+    it('records transactions when validation and UTXO set updates are disabled', async () => {
+      const provider = new MockNetworkProvider({ updateUtxoSet: false, validateTransactions: false });
+      const utxo = provider.addUtxo(aliceAddress, randomUtxo({ satoshis: 10_000n }));
+
+      const txHex = new TransactionBuilder({ provider })
+        .addInput(utxo, new SignatureTemplate(alicePriv).unlockP2PKH())
+        .addOutput({ to: bobAddress, amount: 9_000n })
+        .build();
+
+      const txid = await provider.sendRawTransaction(txHex);
+      expect(provider.getSentTransactions()).toEqual([{ txid, txHex }]);
+    });
+  });
 });
