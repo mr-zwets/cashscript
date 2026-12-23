@@ -21,7 +21,11 @@ const RULES_THAT_SKIP_A_CHECK = [
 ];
 
 // These rules replace an opcode and OP_VERIFY by its combined version, and only succeed with a valid signature
-const RULES_THAT_NEED_A_SIGNATURE = ['OP_CHECKSIG OP_VERIFY', 'OP_CHECKDATASIG OP_VERIFY'];
+const RULES_THAT_NEED_A_SIGNATURE = [
+  'OP_CHECKSIG OP_VERIFY',
+  'OP_CHECKDATASIG OP_VERIFY',
+  'OP_ROT OP_SWAP OP_ROT OP_CHECKDATASIG',
+];
 
 const STACK_DEPTH = 20;
 const STACKS_PER_RULE = 50;
@@ -107,6 +111,8 @@ function optimiseWithObligation(asm: string, ip: number, stackIndex: number): { 
 function completeControlFlow(asm: string): string {
   const tokens = asm.split(' ');
   if (tokens.includes('OP_UNTIL')) return `OP_BEGIN ${asm}`;
+  if (tokens[0] === 'OP_ELSE' || tokens[0] === 'OP_ENDIF') return `OP_IF OP_2 ${asm}`;
+  if (tokens.includes('OP_ENDIF')) return asm;
   if (tokens.includes('OP_IF') || tokens.includes('OP_NOTIF')) return `${asm} OP_1 OP_ELSE OP_2 OP_ENDIF`;
   return asm;
 }
