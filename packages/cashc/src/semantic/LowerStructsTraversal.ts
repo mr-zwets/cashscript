@@ -943,7 +943,7 @@ function extractFieldExpression(
     return createSplitIndex(target, field.offset, 1, location, resultType);
   }
 
-  return createSlice(target, field.offset, field.offset + field.size!, location, resultType);
+  return extractMiddle(target, field.offset, field.size!, location, resultType);
 }
 
 function extractSpanExpression(
@@ -973,7 +973,8 @@ function extractSpanExpression(
   }
 
   const endOffset = endField.offset + endField.size!;
-  return createSlice(target, startField.offset, endOffset, location, new BytesType(endOffset - startField.offset));
+  const size = endOffset - startField.offset;
+  return extractMiddle(target, startField.offset, size, location, new BytesType(size));
 }
 
 function extractRelativeField(
@@ -997,7 +998,7 @@ function extractRelativeField(
     return createSplitIndex(currentExpr, gap, 1, location, resultType);
   }
 
-  return createSlice(currentExpr, gap, gap + size!, location, resultType);
+  return extractMiddle(currentExpr, gap, size!, location, resultType);
 }
 
 function createIntLiteral(value: number, location: Location): IntLiteralNode {
@@ -1037,6 +1038,28 @@ function createSplitIndex(
   indexed.location = location;
   indexed.type = resultType;
   return indexed;
+}
+
+// Numbers up to 16 are encoded in a single byte
+const MAX_SINGLE_BYTE_INT = 16;
+
+// Both forms fail if the target is shorter than `offset + size`. Splitting at the offset first is smaller
+// for fields that end after byte 16, because the second split then uses the (small) size of the field.
+function extractMiddle(
+  target: ExpressionNode,
+  offset: number,
+  size: number,
+  location: Location,
+  resultType: Type,
+): ExpressionNode {
+  const end = offset + size;
+  if (end <= MAX_SINGLE_BYTE_INT || size > MAX_SINGLE_BYTE_INT) {
+    return createSlice(target, offset, end, location, resultType);
+  }
+
+  const targetSize = target.type instanceof BytesType ? target.type.bound : undefined;
+  const remainder = createSplitIndex(target, offset, 1, location, new BytesType(targetSize && targetSize - offset));
+  return createSplitIndex(remainder, size, 0, location, resultType);
 }
 
 function createSlice(
