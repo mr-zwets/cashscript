@@ -38,6 +38,7 @@ Options:
   -s, --size                                   Display the size in bytes of the compiled bytecode.
   -S, --skip-enforce-function-parameter-types  Do not enforce function parameter types.
   -L, --skip-enforce-locktime-guard            Do not inject a tx.time guard when tx.locktime is used.
+  --ir                                         Use the experimental CashIR compiler backend, which generates smaller contracts.
   -f, --format <format>                        Specify the format of the output. (choices: "json", "ts", default: "json")
   -?, --help                                   Display help
 ```
@@ -153,6 +154,7 @@ const P2PKH = compileString(source, {
 interface CompilerOptions {
   enforceFunctionParameterTypes?: boolean;
   enforceLocktimeGuard?: boolean;
+  ir?: boolean;
 }
 ```
 
@@ -169,3 +171,13 @@ This option is useful if you are certain that passing in incorrect function para
 The `enforceLocktimeGuard` option controls whether the compiler injects a `require(tx.time >= tx.locktime)` check when `tx.locktime` is used in a function without a `require(tx.time >= ...)` (or in some cases, `require(this.age >= ...)`) check already in scope. By default, it is set to `true`.
 
 If set to `false`, the compiler will not inject this guard. Without a guard, the value of `tx.locktime` is not guaranteed to be enforced by the network, which makes any comparison against `tx.locktime` meaningless and can bypass time-based restrictions in the contract.
+
+#### ir
+
+The `ir` option compiles the contract with CashIR, a new compiler backend that generates smaller contracts. By default, it is set to `false`.
+
+:::caution
+CashIR is experimental. It generates different bytecode, so the same contract has a different address. This bytecode can also change between CashScript releases while the backend is experimental.
+:::
+
+With CashIR, the compiler can remove values that a contract does not need. If you log such a value with `console.log`, it shows `<optimised out>`.

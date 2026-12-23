@@ -1,6 +1,7 @@
 export interface CompilerOptions {
   enforceFunctionParameterTypes?: boolean;
   enforceLocktimeGuard?: boolean;
+  ir?: boolean;
 }
 
 export interface AbiInput {

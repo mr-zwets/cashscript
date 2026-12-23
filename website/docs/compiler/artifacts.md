@@ -81,5 +81,6 @@ interface DebugFrame {
 interface CompilerOptions {
   enforceFunctionParameterTypes?: boolean; // Enforce function parameter types (default: true)
   enforceLocktimeGuard?: boolean; // Enforce the tx.locktime guard (default: true)
+  ir?: boolean; // Use the experimental CashIR compiler backend (only present when it is used)
 }
 ```

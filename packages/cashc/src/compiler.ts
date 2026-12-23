@@ -3,10 +3,12 @@ import {
   Artifact,
   CompilerOptions,
   computeBytecodeFingerprintWithConstructorArgs,
+  DebugFrame,
   generateSourceMap,
   generateSourceTags,
   generateInlineRanges,
   optimiseBytecode,
+  OptimiseBytecodeResult,
   scriptToBytecode,
 } from '@cashscript/utils';
 import fs, { PathLike } from 'fs';
@@ -20,6 +22,7 @@ import { CashScriptWarningListener, defaultWarningListener } from './Warnings.js
 import { parseCode, parsePragmas } from './parser.js';
 import { createDiskResolver, createMemoryResolver, ImportResolver, resolveDependencies } from './dependency-resolution.js';
 import { generateTarget } from './generation/generate.js';
+import { generateTargetWithIR } from './ir/generate.js';
 import { FoldGlobalConstantsTraversal } from './semantic/FoldGlobalConstantsTraversal.js';
 import SymbolTableTraversal from './semantic/SymbolTableTraversal.js';
 import UnusedCodeWarningsTraversal from './semantic/UnusedCodeTraversal.js';
@@ -131,8 +134,33 @@ function compileCode(
   // Dead-code elimination: drop global functions that are never invoked before code generation
   ast = ast.accept(new DeadCodeEliminationTraversal()) as Ast;
 
+  const generated = compilerOptions.ir
+    ? generateTargetWithIR(ast, { ...mergedCompilerOptions, disableInlining })
+    : generateOptimisedTarget(ast, { ...mergedCompilerOptions, disableInlining }, constructorParamLength);
+
+  const debug = {
+    bytecode: binToHex(scriptToBytecode(generated.script)),
+    sourceMap: generateSourceMap(generated.locationData),
+    logs: generated.logs,
+    requires: generated.requires,
+    sourceTags: generateSourceTags(generated.sourceTags) || undefined,
+    functions: generated.frames.length > 0 ? generated.frames : undefined,
+    sources: Object.keys(sources).length > 0 ? sources : undefined,
+    inlineRanges: generateInlineRanges(generated.inlineRanges) || undefined,
+  };
+
+  const fingerprint = computeBytecodeFingerprintWithConstructorArgs(generated.script, constructorParamLength);
+
+  return generateArtifact(ast, generated.script, code, debug, mergedCompilerOptions, fingerprint);
+}
+
+function generateOptimisedTarget(
+  ast: Ast,
+  compilerOptions: InternalCompilerOptions,
+  constructorParamLength: number,
+): OptimiseBytecodeResult & { frames: DebugFrame[] } {
   // Code generation
-  const generated = generateTarget(ast, { ...mergedCompilerOptions, disableInlining });
+  const generated = generateTarget(ast, compilerOptions);
 
   // Bytecode optimisation
   const optimisationResult = optimiseBytecode(
@@ -145,20 +173,7 @@ function compileCode(
     constructorParamLength,
   );
 
-  const debug = {
-    bytecode: binToHex(scriptToBytecode(optimisationResult.script)),
-    sourceMap: generateSourceMap(optimisationResult.locationData),
-    logs: optimisationResult.logs,
-    requires: optimisationResult.requires,
-    sourceTags: generateSourceTags(optimisationResult.sourceTags) || undefined,
-    functions: generated.frames.length > 0 ? generated.frames : undefined,
-    sources: Object.keys(sources).length > 0 ? sources : undefined,
-    inlineRanges: generateInlineRanges(optimisationResult.inlineRanges) || undefined,
-  };
-
-  const fingerprint = computeBytecodeFingerprintWithConstructorArgs(optimisationResult.script, constructorParamLength);
-
-  return generateArtifact(ast, optimisationResult.script, code, debug, mergedCompilerOptions, fingerprint);
+  return { ...optimisationResult, frames: generated.frames };
 }
 
 // Record only known options and fall back to defaults when an option is explicitly passed as undefined
@@ -167,5 +182,7 @@ function mergeCompilerOptions(compilerOptions: CompilerOptions): CompilerOptions
     enforceFunctionParameterTypes:
       compilerOptions.enforceFunctionParameterTypes ?? DEFAULT_COMPILER_OPTIONS.enforceFunctionParameterTypes,
     enforceLocktimeGuard: compilerOptions.enforceLocktimeGuard ?? DEFAULT_COMPILER_OPTIONS.enforceLocktimeGuard,
+    // Only recorded when used, so that existing artifacts do not change
+    ...(compilerOptions.ir ? { ir: true } : {}),
   };
 }
