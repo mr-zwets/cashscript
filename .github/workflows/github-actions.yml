@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - 'master'
+      - 'feat/speedrun-vnext'
       # - 'next'
 
   pull_request:

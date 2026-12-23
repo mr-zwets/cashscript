@@ -69,10 +69,13 @@ The compilation flow in `compiler.ts`:
 
 1. **Lexing/Parsing** — ANTLR4 grammar (`src/grammar/CashScript.g4`) → parse tree
 2. **AST Building** — `AstBuilder` converts parse tree → typed AST (`src/ast/`)
-3. **Semantic Analysis** — Three traversals in order:
+3. **Semantic Analysis** — The main traversals in order:
    - `SymbolTableTraversal` — resolve identifiers and scopes
    - `TypeCheckTraversal` — type checking
    - `EnsureFinalRequireTraversal` — validate contract structure
+   - `UncheckedPathWarningsTraversal` — warn about functions that can be spent without passing a require
+   - `RecordUnsafeCastsTraversal` — record the lengths that unsafe casts rely on as proof obligations
+   - `LowerStructsTraversal` — turn structs into plain bytes operations, so code generation doesn't know about structs
 4. **Code Generation** — `GenerateTargetTraversal` (`src/generation/`) emits bytecode opcodes, source maps, console logs, requires, and source tags
 5. **Optimization** — `optimiseBytecode` (`utils/src/script.ts`) applies peephole optimizations, adjusting source maps and metadata indices
 6. **Artifact Generation** — produces the final JSON artifact with bytecode, ABI, debug info
@@ -84,15 +87,18 @@ The compiler uses the **visitor pattern** throughout — AST nodes accept traver
 - `Contract` — loads compiled artifacts, instantiates with constructor args
 - `TransactionBuilder` — builds and signs Bitcoin Cash transactions
 - Network providers: `ElectrumNetworkProvider`, `MockNetworkProvider`
+- `pure-eval.ts` — runs pure functions of an artifact off-chain (`contract.eval`)
 - `src/libauth-template/` — integrates with `@bitauth/libauth` for transaction evaluation and debugging
 
 ### Utils (`@cashscript/utils`)
 
 Shared between compiler and SDK:
+
 - `artifact.ts` — artifact type definitions, `DebugInformation` structure
 - `script.ts` — bytecode optimization, opcode manipulation
 - `source-map.ts` — source map encoding/decoding (format: `sl:sc:el:ec:h` per opcode, `;`-separated, with field inheritance compression)
 - `bitauth-script.ts` — formats bytecode as human-readable BitAuth script (used in debugging)
+- `struct-codec.ts` — encodes and decodes structs outside of a contract
 - `types.ts` — shared types including `SourceTagKind`, `SourceTagEntry`
 - `optimisations.ts` — peephole optimization rules
 

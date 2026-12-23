@@ -316,7 +316,24 @@
         "withtime",
         "XBVJRKV",
         "zapit",
-        "zwets"
+        "zwets",
+        "aabb",
+        "aabbcc",
+        "aabbccdd",
+        "ddccbbaa",
+        "debtt",
+        "denom",
+        "destr",
+        "ffab",
+        "ffffffffffcafe",
+        "MULT",
+        "noncee",
+        "cashir",
+        "speedrun",
+        "throughs",
+        "Unreach",
+        "varint",
+        "xzzzzzzzzzzzzzzzz"
     ],
     "ignorePaths": [
         // Do not spellcheck NPM files
