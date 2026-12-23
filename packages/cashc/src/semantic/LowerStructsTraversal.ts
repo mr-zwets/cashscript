@@ -382,12 +382,7 @@ export class LowerStructsTraversal extends AstTraversal {
       this.pendingStatements.push(createTempVarDef(discardSymbol, loweredTarget, node.location));
     }
 
-    if (
-      !this.canHoistStatements &&
-      unchangedCount > 1 &&
-      !(loweredTarget instanceof IdentifierNode) &&
-      !isPureExpression(loweredTarget)
-    ) {
+    if (!this.canHoistStatements && unchangedCount > 1 && !isPureExpression(loweredTarget)) {
       throw new InvalidStructOperationError(
         node,
         "Cannot evaluate potentially side-effecting receiver of '.with()' multiple times inside a loop header; " +
@@ -396,7 +391,7 @@ export class LowerStructsTraversal extends AstTraversal {
     }
 
     let reusableTarget: ExpressionNode = loweredTarget;
-    if (unchangedCount > 1 && !(loweredTarget instanceof IdentifierNode) && this.canHoistStatements) {
+    if (unchangedCount > 1 && !isVariable(loweredTarget) && this.canHoistStatements) {
       const tempSymbol = this.hoistTemp(loweredTarget, structType.underlyingType, node.location);
       reusableTarget = createTempRef(tempSymbol, node.location);
     }
@@ -825,14 +820,27 @@ function isPureExpression(node: ExpressionNode): boolean {
 // Ensures single-element struct lowering always carries a BytesType (even when the sole field
 // is pubkey/sig/datasig), so downstream `int(SinglePubkeyStruct(...))` emits OP_BIN2NUM.
 function wrapAsBytes(expression: ExpressionNode, targetType: BytesType, location: Location): ExpressionNode {
-  if (expression.type instanceof BytesType) {
-    expression.type = targetType;
-    return expression;
-  }
+  if (expression.type instanceof BytesType) return withType(expression, targetType, location);
+  return createUnsafeCast(targetType, expression, location);
+}
 
-  const cast = new CastNode(targetType, expression, true);
+// Changes the type without adding opcodes. The type of a cast decides what it compiles to, so casts can't be changed.
+function withType(expression: ExpressionNode, type: Type, location: Location): ExpressionNode {
+  if (expression instanceof CastNode) return createUnsafeCast(type, expression, location);
+  expression.type = type;
+  return expression;
+}
+
+function createUnsafeCast(type: Type, expression: ExpressionNode, location: Location): CastNode {
+  const cast = new CastNode(type, expression, true);
   cast.location = location;
   return cast;
+}
+
+// Unsafe casts don't add opcodes, so an unsafe cast of a variable can be repeated like the variable itself
+function isVariable(node: ExpressionNode): boolean {
+  if (node instanceof CastNode && node.isUnsafe) return isVariable(node.expression);
+  return node instanceof IdentifierNode;
 }
 
 function buildWithSegments(structType: StructType, updatesByIndex: Map<number, ExpressionNode>): Segment[] {
@@ -930,8 +938,7 @@ function extractFieldExpression(
   const isLast = fieldIndex === structType.fields.length - 1;
 
   if (isFirst && isLast) {
-    target.type = resultType;
-    return target;
+    return withType(target, resultType, location);
   }
 
   if (isFirst) {
@@ -985,8 +992,7 @@ function extractRelativeField(
   resultType: Type,
 ): ExpressionNode {
   if (gap === 0 && isLastInStruct) {
-    currentExpr.type = resultType;
-    return currentExpr;
+    return withType(currentExpr, resultType, location);
   }
 
   if (gap === 0) {
@@ -1177,9 +1183,6 @@ function cloneExpression(node: ExpressionNode): ExpressionNode {
   if (node instanceof CastNode) {
     const clone = new CastNode(node.type, cloneExpression(node.expression), node.isUnsafe);
     clone.location = node.location;
-    if (node.proofObligation) {
-      clone.proofObligation = { ...node.proofObligation };
-    }
     return clone;
   }
 

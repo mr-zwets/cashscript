@@ -58,4 +58,14 @@ describe('proof obligations of unsafe casts', () => {
     const { bytecode } = compileString(contract('bytes x', 'require(unsafe_bytes4(x) == 0x01020304);'));
     expect(bytecode).toEqual('01020304 OP_EQUAL');
   });
+
+  it('lists an unsafe struct once and does not change the bytecode when it is used several times', () => {
+    const struct = 'struct State { bytes2 a; bytes2 b; bytes2 c; }';
+    const unsafe = struct + contract('bytes x, bytes2 v', 'require(State.unsafe(x).with({ b: v }) == 0x010209090506);');
+    const certain = struct + contract('State x, bytes2 v', 'require(x.with({ b: v }) == 0x010209090506);');
+    const options = { enforceFunctionParameterTypes: false };
+
+    expect(compileString(unsafe, options).bytecode).toEqual(compileString(certain, options).bytecode);
+    expect(obligationsOf(unsafe)).toEqual([expect.objectContaining({ type: 'State', bytes: 6 })]);
+  });
 });

@@ -32,7 +32,10 @@ export class UnusedAssignmentWarning extends CashScriptWarning {
 
 export class UncheckedPathWarning extends CashScriptWarning {
   constructor(public functionDefinition: FunctionDefinitionNode) {
-    super(functionDefinition, `Function '${functionDefinition.name}' can be spent without passing any require statement`);
+    super(
+      functionDefinition,
+      `Function '${functionDefinition.name}' may be spendable without passing any require statement`,
+    );
   }
 }
 

@@ -128,8 +128,8 @@ export function explicitlyCastable(from?: Type, to?: Type): boolean {
     if (to.bound === undefined) return true;
 
     if (from instanceof BytesType) {
-      // Can freely cast from unbounded bytes
-      if (from.bound === undefined) return true;
+      // Can freely cast from unbounded bytes, and from empty bytes (e.g. `unsafe_bytes32(0x)` for "no token category")
+      if (from.bound === undefined || from.bound === 0) return true;
       // Can only cast bounded bytes to bounded bytes if bounds are equal
       return from.bound === to.bound;
     }

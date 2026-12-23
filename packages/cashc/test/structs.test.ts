@@ -2024,3 +2024,64 @@ contract Test() {
     });
   });
 });
+
+describe('using structs together with other types', () => {
+  const bytecodeOf = (definition: string, parameters: string, body: string): string =>
+    compileString(`${definition} contract Test() { function spend(${parameters}) { ${body} } }`).bytecode;
+
+  it.each([
+    ['more than one field', 'struct State { bytes4 a; bytes4 b; }'],
+    ['a single field', 'struct State { bytes8 a; }'],
+  ])('does not change a cast value when an unsafe cast to a struct with %s is added', (_, definition) => {
+    const withStruct = bytecodeOf(definition, 'int n, bytes x', 'require(State.unsafe(bytes(n)) == x);');
+    expect(withStruct).toBe(bytecodeOf('', 'int n, bytes x', 'require(bytes(n) == x);'));
+  });
+
+  it('does not change a cast value when the only field is read or destructured', () => {
+    const definition = 'struct State { bytes8 a; }';
+    const expected = bytecodeOf('', 'int n, bytes x', 'require(bytes(n) == x);');
+    expect(bytecodeOf(definition, 'int n, bytes x', 'require(State.unsafe(bytes(n)).a == x);')).toBe(expected);
+    expect(
+      bytecodeOf(definition, 'int n, bytes x', 'State { a } = State.unsafe(bytes(n)); require(a == x);').replace(
+        ' OP_NIP',
+        '',
+      ),
+    ).not.toContain('OP_NUM2BIN');
+  });
+
+  it('reads fields with a name that starts like a built-in member', () => {
+    const names = [
+      'withdrawn',
+      'valueX',
+      'lengthX',
+      'splitRatio',
+      'sliced',
+      'tokenAmountLeft',
+      'value',
+      'unsafe',
+      'check',
+      'reversed',
+    ];
+    names.forEach((name) => {
+      const definition = `struct State { bytes4 ${name}; byte other; }`;
+      expect(bytecodeOf(definition, 'State s, bytes4 x', `require(s.${name} == x);`)).toBe(
+        bytecodeOf('', 'bytes5 s, bytes4 x', 'require(s.split(4)[0] == x);'),
+      );
+    });
+  });
+
+  it('compares a struct with a dynamic tail to a literal', () => {
+    const definition = 'struct State { byte a; bytes tail; }';
+    expect(bytecodeOf(definition, 'bytes x', 'require(State.unsafe(x) == 0x0102);')).toBe('0102 OP_EQUAL');
+    expect(() => bytecodeOf('struct A { bytes4 a; } ', 'A a', 'require(a == 0x0102);')).toThrow(/bytes2/);
+    expect(() =>
+      bytecodeOf('struct A { byte a; bytes b; } struct B { byte a; bytes b; }', 'A a, B b', 'require(a == b);'),
+    ).toThrow();
+  });
+
+  it('allows casting empty bytes to any length', () => {
+    expect(bytecodeOf('', 'bytes x', 'bytes32 category = unsafe_bytes32(0x); require(x == category);')).toBe(
+      'OP_0 OP_EQUAL',
+    );
+  });
+});

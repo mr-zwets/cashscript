@@ -36,27 +36,27 @@ topLevelDefinition
     ;
 
 structDefinition
-    : 'struct' ident '{' structFieldDefinition* '}'
+    : 'struct' Identifier '{' structFieldDefinition* '}'
     ;
 
 structFieldDefinition
-    : typeName ident ';'
+    : typeName Identifier ';'
     ;
 
 globalFunctionDefinition
-    : 'function' ident parameterList ('returns' '(' typeName (',' typeName)* ')')? functionBody
+    : 'function' Identifier parameterList ('returns' '(' typeName (',' typeName)* ')')? functionBody
     ;
 
 constantDefinition
-    : typeName 'constant' ident '=' expression ';'
+    : typeName 'constant' Identifier '=' expression ';'
     ;
 
 contractDefinition
-    : 'contract' ident parameterList '{' contractFunctionDefinition* '}'
+    : 'contract' Identifier parameterList '{' contractFunctionDefinition* '}'
     ;
 
 contractFunctionDefinition
-    : 'function' ident parameterList functionBody
+    : 'function' Identifier parameterList functionBody
     ;
 
 functionBody
@@ -68,7 +68,7 @@ parameterList
     ;
 
 parameter
-    : typeName modifier* ident
+    : typeName modifier* Identifier
     ;
 
 block
@@ -107,7 +107,7 @@ controlStatement
     ;
 
 variableDefinition
-    : typeName modifier* ident '=' expression
+    : typeName modifier* Identifier '=' expression
     ;
 
 tupleAssignment
@@ -116,22 +116,22 @@ tupleAssignment
     ;
 
 tupleTarget
-    : typeName modifier* ident
-    | ident
+    : typeName modifier* Identifier
+    | Identifier
     ;
 
 structDestructuring
-    : ident '{' (structDestructuringTarget (',' structDestructuringTarget)* ','?)? '}' '=' expression
+    : Identifier '{' (structDestructuringTarget (',' structDestructuringTarget)* ','?)? '}' '=' expression
     ;
 
 structDestructuringTarget
-    : modifier* ident
-    | ident ':' modifier* ident
+    : modifier* Identifier
+    | Identifier ':' modifier* Identifier
     ;
 
 assignStatement
-    : ident op=('=' | '+=' | '-=') expression
-    | ident op=('++' | '--')
+    : Identifier op=('=' | '+=' | '-=') expression
+    | Identifier op=('++' | '--')
     ;
 
 timeOpStatement
@@ -178,7 +178,7 @@ requireMessage
     ;
 
 consoleParameter
-    : ident
+    : Identifier
     | literal
     ;
 
@@ -187,7 +187,7 @@ consoleParameterList
     ;
 
 functionCall
-    : ident expressionList // Built-in global functions and user-defined global functions
+    : Identifier expressionList // Built-in global functions and user-defined global functions
     ;
 
 expressionList
@@ -197,11 +197,11 @@ expressionList
 expression
     : '(' expression ')' # Parenthesised
     | typeCast '(' castable=expression ','? ')' # Cast
-    | ident '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructLiteral
-    | ident '.' 'unsafe' expressionList # UnsafeStructCast
-    | ident '.' 'check' expressionList # CheckedStructCast
+    | Identifier '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructLiteral
+    | Identifier '.unsafe' expressionList # UnsafeStructCast
+    | Identifier '.check' expressionList # CheckedStructCast
     | functionCall # FunctionCallExpression
-    | 'new' ident expressionList #Instantiation
+    | 'new' Identifier expressionList #Instantiation
     | expression '[' index=NumberLiteral ']' # TupleIndexOp
     | scope='tx.outputs' '[' expression ']' op=('.value' | '.lockingBytecode' | '.tokenCategory' | '.nftCommitment' | '.tokenAmount') # UnaryIntrospectionOp
     | scope='tx.inputs' '[' expression ']' op=('.value' | '.lockingBytecode' | '.outpointTransactionHash' | '.outpointIndex' | '.unlockingBytecode' | '.sequenceNumber' | '.tokenCategory' | '.nftCommitment' | '.tokenAmount') # UnaryIntrospectionOp
@@ -209,7 +209,7 @@ expression
     | left=expression op='.split' '(' right=expression ')' # BinaryOp
     | element=expression '.slice' '(' start=expression ',' end=expression ')' # Slice
     | expression '.with' '(' '{' (structFieldInit (',' structFieldInit)* ','?)? '}' ')' # StructWith
-    | expression ('.' ident | memberToken) # FieldAccess
+    | expression ('.' Identifier | memberToken) # FieldAccess
     | op=('!' | '-' | '~') expression # UnaryOp
     | left=expression op=('*' | '/' | '%') right=expression # BinaryOp
     | left=expression op=('+' | '-') right=expression # BinaryOp
@@ -223,12 +223,12 @@ expression
     | left=expression op='||' right=expression # BinaryOp
     | '[' (expression (',' expression)* ','?)? ']' # Array
     | NullaryOp # NullaryOp
-    | ident # Identifier
+    | Identifier # Identifier
     | literal # LiteralExpression
     ;
 
 structFieldInit
-    : ident ':' expression
+    : Identifier ':' expression
     ;
 
 memberToken
@@ -241,6 +241,9 @@ memberToken
     | '.tokenCategory'
     | '.nftCommitment'
     | '.tokenAmount'
+    | '.unsafe'
+    | '.check'
+    | MemberName
     ;
 
 modifier
@@ -264,13 +267,7 @@ typeName
     : PrimitiveType
     | BoundedBytes
     | UnboundedBytes
-    | ident
-    ;
-
-ident
-    : Identifier
-    | 'unsafe'
-    | 'check'
+    | Identifier
     ;
 
 typeCast
@@ -357,6 +354,11 @@ NullaryOp
     | 'tx.outputs.length'
     | 'tx.version'
     | 'tx.locktime'
+    ;
+
+// Without this token, a field such as `.withdrawn` would be read as `.with` followed by `drawn`
+MemberName
+    : '.' [a-zA-Z] [a-zA-Z0-9_]*
     ;
 
 Identifier
