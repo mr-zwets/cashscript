@@ -70,6 +70,7 @@ export function factorBranches(
         out.push(...stmt.thenBlock.statements);
         for (const p of stmt.phis) {
           remap.set(p.id, p.thenVal);
+          out.push({ kind: 'KeepAlive', value: p.thenVal, location: stmt.location });
         }
         changed = true;
         continue;
@@ -121,6 +122,7 @@ export function factorBranches(
         }
         for (const p of stmt.phis) {
           remap.set(p.id, p.thenVal);
+          out.push({ kind: 'KeepAlive', value: p.thenVal, location: stmt.location });
         }
         out.push(...sunkSuffix);
         changed = true;

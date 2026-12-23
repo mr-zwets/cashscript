@@ -24,7 +24,6 @@ import {
   IRBlock,
   IRContract,
   IRFunction,
-  IRLoopStmt,
   IRNode,
   IRStatement,
   isCheapReemit,
@@ -136,14 +135,12 @@ export function optimizeIRFunction(fn: IRFunction, paramMaxIntBytes?: Map<ValueI
     eliminateDeadCode(fn);
   }
 
-  // Pass 5: Loop-Invariant Code Motion (LICM)
-  runLICM(fn);
-
-  // Pass 5.5: Re-run dead-code & KeepAlive cleanup now that loop.hoisted is populated
+  // Pass 5: Re-run dead-code & KeepAlive cleanup after the branch and loop transforms
   eliminateDeadCode(fn);
 
   // Pass 5.75: Lazy branch sinking & enhanced KeepAlive cleanup
   runLazyBranchSinking(fn);
+  if (hasDeadPhi(fn)) eliminateDeadCode(fn);
 
   // Pass 6: Profitability analysis for materializing shared subexpressions
   computeMaterializedHints(fn);
@@ -151,6 +148,11 @@ export function optimizeIRFunction(fn: IRFunction, paramMaxIntBytes?: Map<ValueI
   // Pass 6.5: Loop-body live-range-aware Require scheduling (header-only checks before split chains)
   if (scheduleLoopBodyRequires(fn)) {
     computeMaterializedHints(fn);
+  }
+
+  // The scheduler skips dead phis, so a check in one of their values would be lost without an error
+  if (hasDeadPhi(fn)) {
+    throw new Error(`CashIR internal error: function ${fn.name} still has an unused phi after optimisation`);
   }
 
   return fn;
@@ -1225,10 +1227,16 @@ function foldConstantsAndSimplifications(fn: IRFunction, paramMaxIntBytes?: Map<
         if (condC?.kind === 'bool') {
           if (condC.value) {
             nextStmts.push(...stmt.thenBlock.statements);
-            for (const phi of stmt.phis) remap.set(phi.id, resolve(phi.thenVal));
+            for (const phi of stmt.phis) {
+              remap.set(phi.id, resolve(phi.thenVal));
+              nextStmts.push({ kind: 'KeepAlive', value: resolve(phi.thenVal), location: stmt.location });
+            }
           } else {
             if (stmt.elseBlock) nextStmts.push(...stmt.elseBlock.statements);
-            for (const phi of stmt.phis) remap.set(phi.id, resolve(phi.elseVal));
+            for (const phi of stmt.phis) {
+              remap.set(phi.id, resolve(phi.elseVal));
+              nextStmts.push({ kind: 'KeepAlive', value: resolve(phi.elseVal), location: stmt.location });
+            }
           }
           continue;
         }
@@ -3029,7 +3037,10 @@ function simplifyWithDominatingFacts(fn: IRFunction): void {
           }
           const elseMemo = new Map<ValueId, ValueId>();
           for (const phi of stmt.phis) {
-            if (elseNonZero.size > 0 || elseBounds.size > checkedParamBounds.size) {
+            if (!stmt.elseBlock) {
+              // Without an else block, this value is evaluated before the branch, so facts of the condition don't hold
+              phi.elseVal = rw(phi.elseVal);
+            } else if (elseNonZero.size > 0 || elseBounds.size > checkedParamBounds.size) {
               phi.elseVal = rewriteExpr(phi.elseVal, elseNonZero, elseBounds, elseMemo);
             }
           }
@@ -4027,7 +4038,24 @@ function collectObservedSliceIds(
   return observed;
 }
 
-function eliminateDeadCode(fn: IRFunction): void {
+function hasDeadPhi(fn: IRFunction): boolean {
+  const directUses = computeDirectPhiUses(fn);
+  const blockHasDeadPhi = (block: IRBlock): boolean =>
+    block.statements.some((stmt) => {
+      if (stmt.kind === 'Branch') {
+        if (stmt.phis.some((phi) => !directUses.has(phi.id))) return true;
+        return blockHasDeadPhi(stmt.thenBlock) || (stmt.elseBlock !== undefined && blockHasDeadPhi(stmt.elseBlock));
+      }
+      if (stmt.kind === 'Loop') {
+        if (stmt.phis.some((phi) => !directUses.has(phi.id) && !directUses.has(phi.exitId))) return true;
+        return blockHasDeadPhi(stmt.body);
+      }
+      return false;
+    });
+  return blockHasDeadPhi(fn.body);
+}
+
+function eliminateDeadCode(fn: IRFunction, round = 0): void {
   const checkedParamBounds = collectCheckedParamBounds(fn);
   const identity = (id: ValueId): ValueId => id;
   const isTotalInFn = (id: ValueId): boolean => isDeeplyTotalWithBounds(fn, identity, id, checkedParamBounds);
@@ -4066,52 +4094,75 @@ function eliminateDeadCode(fn: IRFunction): void {
   stripTotalKeepAlives(fn.body);
 
   // 1. Dead Phi elimination (fixpoint)
-  const pruneBlockPhis = (block: IRBlock, directUses: Set<ValueId>): boolean => {
-    let prunedAny = false;
-    for (const stmt of block.statements) {
-      if (stmt.kind === 'Branch') {
-        if (pruneBlockPhis(stmt.thenBlock, directUses)) prunedAny = true;
-        if (stmt.elseBlock && pruneBlockPhis(stmt.elseBlock, directUses)) prunedAny = true;
-        const keptPhis = [];
-        for (const phi of stmt.phis) {
-          if (directUses.has(phi.id)) {
-            keptPhis.push(phi);
-          } else {
-            // Preserve side-effecting/trapping evaluations from dead branch reassignments
-            if (!isTotalInFn(phi.thenVal)) {
-              insertKeepAlive(fn, stmt.thenBlock, phi.thenVal, stmt.location);
-            }
-            if (stmt.elseBlock && !isTotalInFn(phi.elseVal)) {
-              insertKeepAlive(fn, stmt.elseBlock, phi.elseVal, stmt.location);
-            }
-            prunedAny = true;
-          }
-        }
-        stmt.phis = keptPhis;
-      } else if (stmt.kind === 'Loop') {
-        if (pruneBlockPhis(stmt.body, directUses)) prunedAny = true;
-        const keptPhis = [];
-        for (const phi of stmt.phis) {
-          if (directUses.has(phi.id) || directUses.has(phi.exitId)) {
-            keptPhis.push(phi);
-          } else {
-            if (!isTotalInFn(phi.nextVal)) {
-              insertKeepAlive(fn, stmt.body, phi.nextVal, stmt.location);
-            }
-            prunedAny = true;
-          }
-        }
-        stmt.phis = keptPhis;
-      }
-    }
-    return prunedAny;
+  // Reassignments that feed a dead phi can still fail, so these are preserved with a KeepAlive. That KeepAlive can use
+  // other phis (or the phi itself), so all KeepAlives are inserted and liveness is recomputed before any phi is removed.
+  const guardedPhis = new Set<ValueId>();
+  const guardDeadPhi = (value: ValueId, block: IRBlock, location?: IRStatement['location']): boolean => {
+    if (isTotalInFn(value)) return false;
+    insertKeepAlive(fn, block, value, location);
+    return true;
   };
 
-  let changed = true;
-  while (changed) {
-    const directUses = computeDirectPhiUses(fn);
-    changed = pruneBlockPhis(fn.body, directUses);
+  const guardDeadPhis = (block: IRBlock, directUses: Set<ValueId>): boolean => {
+    let insertedAny = false;
+    const guardedStatements: IRStatement[] = [];
+
+    for (const stmt of block.statements) {
+      // Loop variables get their initial value before the loop, and without an else block the value of a variable
+      // is evaluated before the branch, so these are preserved in front of the statement
+      const valuesBeforeStmt: ValueId[] = [];
+
+      if (stmt.kind === 'Branch') {
+        if (guardDeadPhis(stmt.thenBlock, directUses)) insertedAny = true;
+        if (stmt.elseBlock && guardDeadPhis(stmt.elseBlock, directUses)) insertedAny = true;
+        for (const phi of stmt.phis) {
+          if (directUses.has(phi.id) || guardedPhis.has(phi.id)) continue;
+          if (guardDeadPhi(phi.thenVal, stmt.thenBlock, stmt.location)) insertedAny = true;
+          if (!stmt.elseBlock) valuesBeforeStmt.push(phi.elseVal);
+          else if (guardDeadPhi(phi.elseVal, stmt.elseBlock, stmt.location)) insertedAny = true;
+          guardedPhis.add(phi.id);
+        }
+      } else if (stmt.kind === 'Loop') {
+        if (guardDeadPhis(stmt.body, directUses)) insertedAny = true;
+        for (const phi of stmt.phis) {
+          if (directUses.has(phi.id) || directUses.has(phi.exitId) || guardedPhis.has(phi.id)) continue;
+          valuesBeforeStmt.push(phi.initVal);
+          if (guardDeadPhi(phi.nextVal, stmt.body, stmt.location)) insertedAny = true;
+          guardedPhis.add(phi.id);
+        }
+      }
+
+      for (const value of valuesBeforeStmt) {
+        if (isTotalInFn(value)) continue;
+        guardedStatements.push({ kind: 'KeepAlive', value, location: stmt.location });
+        insertedAny = true;
+      }
+      guardedStatements.push(stmt);
+    }
+
+    // guardDeadPhi only adds statements to nested blocks, so this block did not change in the meantime
+    block.statements = guardedStatements;
+    return insertedAny;
+  };
+
+  const pruneDeadPhis = (block: IRBlock, directUses: Set<ValueId>): void => {
+    for (const stmt of block.statements) {
+      if (stmt.kind === 'Branch') {
+        pruneDeadPhis(stmt.thenBlock, directUses);
+        if (stmt.elseBlock) pruneDeadPhis(stmt.elseBlock, directUses);
+        stmt.phis = stmt.phis.filter((phi) => directUses.has(phi.id));
+      } else if (stmt.kind === 'Loop') {
+        pruneDeadPhis(stmt.body, directUses);
+        stmt.phis = stmt.phis.filter((phi) => directUses.has(phi.id) || directUses.has(phi.exitId));
+      }
+    }
+  };
+
+  let directUses = computeDirectPhiUses(fn);
+  while (guardDeadPhis(fn.body, directUses)) {
+    directUses = computeDirectPhiUses(fn);
   }
+  pruneDeadPhis(fn.body, directUses);
 
   // 2. Drop redundant KeepAlive statements recursively across blocks & nested branches/loops
   const collectExprInto = (id: ValueId, target: Set<ValueId>, validatedNums?: Set<ValueId>): void => {
@@ -4454,7 +4505,14 @@ function eliminateDeadCode(fn: IRFunction): void {
     }
   };
 
-  stripRedundantKeepAlives(fn.body, new Set(), new Set());
+  // After a few rounds, all KeepAlives are kept, so that no phi can become dead again
+  if (round < 3) stripRedundantKeepAlives(fn.body, new Set(), new Set());
+
+  // Dropping or reducing a KeepAlive can remove the last use of a phi, whose values then have to be guarded as well
+  if (hasDeadPhi(fn)) {
+    eliminateDeadCode(fn, round + 1);
+    return;
+  }
 
   // 3. Prune unreachable IR nodes (keep entryStack Params and live Phis)
   const counts = computeUseCounts(fn);
@@ -4565,250 +4623,6 @@ function computeDirectPhiUses(fn: IRFunction): Set<ValueId> {
   }
 
   return live;
-}
-
-/**
- * Loop-Invariant Code Motion (LICM):
- * Hoists pure, profitable loop-invariant subexpressions (e.g. constructor math,
- * constant introspection reads, large multi-use constants) before `OP_BEGIN`.
- */
-function runLICM(fn: IRFunction): void {
-  const visitBlock = (block: IRBlock, outerVariant: Set<ValueId>): void => {
-    for (const stmt of block.statements) {
-      if (stmt.kind === 'Branch') {
-        visitBlock(stmt.thenBlock, outerVariant);
-        if (stmt.elseBlock) visitBlock(stmt.elseBlock, outerVariant);
-      } else if (stmt.kind === 'Loop') {
-        const loopVariant = collectLoopVariantIds(fn, stmt, outerVariant);
-        // Recurse into inner loops first
-        visitBlock(stmt.body, loopVariant);
-        hoistLoopInvariants(fn, stmt, loopVariant);
-      }
-    }
-  };
-
-  visitBlock(fn.body, new Set());
-}
-
-function collectLoopVariantIds(fn: IRFunction, loop: IRLoopStmt, outerVariant: Set<ValueId>): Set<ValueId> {
-  const variant = new Set<ValueId>(outerVariant);
-  for (const phi of loop.phis) {
-    variant.add(phi.id);
-    variant.add(phi.exitId);
-  }
-  const collectInnerPhis = (block: IRBlock): void => {
-    for (const s of block.statements) {
-      if (s.kind === 'Branch') {
-        for (const p of s.phis) variant.add(p.id);
-        collectInnerPhis(s.thenBlock);
-        if (s.elseBlock) collectInnerPhis(s.elseBlock);
-      } else if (s.kind === 'Loop') {
-        for (const p of s.phis) {
-          variant.add(p.id);
-          variant.add(p.exitId);
-        }
-        collectInnerPhis(s.body);
-      }
-    }
-  };
-  collectInnerPhis(loop.body);
-
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [id, node] of fn.values) {
-      if (variant.has(id)) continue;
-      const ops = getNodeOperands(node);
-      if (ops.some((op) => variant.has(op))) {
-        variant.add(id);
-        changed = true;
-      }
-    }
-  }
-  return variant;
-}
-
-function isLoopGuaranteedToEnter(fn: IRFunction, loop: IRLoopStmt): boolean {
-  if (loop.loopKind === 'doWhile') return true;
-  // Evaluate simple constant comparison condition on initial phi values (e.g. `for (int k = 0; k < 254; k++)`)
-  const initMap = new Map<ValueId, ValueId>();
-  for (const phi of loop.phis) initMap.set(phi.id, phi.initVal);
-
-  const evalInitConst = (id: ValueId): ConstValue | undefined => {
-    const mapped = initMap.get(id) ?? id;
-    const node = fn.values.get(mapped);
-    if (!node) return undefined;
-    if (node.kind === 'Const') return node.value;
-    if (node.kind === 'Binary') {
-      const lc = evalInitConst(node.left);
-      const rc = evalInitConst(node.right);
-      if (lc && rc) return foldBinaryConstants(node, lc, rc);
-    }
-    return undefined;
-  };
-
-  const c = evalInitConst(loop.condition);
-  return c?.kind === 'bool' && c.value === true;
-}
-
-function hoistLoopInvariants(fn: IRFunction, loop: IRLoopStmt, variant: Set<ValueId>): void {
-  const checkedParamBounds = collectCheckedParamBounds(fn);
-  const identity = (id: ValueId): ValueId => id;
-  const bodyAlwaysRuns = isLoopGuaranteedToEnter(fn, loop);
-
-  // Count how many times each expression is used inside the loop + track whether it's unconditionally executed
-  const loopUseCounts = new Map<ValueId, number>();
-  const uncondInLoop = new Set<ValueId>();
-
-  const scanExpr = (id: ValueId, isUncond: boolean, visited = new Set<ValueId>()): void => {
-    loopUseCounts.set(id, (loopUseCounts.get(id) ?? 0) + 1);
-    if (isUncond) uncondInLoop.add(id);
-    if (visited.has(id)) return;
-    visited.add(id);
-    const node = fn.values.get(id);
-    if (!node) return;
-    for (const opId of getNodeOperands(node)) scanExpr(opId, isUncond, visited);
-  };
-
-  const scanBlock = (block: IRBlock, isUncond: boolean): void => {
-    for (const stmt of block.statements) {
-      if (stmt.kind === 'Require') scanExpr(stmt.condition, isUncond);
-      else if (stmt.kind === 'TimeCheck') scanExpr(stmt.value, isUncond);
-      else if (stmt.kind === 'KeepAlive') scanExpr(stmt.value, isUncond);
-      else if (stmt.kind === 'Log') {
-        for (const arg of stmt.args) {
-          if (arg.kind === 'value') scanExpr(arg.value, isUncond);
-        }
-      } else if (stmt.kind === 'UserCallStmt') {
-        for (const a of stmt.args) scanExpr(a, isUncond);
-      } else if (stmt.kind === 'Branch') {
-        scanExpr(stmt.condition, isUncond);
-        scanBlock(stmt.thenBlock, false);
-        if (stmt.elseBlock) scanBlock(stmt.elseBlock, false);
-        for (const p of stmt.phis) {
-          scanExpr(p.thenVal, false);
-          scanExpr(p.elseVal, false);
-        }
-      } else if (stmt.kind === 'Loop') {
-        for (const h of stmt.hoisted) scanExpr(h, isUncond);
-        for (const p of stmt.phis) {
-          scanExpr(p.initVal, isUncond);
-          scanExpr(p.nextVal, false);
-        }
-        scanExpr(stmt.condition, isUncond && stmt.loopKind !== 'doWhile');
-        scanBlock(stmt.body, false);
-      }
-    }
-  };
-
-  // Loop condition runs unconditionally before the loop body ONLY for `while`/`for` loops.
-  // For `do..while`, the body runs first (and may `require(...)` before the condition is evaluated).
-  scanExpr(loop.condition, loop.loopKind !== 'doWhile');
-  scanBlock(loop.body, bodyAlwaysRuns);
-  for (const phi of loop.phis) {
-    scanExpr(phi.nextVal, bodyAlwaysRuns);
-  }
-
-  // Estimate live stack depth inside the loop to avoid hoisting onto ultra-deep stacks (like Miller's 25+ slots)
-  const livePhiCount = loop.phis.length;
-  const isDeepLoop = livePhiCount >= 8;
-
-  const candidates = new Set<ValueId>();
-  for (const [id, uses] of loopUseCounts) {
-    if (variant.has(id)) continue;
-    const node = fn.values.get(id);
-    if (!node) continue;
-    if (node.kind === 'Param' || node.kind === 'Phi' || node.kind === 'Split' || node.kind === 'CallPart') continue;
-    if (node.kind === 'UserCall' && !node.isPure) continue;
-
-    // Safety check: must either be total OR guaranteed to execute at least once unconditionally
-    const safeToHoist = isDeeplyTotalWithBounds(fn, identity, id, checkedParamBounds) || uncondInLoop.has(id);
-    if (!safeToHoist) continue;
-
-    const cost = estimateReemitCost(id, fn.values);
-    if (node.kind === 'Const') {
-      // Never hoist a constant used only once inside a loop (adds OP_PICK bytes + depth tax)
-      if (cost >= 4 && uses >= 2 && !isDeepLoop) {
-        candidates.add(id);
-      }
-      continue;
-    }
-
-    if (isCheapConstIntrospect(id, fn.values)) continue;
-
-    // For computed expressions:
-    // - Hoist if cost >= 2 and used >= 2 times on a shallow loop (wins bytes AND opCost!)
-    // - Or if expensive/multi-op (including `toPaddedBytes(inv, N)` / indexed introspection / hashes) on a shallow loop
-    const isExpensive =
-      cost >= 3 ||
-      (node.kind === 'Introspect' && node.index !== undefined) ||
-      node.kind === 'BuiltinCall' ||
-      node.kind === 'UserCall' ||
-      node.kind === 'LockingBytecode';
-    if (uses >= 2 && cost >= 2 && !isDeepLoop) {
-      candidates.add(id);
-    } else if (isExpensive && cost >= 2 && !isDeepLoop) {
-      candidates.add(id);
-    }
-  }
-
-  // Keep only the exact maximal hoisted frontier reachable from non-hoisted expressions inside the loop
-  // (never hoist intermediate sub-operands such as Split bases/parts that are only consumed by already-hoisted nodes).
-  const frontier = new Set<ValueId>();
-  const visitedFrontier = new Set<ValueId>();
-
-  const walkFrontierExpr = (id: ValueId): void => {
-    if (candidates.has(id)) {
-      frontier.add(id);
-      return;
-    }
-    if (visitedFrontier.has(id)) return;
-    visitedFrontier.add(id);
-    const node = fn.values.get(id);
-    if (!node) return;
-    for (const opId of getNodeOperands(node)) {
-      walkFrontierExpr(opId);
-    }
-  };
-
-  const walkFrontierBlock = (block: IRBlock): void => {
-    for (const stmt of block.statements) {
-      if (stmt.kind === 'Require') walkFrontierExpr(stmt.condition);
-      else if (stmt.kind === 'TimeCheck') walkFrontierExpr(stmt.value);
-      else if (stmt.kind === 'KeepAlive') walkFrontierExpr(stmt.value);
-      else if (stmt.kind === 'Log') {
-        for (const arg of stmt.args) {
-          if (arg.kind === 'value') walkFrontierExpr(arg.value);
-        }
-      } else if (stmt.kind === 'UserCallStmt') {
-        for (const a of stmt.args) walkFrontierExpr(a);
-      } else if (stmt.kind === 'Branch') {
-        walkFrontierExpr(stmt.condition);
-        walkFrontierBlock(stmt.thenBlock);
-        if (stmt.elseBlock) walkFrontierBlock(stmt.elseBlock);
-        for (const p of stmt.phis) {
-          walkFrontierExpr(p.thenVal);
-          walkFrontierExpr(p.elseVal);
-        }
-      } else if (stmt.kind === 'Loop') {
-        for (const h of stmt.hoisted) walkFrontierExpr(h);
-        for (const p of stmt.phis) {
-          walkFrontierExpr(p.initVal);
-          walkFrontierExpr(p.nextVal);
-        }
-        walkFrontierExpr(stmt.condition);
-        walkFrontierBlock(stmt.body);
-      }
-    }
-  };
-
-  walkFrontierExpr(loop.condition);
-  walkFrontierBlock(loop.body);
-  for (const phi of loop.phis) {
-    walkFrontierExpr(phi.nextVal);
-  }
-
-  loop.hoisted = [...frontier].sort((a, b) => a - b);
 }
 
 function isCheapConstIntrospect(id: ValueId, values: Map<ValueId, IRNode>): boolean {

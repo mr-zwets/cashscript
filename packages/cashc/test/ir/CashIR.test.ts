@@ -164,10 +164,10 @@ describe('CashIR v2 optimising backend', () => {
     expect(ir.artifact.abi).toEqual(stock.abi);
   });
 
-  it('lowers for, while, and do..while loops with LICM and LCSSA phi-nodes', () => {
+  it('lowers for, while, and do..while loops with LCSSA phi-nodes', () => {
     const source = `
       pragma cashscript ^0.14.0;
-      contract LoopAndLicm(int baseFee, int bonus, pubkey owner) {
+      contract LoopAndPhi(int baseFee, int bonus, pubkey owner) {
         function verifyAll(int count) {
           int total = 0;
           for (int i = 0; i < count; i = i + 1) {
@@ -1324,7 +1324,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(branchIr.bytecode, [encodeBool(true), encodeInt(10n), encodeInt(0n)])).toBe(false);
   });
 
-  it('materializes shared hot-loop expensive arithmetic once per iteration and hoists unconditional loop-invariant toPaddedBytes', () => {
+  it('materializes shared hot-loop expensive arithmetic once per iteration', () => {
     // 1. Hot-loop `int share = a * b / c` used in two statements per iteration emits ONLY ONE OP_MUL and ONE OP_DIV
     const hotLoopSrc = `
       pragma cashscript ^0.14.0;
@@ -1348,30 +1348,6 @@ describe('CashIR v2 optimising backend', () => {
     expect(hotLoopOps.filter((op) => op === Op.OP_DIV)).toHaveLength(1);
     expect(evalContract(hotLoopIr.bytecode, [encodeInt(3n), encodeInt(10n)], [encodeInt(5n), encodeInt(2n)])).toBe(true);
     expect(evalContract(hotLoopIr.bytecode, [encodeInt(3n), encodeInt(0n)], [encodeInt(1n), encodeInt(10n)])).toBe(false);
-
-    // 2. Unconditionally entered for-loop hoists loop-invariant toPaddedBytes(tagInt, 8) before OP_BEGIN
-    const hoistNum2BinSrc = `
-      pragma cashscript ^0.14.0;
-      contract HoistNum2Bin(int tagInt) {
-        function spend(bytes8 expected) {
-          bytes8 out = 0x0000000000000000;
-          for (int i = 0; i < 3; i = i + 1) {
-            bytes8 padded = toPaddedBytes(tagInt, 8);
-            require(padded.length == 8);
-            out = padded;
-          }
-          require(out == expected);
-        }
-      }
-    `;
-    const hoistIr = compileStringWithIR(hoistNum2BinSrc).artifact;
-    const hoistOps = asmToScript(hoistIr.bytecode);
-    const num2binIdx = hoistOps.indexOf(Op.OP_NUM2BIN);
-    const loopBeginIdx = hoistOps.indexOf(Op.OP_BEGIN);
-    expect(num2binIdx).toBeGreaterThanOrEqual(0);
-    expect(loopBeginIdx).toBeGreaterThan(num2binIdx);
-    const expected8 = new Uint8Array([42, 0, 0, 0, 0, 0, 0, 0]);
-    expect(evalContract(hoistIr.bytecode, [expected8], [encodeInt(42n)])).toBe(true);
   });
 
   it('avoids global function name collisions when cross-arm outlining generates __cashir_outline_* helpers', () => {
@@ -1770,7 +1746,7 @@ describe('CashIR v2 optimising backend', () => {
     expect(evalContract(rtIr.bytecode, [rateBytes, negZero2, expected])).toBe(true);
   });
 
-  it('applies algebraic, zero-padded OP_CAT, boolean factoring, OP_WITHIN, finite-prefix split fusion, and frontier LICM passes soundly', () => {
+  it('applies algebraic, zero-padded OP_CAT, boolean factoring, OP_WITHIN, and finite-prefix split fusion passes soundly', () => {
     // 1. Algebraic identities (0 - x, x * -1, rational GCD reduction on bounded ints, zero-padded OP_CAT fusion)
     const algSrc = `
       pragma cashscript ^0.14.0;
@@ -1869,39 +1845,6 @@ describe('CashIR v2 optimising backend', () => {
     // Too short (< 10 bytes) MUST still trap identically to stock
     expect(evalContract(nestedStock.bytecode, [validRaw.slice(0, 9), expB])).toBe(false);
     expect(evalContract(nestedIr.bytecode, [validRaw.slice(0, 9), expB])).toBe(false);
-
-    // 4. Frontier-exact LICM: intermediate split parts consumed only by hoisted loop invariants are NOT hoisted
-    const licmSrc = `
-      pragma cashscript ^0.14.0;
-      contract FrontierLicm() {
-        function spend(bytes12 packed, int n) {
-          (bytes4 aBytes, bytes8 rest) = packed.split(4);
-          (bytes4 bBytes, bytes4 cBytes) = rest.split(4);
-          int a = int(aBytes);
-          int b = int(bBytes);
-          int c = int(cBytes);
-          int acc = 0;
-          int i = n;
-          do {
-            acc = acc + a + b + c;
-            i = i - 1;
-          } while (i > 0);
-          require(acc == (a + b + c) * n);
-        }
-      }
-    `;
-    const licmRes = compileStringWithIR(licmSrc);
-    const loopStmt = licmRes.ir.functions[0].body.statements.find((s) => s.kind === 'Loop');
-    expect(loopStmt?.kind).toBe('Loop');
-    if (loopStmt?.kind === 'Loop') {
-      // Only frontier numeric values (not intermediate SplitParts) should be hoisted
-      for (const hId of loopStmt.hoisted) {
-        const hNode = licmRes.ir.functions[0].values.get(hId);
-        expect(hNode?.kind).not.toBe('SplitPart');
-      }
-    }
-    const packed12 = new Uint8Array([0x02, 0, 0, 0, 0x03, 0, 0, 0, 0x05, 0, 0, 0]);
-    expect(evalContract(licmRes.artifact.bytecode, [packed12, encodeInt(3n)])).toBe(true);
   });
 
   it('does not treat unchecked unsafe_bytesN(unboundedRaw) casts as bounded integer width and preserves 10 KB OP_MUL overflow traps', () => {
@@ -2120,7 +2063,7 @@ describe('Stock vs CashIR v2 differential BCH-2026 VM behavior', () => {
       ],
     },
     {
-      name: 'loops (for, while, do..while) with LICM and accumulators',
+      name: 'loops (for, while, do..while) with accumulators',
       source: `
         pragma cashscript ^0.14.0;
         contract LoopsDiff(int weight, int bias) {
@@ -3299,5 +3242,263 @@ describe('CashIR dominating facts, branch optimizations, lazy sinking & slice-ca
     expect(evalContract(dpdIr.bytecode, [encodeInt(0n), encodeBool(false)])).toBe(false);
     expect(evalContract(dpdStock.bytecode, [encodeInt(2n), encodeBool(true)])).toBe(true);
     expect(evalContract(dpdIr.bytecode, [encodeInt(2n), encodeBool(true)])).toBe(true);
+  });
+});
+
+describe('CashIR keeps the behaviour of the source code', () => {
+  const int = (value: bigint): Uint8Array => encodeInt(value);
+  const TRUE = Uint8Array.of(1);
+
+  // Arguments are passed in the same order as in the source code
+  const evalBoth = (src: string, args: Uint8Array[], ctorArgs: Uint8Array[] = []): { stock: boolean; ir: boolean } => ({
+    stock: evalContract(compileString(src).bytecode, args, ctorArgs),
+    ir: evalContract(compileStringWithIR(src).artifact.bytecode, args, ctorArgs),
+  });
+
+  it('updates a variable when both branches assign the same value', () => {
+    const src = `
+      contract SameAssignment(bytes2 initial, int a) {
+        function spend(bytes2 b) {
+          bytes2 value = initial;
+          if (a == 0) { value = b; } else if (a == 1) { value = b; } else { value = b; }
+          require(value == 0x0045);
+        }
+      }
+    `;
+    const good = Uint8Array.of(0x00, 0x45);
+    const bad = Uint8Array.of(0x99, 0x99);
+
+    [0n, 1n, 2n].forEach((a) => {
+      expect(evalBoth(src, [bad], [good, int(a)])).toEqual({ stock: false, ir: false });
+      expect(evalBoth(src, [good], [bad, int(a)])).toEqual({ stock: true, ir: true });
+    });
+  });
+
+  it.each([
+    { name: 'a division', body: 'int q = 100 / b;' },
+    { name: 'a split', body: 'bytes x = bytes(0x0102).split(b - 3)[0];' },
+  ])('keeps the check of $name with an unused result in a loop', ({ body }) => {
+    const src = `
+      contract UnusedInLoop() {
+        function spend(int b) {
+          int c = 0;
+          while (c < 10) { ${body} c += 2; }
+          require(c >= 10);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(4n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it('keeps the check of an argument that an inlined function only uses in a loop that does not run', () => {
+    const src = `
+      function sum(int q, int n) returns (int) {
+        int total = 0;
+        for (int i = 0; i < n; i++) { total = total + q + i; }
+        return total;
+      }
+
+      contract InlinedArgument() {
+        function spend(int k, int n) { require(sum(100 / k, n) >= 0); }
+      }
+    `;
+    expect(evalBoth(src, [int(0n), int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(5n), int(0n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(5n), int(2n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it('keeps the checks of all return values of an inlined function with multiple return values', () => {
+    const src = `
+      function pair(int x, int y) returns (int, int) { return x + 1, 100 / y; }
+
+      contract InlinedReturnValues() {
+        function spend(int x, int y, int n) {
+          int a, int b = pair(x, y);
+          for (int i = 0; i < n; i++) { a = a + b; }
+          require(a > 0);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(1n), int(0n), int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(1n), int(5n), int(0n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(1n), int(5n), int(2n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it('compiles loops with a variable that is updated but never used', () => {
+    const src = `
+      contract UnusedAccumulator() {
+        function spend(int n) {
+          int sum = 0;
+          int other = 1;
+          for (int i = 0; i < 3; i++) { sum += n; other += sum; }
+          require(n == 7);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(7n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(8n)])).toEqual({ stock: false, ir: false });
+  });
+
+  it('does not use what is known inside an if statement for a value that is evaluated before it', () => {
+    const src = `
+      contract KnownInsideIf() {
+        function spend(bool f, int n) {
+          int b = 10 / int(f);
+          int a = b;
+          if (f) { a = 5; }
+          require(a == n);
+        }
+      }
+    `;
+    expect(evalBoth(src, [TRUE, int(5n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [TRUE, int(10n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(0n), int(5n)])).toEqual({ stock: false, ir: false });
+  });
+
+  it.each([
+    { name: 'the previous value of a variable', body: 'prev = i; i++;', condition: 'prev < 3', result: 4n },
+    { name: 'a value calculated before the update', body: 'prev = i * 2; i++;', condition: 'prev < 5', result: 4n },
+    { name: 'a boolean', body: 'bool again = i < n; i++; prev = int(again);', condition: 'prev == 1', result: 11n },
+    { name: 'a swapped variable', body: 'int t = i; i = prev + 1; prev = t;', condition: 'prev + i < 8', result: 4n },
+    {
+      name: 'a value assigned in a branch',
+      body: 'if (n > i) { prev = i * 2; } else { prev = i + n; } i++;',
+      condition: 'prev < 5',
+      result: 4n,
+    },
+  ])('supports do..while conditions that use $name', ({ body, condition, result }) => {
+    const src = `
+      contract DoWhileCondition() {
+        function spend(int n, int expected) {
+          int i = 0;
+          int prev = 0;
+          do { ${body} } while (${condition});
+          require(i == expected);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(10n), int(result)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(10n), int(result + 1n)])).toEqual({ stock: false, ir: false });
+  });
+
+  it('supports do..while conditions that use a value from a branch that is always taken', () => {
+    const src = `
+      contract AlwaysTakenBranch(int k) {
+        function spend(int a, int b, bool f) {
+          require(f && a > 0);
+          int count = 0;
+          do {
+            if (f) { b = max(0, a); }
+            a = b - k;
+            count++;
+          } while (0 < a);
+          require(count == 3);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(6n), int(1n), TRUE], [int(2n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(7n), int(1n), TRUE], [int(2n)])).toEqual({ stock: false, ir: false });
+  });
+
+  it.each([
+    { name: 'for', loop: 'for (int i = 0; i < 3; i++) { c = min(x, i); }' },
+    { name: 'while', loop: 'int i = 0; while (i < 3) { c = min(x, i); i++; }' },
+    { name: 'do..while', loop: 'int i = 0; do { c = min(x, i); i++; } while (i < 3);' },
+  ])('keeps a check in the initial value of an unused variable in a $name loop', ({ loop }) => {
+    const src = `
+      function lastValue(int x, int z) returns (int) {
+        int c = 10 / z;
+        ${loop}
+        return c;
+      }
+      contract UnusedLoopVariable() {
+        function spend(int a, int z) {
+          int last = lastValue(a, z);
+          require(a == 1);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(1n), int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(1n), int(2n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it('keeps a check in a variable that is only used in unused comparisons', () => {
+    const src = `
+      contract UnusedComparisons() {
+        function spend(int a, int z) {
+          bytes q = 0x01;
+          if (z != 3) { q = bytes(10 / z); }
+          bool r = q == tx.outputs[0].lockingBytecode;
+          bool s = q == tx.outputs[0].lockingBytecode;
+          require(a == 1);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(1n), int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(1n), int(2n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it.each([
+    { name: 'its condition is constant', branch: 'if (c) { r = 10 / x; }', start: '', condition: 'true' },
+    {
+      name: 'its condition is already known',
+      branch: 'if (c) { r = 10 / x; }',
+      start: 'require(a == 1);',
+      condition: 'a == 1',
+    },
+    { name: 'both arms are the same', branch: 'if (c) { r = 10 / x; } else { r = 10 / y; }', start: '', condition: 'a > 2' },
+  ])('keeps a check in an unused variable when a branch is removed because $name', ({ branch, start, condition }) => {
+    const src = `
+      function removedBranch(bool c, bool d, int x, int y) returns (int) {
+        int r = 0;
+        ${branch}
+        int k = y - y;
+        if (d) { k = r; }
+        for (int i = 0; i < 2; i++) { require(x != 7); }
+        return k;
+      }
+      contract RemovedBranch() {
+        function spend(int a, int z) {
+          ${start}
+          int last = removedBranch(${condition}, false, z, z);
+          require(a == 1);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(1n), int(0n)])).toEqual({ stock: false, ir: false });
+    expect(evalBoth(src, [int(1n), int(2n)])).toEqual({ stock: true, ir: true });
+  });
+
+  it('can log a value together with a value it is calculated from', () => {
+    const src = `
+      contract LogRelatedValues() {
+        function spend(int c, bool f) {
+          int a = int(f) + c;
+          console.log(a, f);
+          require(a > 0);
+        }
+      }
+    `;
+    const { artifact } = compileStringWithIR(src);
+    expect(artifact.debug?.logs[0].data).toHaveLength(2);
+    expect(evalBoth(src, [int(1n), TRUE])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(-1n), TRUE])).toEqual({ stock: false, ir: false });
+  });
+
+  // These used to fail in the pass that temporarily moved values to the altstack
+  it('compiles contracts that reuse constructor parameters after conditions on function arguments', () => {
+    const src = `
+      contract ReusedParameter(int c) {
+        function spend(int a, int b, bool f) {
+          require((100 % -4) < b && b <= max(b, a));
+          require(bool(b) != (b < min(c, a)));
+          if (abs(0) < (b - c)) {}
+          require(f || b != 78);
+        }
+      }
+    `;
+    expect(evalBoth(src, [int(5n), int(3n), TRUE], [int(2n)])).toEqual({ stock: true, ir: true });
+    expect(evalBoth(src, [int(5n), int(0n), TRUE], [int(2n)])).toEqual({ stock: false, ir: false });
   });
 });

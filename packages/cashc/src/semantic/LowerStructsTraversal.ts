@@ -289,15 +289,9 @@ export class LowerStructsTraversal extends AstTraversal {
           );
         }
 
-        if (loweredArg instanceof IdentifierNode) {
-          this.pendingStatements.push(createLengthRequire(cloneExpression(loweredArg), structType, node.location));
-        } else {
-          const tempSymbol = this.hoistTemp(loweredArg, structType.underlyingType, node.location);
-          this.pendingStatements.push(
-            createLengthRequire(createTempRef(tempSymbol, node.location), structType, node.location),
-          );
-          loweredArg = createTempRef(tempSymbol, node.location);
-        }
+        loweredArg = this.hoistCheck(loweredArg, structType.underlyingType, node.location, (target) =>
+          createLengthRequire(target, structType, node.location),
+        );
       }
 
       const wrapped = wrapAsBytes(loweredArg, structType.underlyingType, node.location);
@@ -335,7 +329,7 @@ export class LowerStructsTraversal extends AstTraversal {
 
     for (const fieldInit of node.fields) {
       initMap.set(fieldInit.name, {
-        expression: this.visit(fieldInit.expression) as ExpressionNode,
+        expression: this.lowerFieldValue(fieldInit.expression, structType.getField(fieldInit.name)!, structType, node),
         location: fieldInit.location,
       });
     }
@@ -367,7 +361,7 @@ export class LowerStructsTraversal extends AstTraversal {
     for (const update of node.updates) {
       const fieldIndex = structType.fields.findIndex((field) => field.name === update.name);
       const field = structType.fields[fieldIndex];
-      const visitedExpr = this.visit(update.expression) as ExpressionNode;
+      const visitedExpr = this.lowerFieldValue(update.expression, field, structType, node);
       updatesByIndex.set(
         fieldIndex,
         field.intWidth !== undefined ? this.lowerIntFieldWrite(visitedExpr, field, update.location, node) : visitedExpr,
@@ -420,6 +414,50 @@ export class LowerStructsTraversal extends AstTraversal {
     });
 
     return concatenateExpressions(parts, node.location, structType.underlyingType);
+  }
+
+  // Struct fields are read back by offset, so every value written to a field must have the exact size of that field.
+  // The length of `pubkey`, `sig` and `datasig` values is not guaranteed by their type, so it is checked at runtime.
+  private lowerFieldValue(
+    value: ExpressionNode,
+    field: StructFieldLayout,
+    structType: StructType,
+    node: StructLiteralNode | StructWithNode,
+  ): ExpressionNode {
+    // Lowering can change the value in place, so this has to be determined first
+    const needsLengthCheck = isKeyOrSignatureType(field.type) && !hasGuaranteedLength(value, field.size!);
+    const loweredValue = this.visit(value) as ExpressionNode;
+    if (!needsLengthCheck) return loweredValue;
+
+    if (!this.canHoistStatements) {
+      throw new InvalidStructOperationError(
+        node,
+        `Cannot check the length of field '${field.name}' of struct '${structType.name}' inside a loop header; ` +
+          'move it into the loop body or bind it in a variable first',
+      );
+    }
+
+    const message = `Field '${field.name}' of struct '${structType.name}' requires exactly ${field.size} bytes`;
+    return this.hoistCheck(loweredValue, field.type, node.location, (target) =>
+      createSizeRequire(target, BinaryOperator.EQ, field.size!, message, node.location),
+    );
+  }
+
+  // Adds a check on the expression before the current statement, and returns an expression that can be used after it
+  private hoistCheck(
+    expression: ExpressionNode,
+    type: Type,
+    location: Location,
+    createCheck: (target: ExpressionNode) => StatementNode,
+  ): ExpressionNode {
+    if (expression instanceof IdentifierNode) {
+      this.pendingStatements.push(createCheck(cloneExpression(expression)));
+      return expression;
+    }
+
+    const tempSymbol = this.hoistTemp(expression, type, location);
+    this.pendingStatements.push(createCheck(createTempRef(tempSymbol, location)));
+    return createTempRef(tempSymbol, location);
   }
 
   // Lowers `StructName { f1, f2, ... } = expr;` into a minimal sequential OP_SPLIT chain that
@@ -715,21 +753,39 @@ function needsProofObligation(rawType: Type | undefined, structType: StructType)
   return true;
 }
 
+function isKeyOrSignatureType(type: Type): boolean {
+  return type === PrimitiveType.PUBKEY || type === PrimitiveType.SIG || type === PrimitiveType.DATASIG;
+}
+
+// Fields read from another struct and casts from bytes of the right size already have the correct length
+function hasGuaranteedLength(value: ExpressionNode, size: number): boolean {
+  if (value instanceof StructFieldAccessNode) return true;
+  return value instanceof CastNode && value.expression.type instanceof BytesType && value.expression.type.bound === size;
+}
+
 function createLengthRequire(target: ExpressionNode, structType: StructType, location: Location): RequireNode {
+  const operator = structType.hasDynamicTail ? BinaryOperator.GE : BinaryOperator.EQ;
+  const message = structType.hasDynamicTail
+    ? `Struct '${structType.name}' requires at least ${structType.fixedSize} bytes`
+    : `Struct '${structType.name}' requires exactly ${structType.fixedSize} bytes`;
+
+  return createSizeRequire(target, operator, structType.fixedSize, message, location);
+}
+
+function createSizeRequire(
+  target: ExpressionNode,
+  operator: BinaryOperator,
+  size: number,
+  message: string,
+  location: Location,
+): RequireNode {
   const sizeOp = new UnaryOpNode(UnaryOperator.SIZE, target);
   sizeOp.location = location;
   sizeOp.type = PrimitiveType.INT;
 
-  const expectedSize = createIntLiteral(structType.fixedSize, location);
-  const operator = structType.hasDynamicTail ? BinaryOperator.GE : BinaryOperator.EQ;
-
-  const condition = new BinaryOpNode(sizeOp, operator, expectedSize);
+  const condition = new BinaryOpNode(sizeOp, operator, createIntLiteral(size, location));
   condition.location = location;
   condition.type = PrimitiveType.BOOL;
-
-  const message = structType.hasDynamicTail
-    ? `Struct '${structType.name}' requires at least ${structType.fixedSize} bytes`
-    : `Struct '${structType.name}' requires exactly ${structType.fixedSize} bytes`;
 
   const requireNode = new RequireNode(condition, message);
   requireNode.location = location;

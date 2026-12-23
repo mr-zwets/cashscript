@@ -466,8 +466,8 @@ function replaceOps(
     const regex = new RegExp(`(?<!\\S)${pattern}(?!\\S)`, 'g');
 
     // Most rules match nothing on any given script, and must leave the ASM untouched.
-    const matches = [...asm.matchAll(regex)];
-    if (matches.length === 0) return;
+    const allMatches = [...asm.matchAll(regex)];
+    if (allMatches.length === 0) return;
 
     // Make a mapping *once* that maps the character offset of every opcode/token to its script index
     const scriptIndexAtCharacterOffset = new Map<number, number>();
@@ -476,14 +476,28 @@ function replaceOps(
       return characterOffset + token.length + 1;
     }, 0);
 
+    const controlFlowIndex = patternTokens.findIndex((token) => CONTROL_FLOW_TOKENS.has(token));
+    const matches = allMatches.filter((match) => {
+      if (controlFlowIndex === -1) return true;
+      const scriptIndex = scriptIndexAtCharacterOffset.get(match.index)!;
+      const firstBranchIndex = scriptIndex + controlFlowIndex + 1;
+      const lastBranchIndex = scriptIndex + patternTokens.length - 1;
+      return !hasLogInRange(firstBranchIndex, lastBranchIndex, constructorParamLength, state.logs);
+    });
+    if (matches.length === 0) return;
+
     // Process the matches right to left: replacing a pattern only shifts the metadata positions
     // that come after it, so the indices of the remaining (earlier) matches stay valid as-is.
-    for (const match of matches.reverse()) {
+    for (const match of [...matches].reverse()) {
       const scriptIndex = scriptIndexAtCharacterOffset.get(match.index)!;
       adjustMetadataForRewrite(state, scriptIndex, patternTokens, replacementLength, constructorParamLength);
     }
 
-    asm = asm.replace(regex, replacement).replace(/\s+/g, ' ').trim();
+    const replacedOffsets = new Set(matches.map((match) => match.index));
+    asm = asm
+      .replace(regex, (match: string, offset: number) => (replacedOffsets.has(offset) ? replacement : match))
+      .replace(/\s+/g, ' ')
+      .trim();
   });
 
   return {
@@ -491,6 +505,22 @@ function replaceOps(
     changed: asm !== originalAsm,
     ...state,
   };
+}
+
+// Logs inside a branch are only printed if that branch is executed, so a rewrite that removes the branch
+// (or moves code out of it) must not be applied when there is a log in the branch
+const CONTROL_FLOW_TOKENS = new Set(['OP_IF', 'OP_NOTIF', 'OP_ELSE', 'OP_ENDIF', 'OP_BEGIN', 'OP_UNTIL']);
+
+function hasLogInRange(
+  startIndex: number,
+  endIndex: number,
+  constructorParamLength: number,
+  logs: readonly LogEntry[],
+): boolean {
+  const isInRange = (ip: number): boolean =>
+    ip >= startIndex + constructorParamLength && ip <= endIndex + constructorParamLength;
+
+  return logs.some((log) => isInRange(log.ip) || log.data.some((data) => typeof data !== 'string' && isInRange(data.ip)));
 }
 
 interface ParametricMatch {
@@ -938,7 +968,7 @@ function applyBranchTailMerging(
       const endifIdx = i;
 
       // Case 1: Empty then-branch in a single-OP_ELSE block: flip OP_IF/OP_NOTIF and drop OP_ELSE
-      if (elseIdx === ifIdx + 1) {
+      if (elseIdx === ifIdx + 1 && !hasLogInRange(elseIdx, elseIdx, constructorParamLength, logs)) {
         const state: OptimisationMetadataState = {
           locationData: [...locationData],
           logs: [...logs],

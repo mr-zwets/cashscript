@@ -62,7 +62,6 @@ import {
   ValueId,
 } from './CashIR.js';
 
-import { shouldParkTopOnAltStack } from './passes/AltStackSpiller.js';
 import { orderPreMatByBeladyHotness } from './passes/BeladyOrderer.js';
 import { selectPreStmtDeadMask } from './passes/DeadSlotCleaner.js';
 import {
@@ -965,15 +964,19 @@ class FunctionScheduler {
 
     let currentPlanStmtIdx = 0;
 
+    // Every value in a log has to be on the stack, also when another value in the same log is calculated from it
+    const loggedValues = new Set<ValueId>();
+
     const addPreMatDeps = (
       id: ValueId,
       target: ValueId[],
       futureRefs: Set<ValueId>,
       futureUncondRefs: Set<ValueId>,
       stmtExprCounts: Map<ValueId, number>,
-      forceMat: boolean,
+      isForced: boolean,
       visited: Set<ValueId>,
     ): void => {
+      const forceMat = isForced || loggedValues.has(id);
       if (avail.has(id) || visited.has(id)) return;
       visited.add(id);
       const node = this.values.get(id);
@@ -1099,13 +1102,15 @@ class FunctionScheduler {
         countRoot(stmt.value);
         addPreMatDeps(stmt.value, preMat[i], futureRefs, futureUncondRefs, stmtCounts, futureRefs.has(stmt.value), visited);
       } else if (stmt.kind === 'Log') {
+        loggedValues.clear();
         for (const arg of stmt.args) {
-          if (arg.kind !== 'value') continue;
-          const argNode = this.values.get(arg.value);
-          if (argNode?.kind === 'Const') continue;
-          countRoot(arg.value);
-          addPreMatDeps(arg.value, preMat[i], futureRefs, futureUncondRefs, stmtCounts, true, visited);
+          if (arg.kind === 'value' && this.values.get(arg.value)?.kind !== 'Const') loggedValues.add(arg.value);
         }
+        for (const id of loggedValues) countRoot(id);
+        for (const id of loggedValues) {
+          addPreMatDeps(id, preMat[i], futureRefs, futureUncondRefs, stmtCounts, true, visited);
+        }
+        loggedValues.clear();
       } else if (stmt.kind === 'UserCallStmt') {
         for (const a of stmt.args) countRoot(a);
         for (const a of stmt.args) addPreMatDeps(a, preMat[i], futureRefs, futureUncondRefs, stmtCounts, false, visited);
@@ -1389,27 +1394,6 @@ class FunctionScheduler {
 
       const stmtLive = this.computeStmtAndAfterLive(stmt, afterSet, evaluatedInBlock);
       this.dropTopDeadItems(stmtLive);
-
-      if (stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
-        while (
-          shouldParkTopOnAltStack({
-            mainStack: this.mainStack,
-            altStack: this.altStack,
-            altBaseDepth: this.altBaseDepth,
-            stmts,
-            curIdx: i,
-            preMat,
-            liveAfter,
-            values: this.values,
-            splitParts: this.splitParts,
-            pendingSizeChecks: this.pendingSizeChecks,
-            availableNow: this.currentAvailableSet(),
-            collectStmtAllRefs: (s, out) => this.collectStmtAllRefs(s, out),
-          })
-        ) {
-          this.pushToAlt();
-        }
-      }
 
       if (stmt.kind !== 'Loop' && stmt.kind !== 'Return' && stmt.kind !== 'Log') {
         const promoIdx = selectHotStackPromotion({
@@ -2077,6 +2061,8 @@ class FunctionScheduler {
       }
     }
 
+    // A loop variable on the altstack is updated separately, so it can't be used with a condition that needs old values
+    const allowAltPhi = !this.doWhileConditionNeedsOldValues(stmt, outerLive);
     const candidates = generateLoopLayoutCandidates(
       stmt,
       orderedPhis,
@@ -2084,7 +2070,7 @@ class FunctionScheduler {
       this.values,
       insideAvail,
       this.valueUseCounts,
-    );
+    ).filter((candidate) => allowAltPhi || !candidate.altPhi);
 
     if (this.inSpeculativeLoopSearch || candidates.length <= 1) {
       this.scheduleLoopWithLayout(stmt, candidates[0], afterSet, isTailLast);
@@ -2203,6 +2189,16 @@ class FunctionScheduler {
     walk(exprId);
   }
 
+  // The condition of a do..while loop is evaluated after the loop variables are updated. If it uses values from before
+  // the update (or values that only exist in the loop body), it has to be evaluated together with the updated values.
+  private doWhileConditionNeedsOldValues(stmt: IRLoopStmt, outerLive: ValueId[]): boolean {
+    if (stmt.loopKind !== 'doWhile') return false;
+    const availableAfterUpdate = new Set<ValueId>([...stmt.phis.map((phi) => phi.nextVal), ...outerLive]);
+    const conditionRefs = new Set<ValueId>();
+    this.collectExprExternalRefs(stmt.condition, availableAfterUpdate, conditionRefs);
+    return [...conditionRefs].some((id) => !availableAfterUpdate.has(id));
+  }
+
   private scheduleLoopWithLayout(
     stmt: IRLoopStmt,
     layout: LoopLayoutCandidate,
@@ -2247,13 +2243,16 @@ class FunctionScheduler {
       this.collectAltPhiLiveInputs(altPhi.nextVal, altPhi.id, altInputs);
     }
 
+    const carriesCondition = this.doWhileConditionNeedsOldValues(stmt, outerLive);
+
     this.appendRaw(Op.OP_BEGIN, stmt.location);
 
     this.controlFlowDepth += 1;
     try {
       const updateLoopPhis = (forDoWhile: boolean): void => {
         if (!altPhi) {
-          const nextValues = [...mainPhis.map((p) => p.nextVal), ...outerLive];
+          const carriedValues = carriesCondition ? [stmt.condition] : [];
+          const nextValues = [...carriedValues, ...mainPhis.map((p) => p.nextVal), ...outerLive];
           const nextLabels = forDoWhile ? nextValues : loopHeaderStack;
           this.normalizeToValueList(nextValues, nextLabels);
           return;
@@ -2308,6 +2307,7 @@ class FunctionScheduler {
       for (const id of altInputs) {
         bodyLiveOut.add(id);
       }
+      if (carriesCondition) bodyLiveOut.add(stmt.condition);
 
       const scheduleLoopBodyAndUpdate = (forDoWhile: boolean): void => {
         if (
@@ -2405,8 +2405,10 @@ class FunctionScheduler {
         // do..while loop: body runs first, updates phi slots to nextVal, then condition runs!
         scheduleLoopBodyAndUpdate(true);
 
-        const keepForLoop = new Set<ValueId>(this.mainStack.filter((id) => id !== ANON));
-        this.evalStatementExpr(stmt.condition, keepForLoop);
+        if (!carriesCondition) {
+          const keepForLoop = new Set<ValueId>(this.mainStack.filter((id) => id !== ANON));
+          this.evalStatementExpr(stmt.condition, keepForLoop);
+        }
         this.withLocation(stmt.endLocation ?? stmt.location, () => {
           this.emitOp(Op.OP_NOT, 1, 1);
           this.emitOp(Op.OP_UNTIL, 1, 0);

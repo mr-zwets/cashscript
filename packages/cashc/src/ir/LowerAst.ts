@@ -709,6 +709,9 @@ class FunctionLowerer {
           });
           phis.push({ id: phiId, varName, thenVal, elseVal });
           this.env.set(varName, phiId);
+        } else {
+          // Both branches leave the same value in the variable, which can differ from its value before the branch
+          this.env.set(varName, thenVal);
         }
       }
 

@@ -735,6 +735,7 @@ export function propagateDominatingFacts(fn: IRFunction): void {
             for (const phi of stmt.phis) {
               const takenVal = rw(condConst.value ? phi.thenVal : phi.elseVal);
               phiRemap.set(phi.id, takenVal);
+              newStmts.push({ kind: 'KeepAlive', value: takenVal, location: stmt.location });
             }
             memo = new Map();
             break;
@@ -757,7 +758,10 @@ export function propagateDominatingFacts(fn: IRFunction): void {
           }
           const elseMemo = new Map<ValueId, ValueId>();
           for (const phi of stmt.phis) {
-            if (factStateSize(elseState) > 0 || phiRemap.size > 0) {
+            if (!stmt.elseBlock) {
+              // Without an else block, this value is evaluated before the branch, so facts of the condition don't hold
+              phi.elseVal = rw(phi.elseVal);
+            } else if (factStateSize(elseState) > 0 || phiRemap.size > 0) {
               phi.elseVal = rewriteExpr(phi.elseVal, elseState, elseMemo);
             }
           }
@@ -770,7 +774,9 @@ export function propagateDominatingFacts(fn: IRFunction): void {
           for (const phi of stmt.phis) {
             phi.initVal = rw(phi.initVal);
           }
-          stmt.condition = rw(stmt.condition);
+          if (stmt.loopKind === 'while') {
+            stmt.condition = rw(stmt.condition);
+          }
           const prevSize = factStateSize(state);
           for (const h of stmt.hoisted) recordEvaluatedExpr(fn, h, state.evaluated);
           for (const phi of stmt.phis) recordEvaluatedExpr(fn, phi.initVal, state.evaluated);
@@ -787,6 +793,10 @@ export function propagateDominatingFacts(fn: IRFunction): void {
             if (factStateSize(bodyState) > 0 || phiRemap.size > 0) {
               phi.nextVal = rewriteExpr(phi.nextVal, bodyState, bodyMemo);
             }
+          }
+          // The condition of a do..while loop can use values from the loop body, so it is rewritten after the body
+          if (stmt.loopKind === 'doWhile') {
+            stmt.condition = rewriteExpr(stmt.condition, bodyState, bodyMemo);
           }
           if (factStateSize(state) !== prevSize) memo = new Map();
           newStmts.push(stmt);

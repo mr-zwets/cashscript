@@ -485,10 +485,9 @@ function cloneCalleeIntoCaller(
   args: ValueId[],
   callLocation: IRStatement['location'],
   stmtsToClone: IRStatement[],
-): { cloneMap: Map<ValueId, ValueId>; clonedStmts: IRStatement[]; unusedArgKeepAlives: IRStatement[] } {
+): { cloneMap: Map<ValueId, ValueId>; clonedStmts: IRStatement[]; argKeepAlives: IRStatement[] } {
   const cloneMap = new Map<ValueId, ValueId>();
-  const paramUses = collectParamUseCounts(callee);
-  const unusedArgKeepAlives: IRStatement[] = [];
+  const argKeepAlives: IRStatement[] = [];
 
   // entryStack is top-to-bottom: [param[n-1], ..., param[0]]
   const argCount = args.length;
@@ -496,8 +495,10 @@ function cloneCalleeIntoCaller(
     const paramId = callee.entryStack[argCount - 1 - i];
     const argId = args[i];
     cloneMap.set(paramId, argId);
-    if ((paramUses.get(paramId) ?? 0) === 0 && !isDeeplyTotal(caller.values, argId)) {
-      unusedArgKeepAlives.push({
+    // The callee can use a parameter only on paths that are not executed (e.g. in a loop that runs zero times),
+    // so an argument that can fail always has to be evaluated by the caller
+    if (!isDeeplyTotal(caller.values, argId)) {
+      argKeepAlives.push({
         kind: 'KeepAlive',
         value: argId,
         location: callLocation,
@@ -647,7 +648,7 @@ function cloneCalleeIntoCaller(
   };
 
   const clonedStmts = stmtsToClone.map(cloneStmt);
-  return { cloneMap, clonedStmts, unusedArgKeepAlives };
+  return { cloneMap, clonedStmts, argKeepAlives };
 }
 
 function isSubstitutedExprDeeplyTotal(
@@ -696,14 +697,14 @@ function inlineIntoFunction(
           callee.body.statements.every((s) => s.kind !== 'Return') &&
           (!hasBranchStmt(callee.body) || block.statements.length >= 2)
         ) {
-          const { clonedStmts, unusedArgKeepAlives } = cloneCalleeIntoCaller(
+          const { clonedStmts, argKeepAlives } = cloneCalleeIntoCaller(
             caller,
             callee,
             stmt.args,
             stmt.location,
             callee.body.statements,
           );
-          newStmts.push(...unusedArgKeepAlives, ...clonedStmts);
+          newStmts.push(...argKeepAlives, ...clonedStmts);
           changed = true;
           continue;
         }
@@ -767,13 +768,13 @@ function inlineIntoFunction(
     }
     if (!safe) continue;
 
-    // For multi-return calls, verify any omitted CallPart return value is deeply total
-    // AFTER substituting caller arguments (cannot silently drop a trapping caller arg!)
+    // A call evaluates all its return values, also if only some of these are used (or are used on some paths only).
+    // So for multi-return calls, verify that all return values are deeply total after substituting caller arguments.
     if (retVals.length > 1) {
       const usedParts = new Set((callPartsByCall.get(id) ?? []).map((p) => p.part));
       if (usedParts.size === 0) continue;
       for (let p = 0; p < retVals.length; p += 1) {
-        if (!usedParts.has(p) && !isSubstitutedExprDeeplyTotal(callee.values, retVals[p], paramToArg, caller.values)) {
+        if (!isSubstitutedExprDeeplyTotal(callee.values, retVals[p], paramToArg, caller.values)) {
           safe = false;
           break;
         }
@@ -874,7 +875,7 @@ function inlineIntoFunction(
 
           // Clone prelude statements (everything before final Return) + final Return values
           const prelude = cStmts.slice(0, -1);
-          const { cloneMap, clonedStmts, unusedArgKeepAlives } = cloneCalleeIntoCaller(
+          const { cloneMap, clonedStmts, argKeepAlives } = cloneCalleeIntoCaller(
             caller,
             callee,
             node.args,
@@ -894,22 +895,14 @@ function inlineIntoFunction(
           };
           const clonedRets = lastStmt.values.map(cloneRet);
 
-          // Emit KeepAlive for any omitted multi-return element that isn't deeply total
-          if (clonedRets.length > 1) {
-            const usedParts = new Set<number>();
-            for (const [vid, vn] of caller.values) {
-              if (vn.kind === 'CallPart' && vn.call === uid && collectAllReachableIds(caller).has(vid)) {
-                usedParts.add(vn.part);
-              }
-            }
-            for (let p = 0; p < clonedRets.length; p += 1) {
-              if (!usedParts.has(p) && !isDeeplyTotal(caller.values, clonedRets[p])) {
-                clonedStmts.push({ kind: 'KeepAlive', value: clonedRets[p], location: node.location });
-              }
+          // The call evaluates all its return values here, also if these are used later or on some paths only
+          for (const clonedRet of clonedRets) {
+            if (!isDeeplyTotal(caller.values, clonedRet)) {
+              clonedStmts.push({ kind: 'KeepAlive', value: clonedRet, location: node.location });
             }
           }
 
-          newStmts.push(...unusedArgKeepAlives, ...clonedStmts);
+          newStmts.push(...argKeepAlives, ...clonedStmts);
 
           const localRemap = new Map<ValueId, ValueId>();
           if (clonedRets.length === 1) {
