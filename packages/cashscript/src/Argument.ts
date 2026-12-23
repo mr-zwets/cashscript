@@ -163,6 +163,20 @@ export const isStructInputRecord = (arg: unknown): arg is StructInputRecord => {
   return proto === Object.prototype || proto === null;
 };
 
+// The exact length of a struct without a dynamic tail is part of its ABI type (e.g. `bytes8`), so that is already checked
+const assertStructLength = (
+  encoded: EncodedFunctionArgument,
+  input: AbiInput,
+  structs?: readonly ArtifactStruct[],
+): void => {
+  const schema = structs?.find((struct) => struct.name === input.struct);
+  if (!schema || !(encoded instanceof Uint8Array) || encoded.byteLength >= schema.fixedSize) return;
+
+  throw new Error(
+    `Parameter '${input.name}' of struct '${schema.name}' needs at least ${schema.fixedSize} bytes but got ${encoded.byteLength}`,
+  );
+};
+
 export const encodeAbiInputArgument = (
   argument: FunctionArgument,
   input: AbiInput,
@@ -170,7 +184,9 @@ export const encodeAbiInputArgument = (
   encodeFunction: EncodeFunction = encodeFunctionArgument,
 ): EncodedFunctionArgument => {
   if (!isStructInputRecord(argument)) {
-    return encodeFunction(argument, input.type);
+    const encoded = encodeFunction(argument, input.type);
+    assertStructLength(encoded, input, structs);
+    return encoded;
   }
 
   if (!input.struct) {

@@ -168,9 +168,3 @@ function buildArtifactStructField(field: StructFieldLayout): ArtifactStructField
     offset: field.offset,
   };
 }
-
-// strip verbose debug info from artifact for production use
-export function stripArtifact(artifact: Artifact): Omit<Artifact, 'debug'> {
-  delete artifact.debug;
-  return artifact;
-}

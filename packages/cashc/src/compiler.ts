@@ -33,6 +33,7 @@ import InjectLocktimeGuardTraversal from './semantic/InjectLocktimeGuardTraversa
 import DeadCodeEliminationTraversal from './semantic/DeadCodeEliminationTraversal.js';
 import { LowerGlobalConstantsTraversal } from './semantic/LowerGlobalConstantsTraversal.js';
 import { LowerStructsTraversal } from './semantic/LowerStructsTraversal.js';
+import UncheckedPathWarningsTraversal from './semantic/UncheckedPathWarningsTraversal.js';
 import RecordUnsafeCastsTraversal from './semantic/RecordUnsafeCastsTraversal.js';
 
 export const DEFAULT_COMPILER_OPTIONS: CompilerOptions = {
@@ -93,23 +94,6 @@ export function compilePureLibraryString(code: string, compilerOptions: CompileS
 export function compilePureLibraryFile(codeFile: PathLike, compilerOptions: CompileOptions = {}): PureLibraryArtifact {
   const { code, resolver } = readCodeFile(codeFile);
   return compilePureLibraryCode(code, resolver, compilerOptions);
-}
-
-/**
- * Compile a standalone `.cash` struct library source string (containing structs, with or without pure
- * global functions — no `contract` block required) into a {@link PureLibraryArtifact} whose `structs`
- * are exported in topological order.
- */
-export function compileStructLibraryString(code: string, compilerOptions: CompileStringOptions = {}): PureLibraryArtifact {
-  return compilePureLibraryString(code, compilerOptions);
-}
-
-/**
- * Read a standalone `.cash` struct library file from disk and compile its structs (and any pure global
- * functions) into a {@link PureLibraryArtifact}.
- */
-export function compileStructLibraryFile(codeFile: PathLike, compilerOptions: CompileOptions = {}): PureLibraryArtifact {
-  return compilePureLibraryFile(codeFile, compilerOptions);
 }
 
 /**
@@ -344,6 +328,7 @@ function checkCode(
   ast = ast.accept(new TypeCheckTraversal()) as Ast;
   ast = ast.accept(new EnsureFunctionsSafeTraversal()) as Ast;
   ast = ast.accept(new EnsureFinalRequireTraversal()) as Ast;
+  ast = ast.accept(new UncheckedPathWarningsTraversal(warningListener ?? defaultWarningListener)) as Ast;
   if (mergedCompilerOptions.enforceLocktimeGuard) {
     ast = ast.accept(new InjectLocktimeGuardTraversal()) as Ast;
   }

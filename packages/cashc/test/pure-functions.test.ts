@@ -18,15 +18,7 @@ import {
 } from '@bitauth/libauth';
 import { type ArtifactPureFunction, bytecodeToScript, decodeInt, Op } from '@cashscript/utils';
 import { describe, expect, it } from 'vitest';
-import { stripArtifact } from '../src/artifact/Artifact.js';
-import {
-  compilePureLibraryFile,
-  compilePureLibraryString,
-  compileString,
-  compileStructLibraryFile,
-  compileStructLibraryString,
-  MissingContractError,
-} from '../src/index.js';
+import { compilePureLibraryFile, compilePureLibraryString, compileString, MissingContractError } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const vm = createVirtualMachineBch2026(true);
@@ -707,8 +699,8 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
     });
   });
 
-  describe('Integration: stripArtifact, CLI --export-pure, and standalone libraries', () => {
-    it('exports pureFunctions and preserves them in stripArtifact', () => {
+  describe('Integration: CLI --export-pure, and standalone libraries', () => {
+    it('exports pureFunctions that can be executed', () => {
       const source = `
         int constant MULT = 3;
 
@@ -732,12 +724,6 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       // Verify live execution of the exported function
       const scaleFn = getPureFn(artifact.pureFunctions, 'scale');
       expect(vmNumberToBigInt(executePureBytecode(scaleFn.bytecode, [intArg(9n)]).stack[0])).toBe(27n);
-
-      // Verify stripArtifact removes debug while preserving pureFunctions
-      const cloned = structuredClone(artifact);
-      const stripped = stripArtifact(cloned);
-      expect('debug' in stripped).toBe(false);
-      expect(stripped.pureFunctions).toEqual(artifact.pureFunctions);
     });
 
     it('compiles standalone pure libraries (no contract block) via compilePureLibraryString and compilePureLibraryFile', () => {
@@ -1157,27 +1143,24 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       `;
 
       const viaPureLib = compilePureLibraryString(source);
-      const viaStructLib = compileStructLibraryString(source);
       expect(viaPureLib.pureFunctions).toEqual([]);
-      expect(viaStructLib.pureFunctions).toEqual([]);
       expect(viaPureLib.structs?.map((s) => s.name)).toEqual(['Header', 'Envelope']);
-      expect(viaStructLib.structs).toEqual(viaPureLib.structs);
-      expect(viaStructLib.structs![0].fields).toEqual([
+      expect(viaPureLib.structs![0].fields).toEqual([
         { name: 'version', type: 'bytes1', size: 1, offset: 0 },
         { name: 'flags', type: 'uint16', size: 2, offset: 1 },
       ]);
-      expect(viaStructLib.structs![1].fields).toEqual([
+      expect(viaPureLib.structs![1].fields).toEqual([
         { name: 'hdr', type: 'bytes3', struct: 'Header', size: 3, offset: 0 },
         { name: 'timestamp', type: 'uint32', size: 4, offset: 3 },
         { name: 'payload', type: 'bytes', offset: 7 },
       ]);
 
-      // File-based compileStructLibraryFile
+      // The same library, read from a file
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cashc-struct-lib-'));
       try {
         const libFile = path.join(tmpDir, 'schemas.cash');
         fs.writeFileSync(libFile, source, 'utf8');
-        const fromFile = compileStructLibraryFile(libFile);
+        const fromFile = compilePureLibraryFile(libFile);
         expect(fromFile.pureFunctions).toEqual([]);
         expect(fromFile.structs?.map((s) => s.name)).toEqual(['Header', 'Envelope']);
       } finally {

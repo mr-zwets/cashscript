@@ -108,6 +108,9 @@ type EvalFnReturn<T> = T extends (...args: any[]) => infer R ? R : unknown;
  * Evaluate a compiled CashScript pure function locally on the BCH-2026 CashVM without building or
  * verifying a full transaction.
  *
+ * Only the operation cost limit of the largest possible input is enforced here, so an expensive call can succeed off-chain
+ * and still fail on-chain. Use `getPureFunctionOperationCost` to find out how much a call costs.
+ *
  * Accepts any artifact or library object carrying `pureFunctions` (and optional `structs`).
  */
 export function evalPureFunction<TSource extends PureFunctionSource, TName extends keyof EvalMapOf<TSource> & string>(
@@ -127,6 +130,27 @@ export function evalPureFunction(
   functionOrName: string | ArtifactPureFunction,
   args: readonly FunctionArgument[] = [],
 ): unknown {
+  return runPureFunction(source, functionOrName, args).result;
+}
+
+/**
+ * Evaluate a pure function and return the operation cost of the evaluation, to compare with the budget of an on-chain input.
+ *
+ * The cost includes pushing the arguments, but not the contract code around the function call.
+ */
+export function getPureFunctionOperationCost(
+  source: PureFunctionSource,
+  functionOrName: string | ArtifactPureFunction,
+  args: readonly FunctionArgument[] = [],
+): number {
+  return runPureFunction(source, functionOrName, args).operationCost;
+}
+
+function runPureFunction(
+  source: PureFunctionSource,
+  functionOrName: string | ArtifactPureFunction,
+  args: readonly FunctionArgument[],
+): { result: unknown; operationCost: number } {
   const pureFn = resolvePureFunction(source, functionOrName);
 
   if (args.length !== pureFn.inputs.length) {
@@ -196,9 +220,8 @@ export function evalPureFunction(
     decodeReturnValue(pureFn.name, lockingResult.stack[index], ret, source.structs),
   );
 
-  if (decoded.length === 0) return undefined;
-  if (decoded.length === 1) return decoded[0];
-  return decoded;
+  const result = decoded.length > 1 ? decoded : decoded[0];
+  return { result, operationCost: lockingResult.metrics.operationCost };
 }
 
 /**

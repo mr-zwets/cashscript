@@ -112,7 +112,7 @@ export function explicitlyCastable(from?: Type, to?: Type): boolean {
 
   if (to instanceof StructType) {
     if (from instanceof BytesType) {
-      if (!from.bound) return true;
+      if (from.bound === undefined) return true;
       return to.hasDynamicTail ? from.bound >= to.fixedSize : from.bound === to.fixedSize;
     }
     return false;
@@ -125,11 +125,11 @@ export function explicitlyCastable(from?: Type, to?: Type): boolean {
     if (from === PrimitiveType.INT) return true;
 
     // Can freely cast to unbounded bytes
-    if (!to.bound) return true;
+    if (to.bound === undefined) return true;
 
     if (from instanceof BytesType) {
       // Can freely cast from unbounded bytes
-      if (!from.bound) return true;
+      if (from.bound === undefined) return true;
       // Can only cast bounded bytes to bounded bytes if bounds are equal
       return from.bound === to.bound;
     }
@@ -189,7 +189,7 @@ export function implicitlyCastable(actual?: Type, expected?: Type): boolean {
 
   if (actual instanceof StructType) {
     if (expected instanceof BytesType) {
-      if (!expected.bound) return true;
+      if (expected.bound === undefined) return true;
       return !actual.hasDynamicTail && actual.fixedSize === expected.bound;
     }
     return false;
@@ -202,11 +202,11 @@ export function implicitlyCastable(actual?: Type, expected?: Type): boolean {
     if (actual === PrimitiveType.STRING) return false;
 
     // Can freely cast to unbounded bytes
-    if (!expected.bound) return true;
+    if (expected.bound === undefined) return true;
 
     if (actual instanceof BytesType) {
       // Cannot implicitly cast from unbounded bytes
-      if (!actual.bound) return false;
+      if (actual.bound === undefined) return false;
       // Can only cast bounded bytes to bounded bytes if bounds are equal
       return actual.bound === expected.bound;
     }

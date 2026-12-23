@@ -19,8 +19,7 @@ import {
   type Output as LibauthOutput,
   type Transaction,
 } from '@bitauth/libauth';
-import { asmToScript, calculateBytesize, formatArtifact, Op, scriptToBytecode } from '@cashscript/utils';
-import { stripArtifact } from '../src/artifact/Artifact.js';
+import { asmToScript, calculateBytesize, formatArtifact, Op, scriptToBytecode, type Artifact } from '@cashscript/utils';
 import {
   AssignTypeError,
   CastTypeError,
@@ -1427,8 +1426,9 @@ contract Test() {
   describe('StructName.unsafe(expr), uint8..uint64, Unlock 1 elision, and #548 proofObligations', () => {
     const vm = createVirtualMachineBch2026(true);
 
-    function evalContractLive(bytecodeAsm: string, args: Uint8Array[], ctorArgs: Uint8Array[] = []): boolean {
-      const redeemScript = scriptToBytecode([...[...ctorArgs].reverse(), ...asmToScript(bytecodeAsm)]);
+    // Returns 'accepted', or why the spend fails: the message of the failing require, or else the failing opcode
+    function spend({ bytecode, debug }: Artifact, args: Uint8Array[]): string {
+      const redeemScript = scriptToBytecode(asmToScript(bytecode));
       const lockingBytecode = scriptToBytecode([Op.OP_HASH256, sha256.hash(sha256.hash(redeemScript)), Op.OP_EQUAL]);
       const unlockingBytecode = scriptToBytecode([...[...args].reverse(), redeemScript]);
       const sourceOutputs: LibauthOutput[] = [{ lockingBytecode, valueSatoshis: 100_000n }];
@@ -1445,7 +1445,12 @@ contract Test() {
         ],
         outputs: [{ lockingBytecode: Uint8Array.of(0x6a), valueSatoshis: 0n }],
       };
-      return vm.verify({ sourceOutputs, transaction }) === true;
+      if (vm.verify({ sourceOutputs, transaction }) === true) return 'accepted';
+
+      const failedState = vm.debug({ inputIndex: 0, sourceOutputs, transaction }).at(-1)!;
+      const ip = failedState.ip - 1;
+      const failedRequire = debug!.requires.find((require) => require.ip === ip);
+      return failedRequire?.message ?? Op[failedState.instructions[ip].opcode];
     }
 
     it('supports StructName.unsafe(expr), chained Extended.unsafe(expr).base, and keeps `unsafe` usable as an identifier', () => {
@@ -1481,10 +1486,8 @@ contract Test() {
       // 8-byte BaseState + 9-byte ExtendedState: timestamp=0 (00000000), tag=aabbccdd, flags=01
       const validBase = hexToBin('00000000aabbccdd');
       const validExt = hexToBin('00000000aabbccdd01');
-      expect(evalContractLive(stock.bytecode, [validBase, validExt, bigIntToVmNumber(1n)])).toBe(true);
-      expect(evalContractLive(stock.bytecode, [validBase, hexToBin('00000000aabbccdd02'), bigIntToVmNumber(1n)])).toBe(
-        false,
-      );
+      expect(spend(stock, [validBase, validExt, bigIntToVmNumber(1n)])).toBe('accepted');
+      expect(spend(stock, [validBase, hexToBin('00000000aabbccdd02'), bigIntToVmNumber(1n)])).toBe('OP_EQUALVERIFY');
 
       // Arity error on StructName.unsafe()
       expect(() =>
@@ -1531,31 +1534,21 @@ contract Test() {
       // Also test version = 0xff = 255n (high bit set in uint8!)
       const rawY2038 = hexToBin('ff00000080cafe');
       const expectedMax = hexToBin('ffffffffffcafe');
-      expect(
-        evalContractLive(stock32.bytecode, [
-          rawY2038,
-          bigIntToVmNumber(0x80000000n),
-          bigIntToVmNumber(0xffffffffn),
-          expectedMax,
-        ]),
-      ).toBe(true);
+      expect(spend(stock32, [rawY2038, bigIntToVmNumber(0x80000000n), bigIntToVmNumber(0xffffffffn), expectedMax])).toBe(
+        'accepted',
+      );
 
       // Zero value round-trip (0 -> 0)
       const rawZero = hexToBin('0000000000cafe');
-      expect(evalContractLive(stock32.bytecode, [rawZero, bigIntToVmNumber(0n), bigIntToVmNumber(0n), rawZero])).toBe(true);
+      expect(spend(stock32, [rawZero, bigIntToVmNumber(0n), bigIntToVmNumber(0n), rawZero])).toBe('accepted');
 
       // Out-of-range writes MUST trap: negative (-1) and overflow (0x100000000 = 2^32)
-      expect(
-        evalContractLive(stock32.bytecode, [rawY2038, bigIntToVmNumber(0x80000000n), bigIntToVmNumber(-1n), expectedMax]),
-      ).toBe(false);
-      expect(
-        evalContractLive(stock32.bytecode, [
-          rawY2038,
-          bigIntToVmNumber(0x80000000n),
-          bigIntToVmNumber(0x100000000n),
-          expectedMax,
-        ]),
-      ).toBe(false);
+      expect(spend(stock32, [rawY2038, bigIntToVmNumber(0x80000000n), bigIntToVmNumber(-1n), expectedMax])).toBe(
+        "Field 'timestamp' out of range for uint32",
+      );
+      expect(spend(stock32, [rawY2038, bigIntToVmNumber(0x80000000n), bigIntToVmNumber(0x100000000n), expectedMax])).toBe(
+        "Field 'timestamp' out of range for uint32",
+      );
 
       // Full uint64 range [0, 2^64 - 1]
       const uint64Src = `
@@ -1578,31 +1571,16 @@ contract Test() {
       const u64MaxBytes = hexToBin('ffffffffffffffff');
       const u64HighBit = 1n << 63n;
       const u64HighBitBytes = hexToBin('0000000000000080');
-      expect(
-        evalContractLive(stock64.bytecode, [
-          u64HighBitBytes,
-          bigIntToVmNumber(u64HighBit),
-          bigIntToVmNumber(u64Max),
-          u64MaxBytes,
-        ]),
-      ).toBe(true);
+      expect(spend(stock64, [u64HighBitBytes, bigIntToVmNumber(u64HighBit), bigIntToVmNumber(u64Max), u64MaxBytes])).toBe(
+        'accepted',
+      );
       // Reject -1 and 2^64
-      expect(
-        evalContractLive(stock64.bytecode, [
-          u64HighBitBytes,
-          bigIntToVmNumber(u64HighBit),
-          bigIntToVmNumber(-1n),
-          u64MaxBytes,
-        ]),
-      ).toBe(false);
-      expect(
-        evalContractLive(stock64.bytecode, [
-          u64HighBitBytes,
-          bigIntToVmNumber(u64HighBit),
-          bigIntToVmNumber(1n << 64n),
-          u64MaxBytes,
-        ]),
-      ).toBe(false);
+      expect(spend(stock64, [u64HighBitBytes, bigIntToVmNumber(u64HighBit), bigIntToVmNumber(-1n), u64MaxBytes])).toBe(
+        "Field 'value' out of range for uint64",
+      );
+      expect(spend(stock64, [u64HighBitBytes, bigIntToVmNumber(u64HighBit), bigIntToVmNumber(1n << 64n), u64MaxBytes])).toBe(
+        "Field 'value' out of range for uint64",
+      );
 
       // Reserved struct name `uint32` rejected, and uintN write inside loop header rejected
       expect(() =>
@@ -1692,26 +1670,26 @@ contract Test() {
       expect(countOp(reachTail.bytecode, 'OP_SIZE')).toBe(0);
       expect(reachTail.debug?.proofObligations).toBeUndefined();
       // Accepts 5 bytes (empty payload) and 6 bytes, rejects 4-byte input via OP_SPLIT!
-      expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(reachTail.bytecode, [hexToBin('0111223344aa')])).toBe(true);
-      expect(evalContractLive(reachTail.bytecode, [hexToBin('01112233')])).toBe(false);
+      expect(spend(reachTail, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(reachTail, [hexToBin('0111223344aa')])).toBe('accepted');
+      expect(spend(reachTail, [hexToBin('01112233')])).toBe('OP_SPLIT');
 
       const reachFixed = compileString(reachLastFixedSrc);
       expect(countOp(reachFixed.bytecode, 'OP_SIZE')).toBe(0);
       expect(reachFixed.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(reachFixed.bytecode, [hexToBin('0111223344ff')])).toBe(true);
-      expect(evalContractLive(reachFixed.bytecode, [hexToBin('01112233')])).toBe(false);
+      expect(spend(reachFixed, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(reachFixed, [hexToBin('0111223344ff')])).toBe('accepted');
+      expect(spend(reachFixed, [hexToBin('01112233')])).toBe('OP_SPLIT');
 
       // Explicit Packet.check(raw) on partial destructuring emits OP_SIZE guard and 0 proofObligations!
       const partial = compileString(checkedPartialEarlySrc);
       expect(countOp(partial.bytecode, 'OP_SIZE')).toBe(1);
       expect(partial.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(partial.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(partial.bytecode, [hexToBin('01112233')])).toBe(false);
+      expect(spend(partial, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(partial, [hexToBin('01112233')])).toBe("Struct 'Packet' requires at least 5 bytes");
     });
 
-    it('emits IP-anchored artifact.debug.proofObligations for unsafe casts (frames, and stripped cleanly)', () => {
+    it('emits IP-anchored artifact.debug.proofObligations for unsafe casts (also in frames)', () => {
       const source = [
         'pragma cashscript ^0.14.0;',
         'struct FixedRec {',
@@ -1761,11 +1739,8 @@ contract Test() {
       expect(dynOb.ip).toBeGreaterThanOrEqual(art.constructorInputs.length);
       expect(dynOb.ip).toBeLessThanOrEqual(asmToScript(art.bytecode).length + art.constructorInputs.length);
 
-      // Top-level artifact NEVER carries proofObligations, and stripArtifact drops debug cleanly
+      // Top-level artifact NEVER carries proofObligations
       expect('proofObligations' in art).toBe(false);
-      const stripped = stripArtifact(structuredClone(art));
-      expect('debug' in stripped).toBe(false);
-      expect('proofObligations' in stripped).toBe(false);
 
       // Defined OP_DEFINE helper in an imported file attaches frame-local proofObligations with sourceFile
       const files = {
@@ -1910,30 +1885,30 @@ contract Test() {
       const fixedArt = compileString(fixedCheckedSrc);
       expect(fixedArt.bytecode).toContain('OP_SIZE OP_5 OP_NUMEQUALVERIFY');
       expect(fixedArt.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(fixedArt.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(fixedArt.bytecode, [hexToBin('01112233')])).toBe(false);
-      expect(evalContractLive(fixedArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+      expect(spend(fixedArt, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(fixedArt, [hexToBin('01112233')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
+      expect(spend(fixedArt, [hexToBin('011122334400')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
 
       const chainedArt = compileString(fixedChainedCheckedSrc);
       expect(chainedArt.bytecode).toContain('OP_SIZE OP_5 OP_NUMEQUALVERIFY');
       expect(chainedArt.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(chainedArt.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(chainedArt.bytecode, [hexToBin('01112233')])).toBe(false);
-      expect(evalContractLive(chainedArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+      expect(spend(chainedArt, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(chainedArt, [hexToBin('01112233')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
+      expect(spend(chainedArt, [hexToBin('011122334400')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
 
       const destrArt = compileString(fixedDestructureCheckedSrc);
       expect(countOp(destrArt.bytecode, 'OP_SIZE')).toBe(1);
       expect(destrArt.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(destrArt.bytecode, [hexToBin('0111223344')])).toBe(true);
-      expect(evalContractLive(destrArt.bytecode, [hexToBin('01112233')])).toBe(false);
-      expect(evalContractLive(destrArt.bytecode, [hexToBin('011122334400')])).toBe(false);
+      expect(spend(destrArt, [hexToBin('0111223344')])).toBe('accepted');
+      expect(spend(destrArt, [hexToBin('01112233')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
+      expect(spend(destrArt, [hexToBin('011122334400')])).toBe("Struct 'LoanState' requires exactly 5 bytes");
 
       const dynArt = compileString(dynCheckedSrc);
       expect(dynArt.bytecode).toContain('OP_SIZE OP_5 OP_GREATERTHANOREQUAL OP_VERIFY');
       expect(dynArt.debug?.proofObligations).toBeUndefined();
-      expect(evalContractLive(dynArt.bytecode, [hexToBin('aa11223344')])).toBe(true);
-      expect(evalContractLive(dynArt.bytecode, [hexToBin('aa11223344ff')])).toBe(true);
-      expect(evalContractLive(dynArt.bytecode, [hexToBin('aa112233')])).toBe(false);
+      expect(spend(dynArt, [hexToBin('aa11223344')])).toBe('accepted');
+      expect(spend(dynArt, [hexToBin('aa11223344ff')])).toBe('accepted');
+      expect(spend(dynArt, [hexToBin('aa112233')])).toBe("Struct 'Receipt' requires at least 5 bytes");
     });
 
     it('makes StructName.check(bytesN) and bare StructName(bytesN) zero-op pass-throughs, keeps `check` as a contextual identifier, and rejects invalid casts', () => {

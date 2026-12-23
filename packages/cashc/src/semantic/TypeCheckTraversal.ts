@@ -549,7 +549,7 @@ export default class TypeCheckTraversal extends AstTraversal {
         // Infer new bounded bytes type if both operands are bounded bytes (or fixed-size struct) types
         const leftBytes = toBytesType(node.left.type);
         const rightBytes = toBytesType(node.right.type);
-        if (leftBytes && rightBytes && leftBytes.bound && rightBytes.bound) {
+        if (leftBytes?.bound !== undefined && rightBytes?.bound !== undefined) {
           node.type = new BytesType(leftBytes.bound + rightBytes.bound);
         }
         return node;

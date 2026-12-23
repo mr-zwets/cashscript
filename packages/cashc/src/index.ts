@@ -5,8 +5,6 @@ export {
   compileFile,
   compilePureLibraryFile,
   compilePureLibraryString,
-  compileStructLibraryFile,
-  compileStructLibraryString,
   compileString,
   type CompileOptions,
   type CompileStringOptions,
@@ -14,4 +12,4 @@ export {
 export { compilePureFunctions, isContextFreePureFunction, type PureLibraryArtifact } from './pure/compilePureFunctions.js';
 export * from './ast/Location.js';
 
-export const version = '0.14.1';
+export const version = '0.14.2-speedrun.0';

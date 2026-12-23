@@ -286,9 +286,15 @@ describe('Packed Commitment Structs (e2e)', () => {
     provider.addUtxo(contract.address, utxo);
     const [contractUtxo] = await contract.getUtxos();
 
-    // 1-byte argument (0xaa) has matching `kind` but is shorter than fixedSize (5) -> must fail!
+    // The SDK refuses a 1-byte argument, since the struct has 5 bytes of fixed fields
+    expect(() => contract.unlock.accept(hexToBin('aa'))).toThrow(
+      "Parameter 'incoming' of struct 'Packet' needs at least 5 bytes but got 1",
+    );
+
+    // The contract refuses it as well, for anyone who does not use the SDK
+    const uncheckedContract = new Contract({ ...artifact, structs: undefined }, [], { provider });
     const shortTx = new TransactionBuilder({ provider })
-      .addInput(contractUtxo, contract.unlock.accept(hexToBin('aa')))
+      .addInput(contractUtxo, uncheckedContract.unlock.accept(hexToBin('aa')))
       .addOutput({ to: contract.address, amount: 99_000n });
 
     expect(shortTx).toFailRequireWith("Struct 'Packet' requires at least 5 bytes");
@@ -300,6 +306,19 @@ describe('Packed Commitment Structs (e2e)', () => {
 
     expect(() => validTx.debug()).not.toThrow();
     await expect(validTx.send()).resolves.toBeDefined();
+  });
+
+  it('refuses a too-short dynamic-tail struct as constructor argument, since that contract could never be spent', () => {
+    const artifact = compileString(`
+      struct State { bytes4 id; uint32 credit; bytes memo; }
+      contract Test(State state) { function spend() { require(state.credit == 5); } }
+    `);
+
+    const provider = new MockNetworkProvider();
+    expect(() => new Contract(artifact, [hexToBin('01020304')], { provider })).toThrow(
+      "Parameter 'state' of struct 'State' needs at least 8 bytes but got 4",
+    );
+    expect(() => new Contract(artifact, [hexToBin('0102030405000000')], { provider })).not.toThrow();
   });
 
   it('retains require side effects in receiver when .with() replaces all fields', async () => {

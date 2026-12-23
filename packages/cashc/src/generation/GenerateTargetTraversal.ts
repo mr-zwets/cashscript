@@ -421,25 +421,32 @@ export default class GenerateTargetTraversal extends AstTraversal {
   }
 
   visitFor(node: ForNode): Node {
-    this.emitter.scoped(end(node), () => {
-      // If the init is a re-assignment, run it at scopeDepth + 1 so the stack value gets replaced in-place
-      if (node.init instanceof AssignNode) {
-        this.withScopeDepth(() => {
-          node.init = this.visit(node.init) as AssignNode;
-        });
-      } else {
-        node.init = this.visit(node.init) as VariableDefinitionNode;
-      }
+    this.visitForInit(node);
 
-      this.emitWhileLoop(node, () => {
-        node.block = this.visit(node.block) as BlockNode;
-        this.emitter.tagged(SourceTagKind.FOR_UPDATE, () => {
-          node.update = this.visit(node.update) as AssignNode;
-        });
+    this.emitWhileLoop(node, () => {
+      node.block = this.visit(node.block) as BlockNode;
+      this.emitter.tagged(SourceTagKind.FOR_UPDATE, () => {
+        node.update = this.visit(node.update) as AssignNode;
       });
     });
 
+    // The loop variable goes out of scope after the loop (an unused variable was never added to the stack)
+    const declaresVariable = node.init instanceof VariableDefinitionNode && !node.init.symbol!.isUnused();
+    this.emitter.dropBelowTop(0, declaresVariable ? 1 : 0, end(node));
+
     return node;
+  }
+
+  private visitForInit(node: ForNode): void {
+    // If the init is a re-assignment, run it at scopeDepth + 1 so the stack value gets replaced in-place
+    if (node.init instanceof AssignNode) {
+      this.withScopeDepth(() => {
+        node.init = this.visit(node.init) as AssignNode;
+      });
+      return;
+    }
+
+    node.init = this.visit(node.init) as VariableDefinitionNode;
   }
 
   private emitWhileLoop(node: WhileNode | ForNode, emitBody: () => void): void {

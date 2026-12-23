@@ -30,6 +30,9 @@ export default class InjectLocktimeGuardTraversal extends AstTraversal {
   }
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
+    // Results of (mutually) recursive functions depend on which one was analysed first, so they can't be reused
+    this.globalFunctionRequiresLocktimeGuard.clear();
+
     if (this.requiresLocktimeGuard(node.body)) {
       node.body.statements = [createLocktimeGuard(node), ...(node.body.statements ?? [])];
     }

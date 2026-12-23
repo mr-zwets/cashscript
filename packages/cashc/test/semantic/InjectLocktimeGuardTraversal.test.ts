@@ -15,6 +15,19 @@ describe('InjectLocktimeGuardTraversal', () => {
     expect(compileString(src).bytecode.startsWith(GUARD_PREFIX)).toBe(true);
   });
 
+  it.each(['viaF', 'viaG'])('injects guards for recursive functions, with %s as the first contract function', (first) => {
+    const functions = {
+      viaF: 'function viaF(int n) { require(f(n) >= 100); }',
+      viaG: 'function viaG(int n) { require(g(n) >= 100); }',
+    };
+    const { viaF, viaG } = functions;
+    const src = `
+      function f(int n) returns (int) { int x = tx.locktime; if (n > 0) { x = g(n - 1); } return x; }
+      function g(int n) returns (int) { int x = 100; if (n > 0) { x = f(n - 1); } return x; }
+      contract T() { ${first === 'viaF' ? viaF + viaG : viaG + viaF} }`;
+    expect(compileString(src).bytecode.split(GUARD_PREFIX)).toHaveLength(3);
+  });
+
   it('does not inject when a top-level require(tx.time >= ...) is already present', () => {
     const src = `
       contract T() {
