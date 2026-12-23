@@ -87,7 +87,7 @@ function optimiseWithObligation(asm: string, ip: number, stackIndex: number): { 
     location: { start: { line: 1, column: 0 }, end: { line: 1, column: 1 } },
     positionHint: PositionHint.START,
   };
-  const obligation = { ip, stackIndex, struct: 'S', kind: 'exactLength', bytes: 4, line: 1, column: 0 } as const;
+  const obligation = { ip, stackIndex, type: 'S', kind: 'exactLength', bytes: 4, line: 1, column: 0 } as const;
 
   const result = optimiseBytecode(
     script,

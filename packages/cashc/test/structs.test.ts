@@ -1739,10 +1739,10 @@ contract Test() {
       expect(obs).toBeDefined();
       // `FixedRec.unsafe(alreadyExact)` is statically proven bytes5 === 5 -> emits NO proof obligation!
       expect(obs).toHaveLength(2);
-      const fixedOb = obs!.find((o) => o.struct === 'FixedRec')!;
-      const dynOb = obs!.find((o) => o.struct === 'DynRec')!;
+      const fixedOb = obs!.find((o) => o.type === 'FixedRec')!;
+      const dynOb = obs!.find((o) => o.type === 'DynRec')!;
       expect(fixedOb).toMatchObject({
-        struct: 'FixedRec',
+        type: 'FixedRec',
         kind: 'exactLength',
         bytes: 5,
         line: 12,
@@ -1752,7 +1752,7 @@ contract Test() {
       expect(fixedOb.ip).toBeLessThanOrEqual(asmToScript(art.bytecode).length + art.constructorInputs.length);
 
       expect(dynOb).toMatchObject({
-        struct: 'DynRec',
+        type: 'DynRec',
         kind: 'minLength',
         bytes: 3,
         line: 13,
@@ -1796,7 +1796,7 @@ contract Test() {
       expect(frame!.proofObligations).toHaveLength(1);
       expect(frame!.proofObligations![0]).toMatchObject({
         stackIndex: 0,
-        struct: 'Pair',
+        type: 'Pair',
         kind: 'exactLength',
         bytes: 8,
         sourceFile: 'helpers.cash',
@@ -1826,7 +1826,7 @@ contract Test() {
       expect(ops[ob.ip]).toBe(Op.OP_EQUAL);
       expect(ob).toMatchObject({
         stackIndex: 1,
-        struct: 'S',
+        type: 'S',
         kind: 'exactLength',
         bytes: 4,
         line: 4,
@@ -1849,7 +1849,7 @@ contract Test() {
       const multiCastObs = multiCastArt.debug?.proofObligations;
       expect(multiCastObs).toBeDefined();
       expect(multiCastObs).toHaveLength(2);
-      expect(multiCastObs!.map((o) => o.struct).sort()).toEqual(['A', 'B']);
+      expect(multiCastObs!.map((o) => o.type).sort()).toEqual(['A', 'B']);
       for (const multiCastOb of multiCastObs!) {
         expect(multiCastOb.stackIndex).toBeGreaterThanOrEqual(0);
         expect(multiCastOb.kind).toBe('exactLength');

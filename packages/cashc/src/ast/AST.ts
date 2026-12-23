@@ -390,7 +390,7 @@ export abstract class ExpressionNode extends Node {
 }
 
 export interface AstProofObligation {
-  struct: string;
+  type: string;
   kind: 'exactLength' | 'minLength';
   bytes: number;
   sourceFile?: string;

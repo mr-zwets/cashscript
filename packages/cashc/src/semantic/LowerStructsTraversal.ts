@@ -40,6 +40,7 @@ import {
   WhileNode,
 } from '../ast/AST.js';
 import AstTraversal from '../ast/AstTraversal.js';
+import { createProofObligation } from './RecordUnsafeCastsTraversal.js';
 import { Class, GLOBAL_SYMBOL_TABLE, GlobalFunction } from '../ast/Globals.js';
 import { Location } from '../ast/Location.js';
 import { BinaryOperator, UnaryOperator } from '../ast/Operator.js';
@@ -296,14 +297,12 @@ export class LowerStructsTraversal extends AstTraversal {
       if (node.isUnsafeStructCast && needsProofObligation(rawArgType, structType)) {
         const cast = new CastNode(structType.underlyingType, wrapped, true);
         cast.location = node.location;
-        cast.proofObligation = {
-          struct: structType.name,
-          kind: structType.hasDynamicTail ? 'minLength' : 'exactLength',
-          bytes: structType.fixedSize,
-          ...(this.currentSourceFile ? { sourceFile: this.currentSourceFile } : {}),
-          line: node.location.start.line,
-          column: node.location.start.column,
-        };
+        const kind = structType.hasDynamicTail ? 'minLength' : 'exactLength';
+        cast.proofObligation = createProofObligation(
+          node,
+          { type: structType.name, kind, bytes: structType.fixedSize },
+          this.currentSourceFile,
+        );
         return cast;
       }
 

@@ -33,6 +33,7 @@ import InjectLocktimeGuardTraversal from './semantic/InjectLocktimeGuardTraversa
 import DeadCodeEliminationTraversal from './semantic/DeadCodeEliminationTraversal.js';
 import { LowerGlobalConstantsTraversal } from './semantic/LowerGlobalConstantsTraversal.js';
 import { LowerStructsTraversal } from './semantic/LowerStructsTraversal.js';
+import RecordUnsafeCastsTraversal from './semantic/RecordUnsafeCastsTraversal.js';
 
 export const DEFAULT_COMPILER_OPTIONS: CompilerOptions = {
   enforceFunctionParameterTypes: true,
@@ -197,6 +198,8 @@ export function prepareAstForCodegen(
 
   const { ast: checkedAst, sources } = checkCode(code, resolver, compilerOptions);
   const constructorParamLength = checkedAst.contract!.parameters.length;
+
+  checkedAst.accept(new RecordUnsafeCastsTraversal());
 
   // Lower packed commitment structs into standard bytes operations before code generation
   let ast = checkedAst.accept(new LowerStructsTraversal(mergedCompilerOptions.enforceFunctionParameterTypes)) as Ast;
