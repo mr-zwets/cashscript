@@ -37,6 +37,9 @@ export default class EnsureFinalRequireTraversal extends AstTraversal {
 
   visitFunctionDefinition(node: FunctionDefinitionNode): FunctionDefinitionNode {
     node.parameters = this.visitList(node.parameters) as ParameterNode[];
+    if (node.asmBody !== undefined) {
+      return node;
+    }
     node.body = this.visit(node.body);
 
     if (node.body.statements === undefined || node.body.statements.length === 0) {

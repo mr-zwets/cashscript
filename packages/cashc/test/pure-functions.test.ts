@@ -517,7 +517,41 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       expect(vmNumberToBigInt(rUnreach.stack[0])).toBe(121n);
     });
 
-    it('excludes global functions with direct, transitive, or mutual-recursive tx/context impurity', () => {
+    it('supports pure asm functions and global functions calling pure asm functions', () => {
+      const source = `
+        asm function doublePlusOne(int x) returns (int) {
+          OP_DUP OP_ADD OP_1ADD
+        }
+
+        asm function identity(int x) returns (int) {
+          OP_NOP
+        }
+
+        function quadPlusTwo(int x) returns (int) {
+          return doublePlusOne(identity(x)) * 2;
+        }
+
+        contract C() {
+          function spend() {
+            require(true);
+          }
+        }
+      `;
+
+      const artifact = compileString(source, { exportPureFunctions: 'all' });
+      expect(artifact.pureFunctions!.map((fn) => fn.name)).toEqual(['doublePlusOne', 'identity', 'quadPlusTwo']);
+
+      const dpo = getPureFn(artifact.pureFunctions, 'doublePlusOne');
+      expect(vmNumberToBigInt(executePureBytecode(dpo.bytecode, [intArg(10n)]).stack[0])).toBe(21n);
+
+      const id = getPureFn(artifact.pureFunctions, 'identity');
+      expect(vmNumberToBigInt(executePureBytecode(id.bytecode, [intArg(42n)]).stack[0])).toBe(42n);
+
+      const qpt = getPureFn(artifact.pureFunctions, 'quadPlusTwo');
+      expect(vmNumberToBigInt(executePureBytecode(qpt.bytecode, [intArg(10n)]).stack[0])).toBe(42n);
+    });
+
+    it('excludes global functions with direct, transitive, mutual-recursive, or asm tx/context impurity', () => {
       const source = `
         function pureOk(int a, int b) returns (int) {
           return a + b;
@@ -583,6 +617,34 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
             r = mutA(n - 1);
           }
           return r;
+        }
+
+        asm function asmImpureTxVersion() returns (int) {
+          OP_TXVERSION
+        }
+
+        asm function asmImpureUtxoValue(int idx) returns (int) {
+          OP_UTXOVALUE
+        }
+
+        asm function asmImpureOutpoint(int idx) returns (bytes32) {
+          OP_OUTPOINTTXHASH
+        }
+
+        asm function asmImpureCltv(int t) {
+          OP_CHECKLOCKTIMEVERIFY OP_DROP
+        }
+
+        asm function leakyDepth() returns (int) {
+          OP_DEPTH
+        }
+
+        function callsLeakyDepth(int x) returns (int) {
+          return leakyDepth() + x;
+        }
+
+        function callsImpureAsm(int i) returns (int) {
+          return asmImpureUtxoValue(i) + 1;
         }
 
         contract C() {

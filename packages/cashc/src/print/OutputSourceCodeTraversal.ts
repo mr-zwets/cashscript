@@ -1,4 +1,5 @@
 import { binToHex } from '@bitauth/libauth';
+import { scriptToAsm } from '@cashscript/utils';
 import { SymbolTable } from '../ast/SymbolTable.js';
 import {
   Node,
@@ -103,15 +104,23 @@ export default class OutputSourceCodeTraversal extends AstTraversal {
   }
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
-    this.addOutput(`function ${node.name}(`, true);
+    const prefix = node.asmBody !== undefined ? 'asm function' : 'function';
+    this.addOutput(`${prefix} ${node.name}(`, true);
     node.parameters = this.visitCommaList(node.parameters) as ParameterNode[];
     this.addOutput(')');
     if (node.returnTypes) this.addOutput(` returns (${node.returnTypes.join(', ')})`);
     this.outputSymbolTable(node.symbolTable);
     this.addOutput(' ');
 
-    node.body = this.visit(node.body) as BlockNode;
-    this.addOutput('\n');
+    if (node.asmBody !== undefined) {
+      const formatted = node.asmBody
+        .map((token) => (token instanceof Uint8Array ? `0x${binToHex(token)}` : scriptToAsm([token])))
+        .join(' ');
+      this.addOutput(`{ ${formatted} }\n`);
+    } else {
+      node.body = this.visit(node.body) as BlockNode;
+      this.addOutput('\n');
+    }
 
     return node;
   }

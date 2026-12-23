@@ -131,7 +131,9 @@ export class LowerStructsTraversal extends AstTraversal {
       }
 
       node.parameters = this.visitList(node.parameters) as ParameterNode[];
-      node.body = this.visit(node.body) as BlockNode;
+      if (node.asmBody === undefined) {
+        node.body = this.visit(node.body) as BlockNode;
+      }
 
       if (paramLengthGuards.length > 0) {
         node.body.statements = [...paramLengthGuards, ...(node.body.statements ?? [])];

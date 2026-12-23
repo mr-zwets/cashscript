@@ -1,4 +1,4 @@
-import { PrimitiveType } from '@cashscript/utils';
+import { Op, PrimitiveType } from '@cashscript/utils';
 import {
   BlockNode,
   ContractNode,
@@ -46,6 +46,12 @@ export default class InjectLocktimeGuardTraversal extends AstTraversal {
   private checkGlobalFunctionRequiresLocktimeGuard(func: FunctionDefinitionNode): boolean {
     const memoised = this.globalFunctionRequiresLocktimeGuard.get(func);
     if (memoised !== undefined) return memoised;
+
+    if (func.asmBody !== undefined) {
+      const requiresLocktimeGuard = func.asmBody.includes(Op.OP_TXLOCKTIME);
+      this.globalFunctionRequiresLocktimeGuard.set(func, requiresLocktimeGuard);
+      return requiresLocktimeGuard;
+    }
 
     this.globalFunctionRequiresLocktimeGuard.set(func, false); // seed: a re-entrant (cyclic) call contributes nothing
     const requiresLocktimeGuard = this.requiresLocktimeGuard(func.body);

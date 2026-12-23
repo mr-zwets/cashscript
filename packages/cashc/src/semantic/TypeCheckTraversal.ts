@@ -247,7 +247,9 @@ export default class TypeCheckTraversal extends AstTraversal {
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
     this.currentFunctionReturnTypes = node.returnTypes ?? [];
     node.parameters = this.visitList(node.parameters) as ParameterNode[];
-    node.body = this.visit(node.body) as BlockNode;
+    if (node.asmBody === undefined) {
+      node.body = this.visit(node.body) as BlockNode;
+    }
     return node;
   }
 

@@ -1,4 +1,4 @@
-import { Type, PrimitiveType, BytesType, StructType } from '@cashscript/utils';
+import { Type, PrimitiveType, BytesType, StructType, Script } from '@cashscript/utils';
 import { Modifier, TimeOp } from './Globals.js';
 import AstVisitor from './AstVisitor.js';
 import { BinaryOperator, NullaryOperator, UnaryOperator } from './Operator.js';
@@ -132,6 +132,9 @@ export class FunctionDefinitionNode extends Node implements Named {
 
   // Source provenance for debugging. Set on imported functions, left undefined for functions in the contract's own file.
   sourceFile?: string;
+
+  // Raw CashAssembly body for typed `asm function` declarations (#157 / #214).
+  asmBody?: Script;
 
   // Original struct type names for each return type, preserved before LowerStructsTraversal lowers `returnTypes`.
   returnStructNames?: (string | undefined)[];
