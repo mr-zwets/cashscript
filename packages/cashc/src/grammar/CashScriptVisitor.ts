@@ -14,9 +14,6 @@ import { TopLevelDefinitionContext } from "./CashScriptParser.js";
 import { StructDefinitionContext } from "./CashScriptParser.js";
 import { StructFieldDefinitionContext } from "./CashScriptParser.js";
 import { GlobalFunctionDefinitionContext } from "./CashScriptParser.js";
-import { AsmFunctionDefinitionContext } from "./CashScriptParser.js";
-import { AsmReturnClauseContext } from "./CashScriptParser.js";
-import { AsmTokenContext } from "./CashScriptParser.js";
 import { ConstantDefinitionContext } from "./CashScriptParser.js";
 import { ContractDefinitionContext } from "./CashScriptParser.js";
 import { ContractFunctionDefinitionContext } from "./CashScriptParser.js";
@@ -151,24 +148,6 @@ export default class CashScriptVisitor<Result> extends ParseTreeVisitor<Result> 
 	 * @return the visitor result
 	 */
 	visitGlobalFunctionDefinition?: (ctx: GlobalFunctionDefinitionContext) => Result;
-	/**
-	 * Visit a parse tree produced by `CashScriptParser.asmFunctionDefinition`.
-	 * @param ctx the parse tree
-	 * @return the visitor result
-	 */
-	visitAsmFunctionDefinition?: (ctx: AsmFunctionDefinitionContext) => Result;
-	/**
-	 * Visit a parse tree produced by `CashScriptParser.asmReturnClause`.
-	 * @param ctx the parse tree
-	 * @return the visitor result
-	 */
-	visitAsmReturnClause?: (ctx: AsmReturnClauseContext) => Result;
-	/**
-	 * Visit a parse tree produced by `CashScriptParser.asmToken`.
-	 * @param ctx the parse tree
-	 * @return the visitor result
-	 */
-	visitAsmToken?: (ctx: AsmTokenContext) => Result;
 	/**
 	 * Visit a parse tree produced by `CashScriptParser.constantDefinition`.
 	 * @param ctx the parse tree

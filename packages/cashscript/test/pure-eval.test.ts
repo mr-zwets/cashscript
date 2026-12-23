@@ -439,7 +439,7 @@ describe('Local CashVM Pure Function Runner (#546)', () => {
       structs: mathAndStructLibrary.structs,
       pureFunctions: [
         {
-          // Pushes non-minimal negative zero 0x80 for an int return (e.g. from an asm function)
+          // Pushes non-minimal negative zero 0x80 for an int return
           name: 'nonMinimalInt',
           inputs: [],
           returns: [{ type: 'int' }],

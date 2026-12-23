@@ -123,19 +123,6 @@ export function compileGlobalFunctionBody(
   func: FunctionDefinitionNode,
   compilerOptions: InternalCompilerOptions,
 ): OptimiseBytecodeResult {
-  if (func.asmBody !== undefined) {
-    const script = asmToScript(scriptToAsm(func.asmBody));
-    const loc = start(func);
-    return {
-      script,
-      locationData: script.map(() => loc),
-      logs: [],
-      requires: [],
-      sourceTags: [],
-      inlineRanges: [],
-      proofObligations: [],
-    };
-  }
   const emitter = new ScriptEmitter(0);
   const traversal = new GenerateTargetTraversal(compilerOptions, emitter);
   traversal.compileGlobalFunction(func);

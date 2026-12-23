@@ -1,6 +1,6 @@
 import { ParseTree, ParseTreeVisitor } from 'antlr4';
 import { hexToBin } from '@bitauth/libauth';
-import { encodeInt, Op, parseType, Script, StructType, Type } from '@cashscript/utils';
+import { parseType, StructType, Type } from '@cashscript/utils';
 import {
   Node,
   SourceFileNode,
@@ -55,8 +55,6 @@ import type {
   ContractDefinitionContext,
   ContractFunctionDefinitionContext,
   GlobalFunctionDefinitionContext,
-  AsmFunctionDefinitionContext,
-  AsmTokenContext,
   ConstantDefinitionContext,
   StructDefinitionContext,
   StructFieldDefinitionContext,
@@ -139,8 +137,6 @@ export default class AstBuilder extends ParseTreeVisitor<Node> implements CashSc
     ctx.topLevelDefinition_list().forEach((def) => {
       if (def.globalFunctionDefinition()) {
         functions.push(this.visit(def.globalFunctionDefinition()) as FunctionDefinitionNode);
-      } else if (def.asmFunctionDefinition()) {
-        functions.push(this.visit(def.asmFunctionDefinition()) as FunctionDefinitionNode);
       } else if (def.constantDefinition()) {
         constants.push(this.visit(def.constantDefinition()) as ConstantDefinitionNode);
       } else if (def.structDefinition()) {
@@ -210,33 +206,6 @@ export default class AstBuilder extends ParseTreeVisitor<Node> implements CashSc
     const returnTypes =
       ctx.typeName_list().length > 0 ? ctx.typeName_list().map((typeName) => parseTypeName(typeName)) : undefined;
     return this.buildFunctionDefinition(ctx, FunctionKind.GLOBAL, returnTypes);
-  }
-
-  visitAsmFunctionDefinition(ctx: AsmFunctionDefinitionContext): FunctionDefinitionNode {
-    const name = ctx.ident().getText();
-    const parameters = ctx
-      .parameterList()
-      .parameter_list()
-      .map((p) => this.visit(p) as ParameterNode);
-    const returnClause = ctx.asmReturnClause();
-    const returnTypes =
-      returnClause && returnClause.typeName_list().length > 0
-        ? returnClause.typeName_list().map((typeName) => parseTypeName(typeName))
-        : undefined;
-
-    const asmTokens = ctx.asmToken_list();
-    if (asmTokens.length === 0) {
-      throw new ParseError(`Empty assembly body in asm function '${name}'`, Location.fromCtx(ctx));
-    }
-
-    const asmBody: Script = asmTokens.map((tokenCtx) => parseAsmToken(tokenCtx, name));
-    const body = new BlockNode([]);
-    body.location = Location.fromCtx(ctx);
-
-    const functionDefinition = new FunctionDefinitionNode(FunctionKind.GLOBAL, name, parameters, body, returnTypes);
-    functionDefinition.location = Location.fromCtx(ctx);
-    functionDefinition.asmBody = asmBody;
-    return functionDefinition;
   }
 
   private buildFunctionDefinition(
@@ -748,29 +717,6 @@ export default class AstBuilder extends ParseTreeVisitor<Node> implements CashSc
 const parseTypeName = (ctx: TypeNameContext): Type => {
   if (ctx.ident()) return new StructType(ctx.ident().getText());
   return parseType(ctx.getText());
-};
-
-const parseAsmToken = (ctx: AsmTokenContext, fnName: string): Op | Uint8Array => {
-  if (ctx.HexLiteral()) {
-    const raw = ctx.HexLiteral().getText();
-    const hex = raw.slice(2);
-    if (hex.length % 2 !== 0) {
-      throw new ParseError(`Odd-length hex literal '${raw}' in asm function '${fnName}'`, Location.fromCtx(ctx));
-    }
-    return hexToBin(hex);
-  }
-
-  if (ctx.NumberLiteral()) {
-    return encodeInt(parseNumberString(ctx.NumberLiteral().getText()));
-  }
-
-  const token = ctx.Identifier().getText();
-  if (Object.hasOwn(Op, token)) {
-    const opVal = Op[token as keyof typeof Op];
-    if (typeof opVal === 'number') return opVal;
-  }
-
-  throw new ParseError(`Unknown CashAssembly token '${token}' in asm function '${fnName}'`, Location.fromCtx(ctx));
 };
 
 const parseNumberString = (numberString: string): bigint => {

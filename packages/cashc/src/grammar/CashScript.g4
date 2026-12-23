@@ -30,7 +30,6 @@ importDirective
 
 topLevelDefinition
     : globalFunctionDefinition
-    | asmFunctionDefinition
     | constantDefinition
     | structDefinition
     | contractDefinition
@@ -46,22 +45,6 @@ structFieldDefinition
 
 globalFunctionDefinition
     : 'function' ident parameterList ('returns' '(' typeName (',' typeName)* ')')? functionBody
-    ;
-
-asmFunctionDefinition
-    : 'asm' 'function' ident parameterList asmReturnClause? '{' asmToken* '}'
-    ;
-
-asmReturnClause
-    : '->' typeName
-    | '->' '(' typeName (',' typeName)* ')'
-    | 'returns' '(' typeName (',' typeName)* ')'
-    ;
-
-asmToken
-    : Identifier
-    | HexLiteral
-    | NumberLiteral
     ;
 
 constantDefinition
@@ -286,7 +269,6 @@ typeName
 
 ident
     : Identifier
-    | 'asm'
     | 'unsafe'
     | 'check'
     ;

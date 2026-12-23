@@ -30,9 +30,6 @@ export default class UnusedCodeWarningsTraversal extends AstTraversal {
   }
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
-    if (node.asmBody !== undefined) {
-      return node;
-    }
     super.visitFunctionDefinition(node);
     this.collectUnusedVariableWarnings(node.symbolTable!);
     this.collectUnusedAssignmentWarnings();

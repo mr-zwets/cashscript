@@ -1,4 +1,3 @@
-import { verifyAsmFunctionStack } from '../asm/verifyAsmStack.js';
 import { FunctionCallNode, FunctionDefinitionNode, FunctionKind, Node, NullaryOpNode } from '../ast/AST.js';
 import AstTraversal from '../ast/AstTraversal.js';
 import { GlobalFunction } from '../ast/Globals.js';
@@ -11,10 +10,6 @@ export default class EnsureFunctionsSafeTraversal extends AstTraversal {
   private insideGlobalFunction = false;
 
   visitFunctionDefinition(node: FunctionDefinitionNode): Node {
-    if (node.asmBody !== undefined) {
-      verifyAsmFunctionStack(node);
-    }
-
     const enclosingInsideGlobalFunction = this.insideGlobalFunction;
     this.insideGlobalFunction = node.kind === FunctionKind.GLOBAL;
 
