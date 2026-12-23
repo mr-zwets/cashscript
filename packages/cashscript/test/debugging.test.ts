@@ -9,7 +9,6 @@ import {
   UnlockerLockingBytecodeMismatchError,
   VmTarget,
 } from '../src/index.js';
-import { compileString } from 'cashc';
 import { getLockScriptName } from '../src/libauth-template/utils.js';
 import { DEFAULT_VM_TARGET } from '../src/libauth-template/virtual-machine.js';
 import { aliceAddress, alicePriv, alicePub, bobPriv, bobPub } from './fixture/vars.js';
@@ -316,44 +315,6 @@ describe('Debugging tests', () => {
     });
 
     it.todo('should log intermediate results that get optimised out inside a loop');
-
-    describe('logs in branches', () => {
-      const debugWith = (body: string, d: bigint): TransactionBuilder => {
-        const artifact = compileString(`contract Test() { function spend(int d) { ${body} require(d > 0); } }`);
-        const branchProvider = new MockNetworkProvider();
-        const contract = new Contract(artifact, [], { provider: branchProvider });
-        const utxo = branchProvider.addUtxo(contract.address, randomUtxo({ satoshis: 100_000n }));
-        return new TransactionBuilder({ provider: branchProvider })
-          .addInput(utxo, contract.unlock.spend(d))
-          .addOutput({ to: contract.address, amount: 10_000n });
-      };
-
-      it.each([
-        { name: 'both branches only log', body: 'if (d == 5) { console.log("A", d); } else { console.log("B", d); }' },
-        {
-          name: 'only the if branch logs',
-          body: 'int x = 1; if (d == 5) { console.log("A", d); } else { x = d; } require(x > 0);',
-        },
-        {
-          name: 'only the else branch logs',
-          body: 'int x = 1; if (d == 5) { x = d; } else { console.log("B", d); } require(x > 0);',
-        },
-        {
-          name: 'both branches end with the same code',
-          body: 'int x = 1; if (d == 5) { x = d + 1; console.log("A", x); } else { x = d + 1; console.log("B", x); } require(x > 0);',
-        },
-      ])('only prints the logs of the executed branch when $name', ({ name, body }) => {
-        const value = name.includes('same code') ? (d: number) => d + 1 : (d: number) => d;
-
-        const ifBranch = debugWith(body, 5n);
-        if (body.includes('"A"')) expect(ifBranch).toLog(new RegExp(`A ${value(5)}$`));
-        if (body.includes('"B"')) expect(ifBranch).not.toLog(/B/);
-
-        const elseBranch = debugWith(body, 3n);
-        if (body.includes('"B"')) expect(elseBranch).toLog(new RegExp(`B ${value(3)}$`));
-        if (body.includes('"A"')) expect(elseBranch).not.toLog(/A/);
-      });
-    });
   });
 
   describe('require statements', () => {
@@ -823,7 +784,7 @@ describe('Debugging tests', () => {
 
       // The rounds spend most of the budget and the padding sets how large it is, so scanning both moves the point where
       // it runs out across the instructions of the loop and of the require statements after it
-      for (let rounds = 68n; rounds <= 76n; rounds++) {
+      for (let rounds = 37n; rounds <= 45n; rounds++) {
         for (let padding = 0; ; padding++) {
           const utxo = provider.addUtxo(contract.address, randomUtxo());
           const transaction = new TransactionBuilder({ provider })

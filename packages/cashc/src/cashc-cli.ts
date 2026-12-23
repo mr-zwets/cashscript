@@ -13,7 +13,7 @@ import {
 import { program, Option } from 'commander';
 import fs from 'fs';
 import path from 'path';
-import { compileFile, compileFileWithIR, compileMast, compilePureLibraryFile, version } from './index.js';
+import { compileFile, compilePureLibraryFile, version } from './index.js';
 import { MAX_INPUT_BYTESIZE } from './constants.js';
 
 program
@@ -33,8 +33,6 @@ program
     'Export context-free pure global functions as executable bytecode in the artifact (used|all).',
   )
   .option('--pure-library', 'Compile a standalone contract-less .cash library file to a pure-function library artifact.')
-  .option('-m, --mast', 'Compile multi-arm contract into a May 2026 CashVM MAST artifact.')
-  .option('--ir', 'Compile using the CashIR v2 SSA backend.')
   .addOption(
     new Option('-f, --format <format>', 'Specify the format of the output.').choices(['json', 'ts']).default('json'),
   )
@@ -79,8 +77,8 @@ function run(): void {
   try {
     if (opts.pureLibrary) {
       ensure(
-        !(opts.mast || opts.ir || opts.asm || opts.hex || opts.opcount || opts.size),
-        'Flag --pure-library cannot be combined with --mast, --ir, --asm, --hex, --opcount, or --size',
+        !(opts.asm || opts.hex || opts.opcount || opts.size),
+        'Flag --pure-library cannot be combined with --asm, --hex, --opcount, or --size',
       );
       const libraryArtifact = compilePureLibraryFile(sourceFile, compilerOptions);
       const formattedLibrary = formatArtifact(libraryArtifact as unknown as Artifact, opts.format);
@@ -96,41 +94,7 @@ function run(): void {
       return;
     }
 
-    const artifact = opts.ir
-      ? compileFileWithIR(sourceFile, compilerOptions).artifact
-      : compileFile(sourceFile, compilerOptions);
-    const artifactSources = artifact.debug?.sources ? { ...artifact.debug.sources } : undefined;
-    if (opts.mast) {
-      const mast = compileMast(artifact, {
-        ...compilerOptions,
-        ...(artifactSources ? { files: artifactSources } : {}),
-        useIr: Boolean(opts.ir),
-      });
-      if (opts.asm) {
-        console.log(mast.dispatcherAsm);
-        return;
-      }
-      if (opts.hex) {
-        console.log(mast.dispatcherBytecodeHex);
-        return;
-      }
-      if (opts.size) {
-        console.log('MAST dispatcher bytesize:', mast.dispatcherBytesize);
-        console.log('Traditional bytesize:', mast.traditionalBytesize);
-        return;
-      }
-      const mastJson = JSON.stringify(mast, null, 2);
-      if (outputFile) {
-        const outputDir = path.dirname(outputFile);
-        if (!fs.existsSync(outputDir)) {
-          fs.mkdirSync(outputDir, { recursive: true });
-        }
-        fs.writeFileSync(outputFile, mastJson);
-      } else {
-        console.log(mastJson);
-      }
-      return;
-    }
+    const artifact = compileFile(sourceFile, compilerOptions);
     const script = asmToScript(artifact.bytecode);
 
     const opcount = countOpcodes(script);

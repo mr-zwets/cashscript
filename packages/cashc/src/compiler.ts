@@ -186,8 +186,7 @@ export interface PreparedAstForCodegen {
 }
 
 /**
- * Shared frontend + lowering pipeline used by both the stock code generator (`compileCode`)
- * and the CashIR v2 backend (`compileWithIR`).
+ * Everything that happens before code generation: parsing, semantic analysis, and lowering of structs and constants.
  */
 export function prepareAstForCodegen(
   code: string,

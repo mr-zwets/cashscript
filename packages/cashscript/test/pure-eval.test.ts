@@ -1,6 +1,6 @@
 import { binToHex, hexToBin, secp256k1, sha256 } from '@bitauth/libauth';
 import { ArtifactStruct, Op, Script, encodeInt, scriptToBytecode } from '@cashscript/utils';
-import { compilePureLibraryString, compileString, compileStringWithIR } from 'cashc';
+import { compilePureLibraryString, compileString } from 'cashc';
 import {
   Contract,
   MockNetworkProvider,
@@ -568,12 +568,11 @@ describe('End-to-end cashc -> cashscript #544 + #546 integration', () => {
     }
   `;
 
-  it('compiles with both stock cashc and CashIR v2, evaluates pure helpers + structs off-chain, and spends via MockNetworkProvider', async () => {
-    const stockArtifact = compileString(protocolSource, { exportPureFunctions: 'all' });
-    const irArtifact = compileStringWithIR(protocolSource, { exportPureFunctions: 'all' }).artifact;
-    const strippedArtifact = { ...stockArtifact, debug: undefined };
+  it('evaluates pure helpers + structs off-chain, and spends via MockNetworkProvider', async () => {
+    const fullArtifact = compileString(protocolSource, { exportPureFunctions: 'all' });
+    const strippedArtifact = { ...fullArtifact, debug: undefined };
 
-    for (const artifact of [stockArtifact, irArtifact, strippedArtifact]) {
+    for (const artifact of [fullArtifact, strippedArtifact]) {
       // Context-dependent global function MUST be excluded
       expect(artifact.pureFunctions?.map((f) => f.name)).not.toContain('readsTxContext');
 

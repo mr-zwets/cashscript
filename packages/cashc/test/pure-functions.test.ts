@@ -23,7 +23,6 @@ import {
   compilePureLibraryFile,
   compilePureLibraryString,
   compileString,
-  compileStringWithIR,
   compileStructLibraryFile,
   compileStructLibraryString,
   MissingContractError,
@@ -127,14 +126,9 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       ]);
       expect('struct' in artifact.constructorInputs[1]).toBe(false);
       expect('struct' in artifact.abi[0].inputs[1]).toBe(false);
-
-      // CashIR backend produces identical AbiInput.struct metadata
-      const irArtifact = compileStringWithIR(source).artifact;
-      expect(irArtifact.constructorInputs).toEqual(artifact.constructorInputs);
-      expect(irArtifact.abi).toEqual(artifact.abi);
     });
 
-    it('preserves AbiInput.struct on debug.functions inputs in both stock compileString and CashIR v2', () => {
+    it('preserves AbiInput.struct on debug.functions inputs', () => {
       const source = `
         struct VaultState {
           byte version;
@@ -154,16 +148,13 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const stockArtifact = compileString(source);
-      const irArtifact = compileStringWithIR(source).artifact;
+      const artifact = compileString(source);
 
-      const stockFrame = stockArtifact.debug?.functions?.find((f) => f.name === 'checkVault');
-      const irFrame = irArtifact.debug?.functions?.find((f) => f.name === 'checkVault');
-      expect(stockFrame?.inputs).toEqual([
+      const frame = artifact.debug?.functions?.find((f) => f.name === 'checkVault');
+      expect(frame?.inputs).toEqual([
         { name: 's', type: 'bytes7', struct: 'VaultState' },
         { name: 'minDebt', type: 'int' },
       ]);
-      expect(irFrame?.inputs).toEqual(stockFrame?.inputs);
     });
   });
 
@@ -778,8 +769,8 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
     });
   });
 
-  describe('Integration: CashIR v2, stripArtifact, CLI --export-pure, and standalone libraries', () => {
-    it('exports identical pureFunctions on stock compileString and CashIR compileStringWithIR, and preserves them in stripArtifact', () => {
+  describe('Integration: stripArtifact, CLI --export-pure, and standalone libraries', () => {
+    it('exports pureFunctions and preserves them in stripArtifact', () => {
       const source = `
         int constant MULT = 3;
 
@@ -796,21 +787,19 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         }
       `;
 
-      const stockArtifact = compileString(source, { exportPureFunctions: true });
-      const irArtifact = compileStringWithIR(source, { exportPureFunctions: true }).artifact;
+      const artifact = compileString(source, { exportPureFunctions: true });
 
-      expect(stockArtifact.pureFunctions).toHaveLength(1);
-      expect(irArtifact.pureFunctions).toEqual(stockArtifact.pureFunctions);
+      expect(artifact.pureFunctions).toHaveLength(1);
 
-      // Verify live execution of stock artifact
-      const scaleFn = getPureFn(stockArtifact.pureFunctions, 'scale');
+      // Verify live execution of the exported function
+      const scaleFn = getPureFn(artifact.pureFunctions, 'scale');
       expect(vmNumberToBigInt(executePureBytecode(scaleFn.bytecode, [intArg(9n)]).stack[0])).toBe(27n);
 
       // Verify stripArtifact removes debug while preserving pureFunctions
-      const cloned = structuredClone(stockArtifact);
+      const cloned = structuredClone(artifact);
       const stripped = stripArtifact(cloned);
       expect('debug' in stripped).toBe(false);
-      expect(stripped.pureFunctions).toEqual(stockArtifact.pureFunctions);
+      expect(stripped.pureFunctions).toEqual(artifact.pureFunctions);
     });
 
     it('compiles standalone pure libraries (no contract block) via compilePureLibraryString and compilePureLibraryFile', () => {
@@ -889,7 +878,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       }
     });
 
-    it('supports --export-pure, --export-pure --mast, and --pure-library CLI flags on cashc-cli', () => {
+    it('supports --export-pure and --pure-library CLI flags on cashc-cli', () => {
       const cliPath = path.resolve(__dirname, '../dist/cashc-cli.js');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cashc-cli-pure-'));
       try {
@@ -928,14 +917,6 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
         expect(res.ok).toBe(true);
         expect(vmNumberToBigInt(res.stack[0])).toBe(144n);
 
-        // --export-pure --mast preserves both structs and pureFunctions on MastArtifact
-        const mastStdout = execFileSync(process.execPath, [cliPath, '--export-pure', '--mast', contractPath], {
-          encoding: 'utf-8',
-        });
-        const mastParsed = JSON.parse(mastStdout);
-        expect(mastParsed.structs).toEqual(parsed.structs);
-        expect(mastParsed.pureFunctions).toEqual(parsed.pureFunctions);
-
         // --pure-library compiles a standalone contract-less library file
         const libPath = path.join(tmpDir, 'math_lib.cash');
         fs.writeFileSync(
@@ -962,10 +943,7 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
 
         // --pure-library rejects incompatible flags cleanly
         expect(() =>
-          execFileSync(process.execPath, [cliPath, '--pure-library', '--mast', libPath], { stdio: 'pipe' }),
-        ).toThrow();
-        expect(() =>
-          execFileSync(process.execPath, [cliPath, '--pure-library', '--ir', libPath], { stdio: 'pipe' }),
+          execFileSync(process.execPath, [cliPath, '--pure-library', '--asm', libPath], { stdio: 'pipe' }),
         ).toThrow();
 
         // --export-pure=used vs --export-pure=all CLI modes
@@ -1057,46 +1035,36 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       `;
 
       // Default (no pure export): only ActiveBox + transitive ActiveInner in structs; no Dead* structs!
-      const defaultStock = compileString(source, { files });
-      const defaultIr = compileStringWithIR(source, { files }).artifact;
-      expect(defaultStock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
-      expect(defaultIr.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
-      expect(defaultStock.pureFunctions).toBeUndefined();
+      const defaultArtifact = compileString(source, { files });
+      expect(defaultArtifact.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
+      expect(defaultArtifact.pureFunctions).toBeUndefined();
 
       // exportPureFunctions: true and 'used' export ONLY reachable pure functions + their transitive callees,
       // and NEVER leak deadPureHelper or DeadPureStruct / DeadImpureStruct / CompletelyUnusedStruct!
       for (const mode of [true, 'used'] as const) {
         const stock = compileString(source, { files, exportPureFunctions: mode });
-        const ir = compileStringWithIR(source, { files, exportPureFunctions: mode }).artifact;
 
         expect(stock.pureFunctions?.map((f) => f.name).sort()).toEqual(['activeHelper', 'activeSubHelper']);
-        expect(ir.pureFunctions?.map((f) => f.name).sort()).toEqual(['activeHelper', 'activeSubHelper']);
         expect(stock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
-        expect(ir.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox']);
         expect(stock.compiler.options?.exportPureFunctions).toBe(mode);
-        expect(ir.compiler.options?.exportPureFunctions).toBe(mode);
       }
 
       // exportPureFunctions: 'all' exports deadPureHelper AND includes DeadPureStruct so artifact.structs
       // is complete for every exported pureFunction, while still omitting DeadImpureStruct & CompletelyUnusedStruct!
-      const allStock = compileString(source, { files, exportPureFunctions: 'all' });
-      const allIr = compileStringWithIR(source, { files, exportPureFunctions: 'all' }).artifact;
+      const allArtifact = compileString(source, { files, exportPureFunctions: 'all' });
 
-      expect(allStock.pureFunctions?.map((f) => f.name)).toEqual(['activeSubHelper', 'activeHelper', 'deadPureHelper']);
-      expect(allIr.pureFunctions?.map((f) => f.name)).toEqual(['activeSubHelper', 'activeHelper', 'deadPureHelper']);
-      expect(allStock.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox', 'DeadPureStruct']);
-      expect(allIr.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox', 'DeadPureStruct']);
-      expect(allStock.compiler.options?.exportPureFunctions).toBe('all');
-      expect(allIr.compiler.options?.exportPureFunctions).toBe('all');
+      expect(allArtifact.pureFunctions?.map((f) => f.name)).toEqual(['activeSubHelper', 'activeHelper', 'deadPureHelper']);
+      expect(allArtifact.structs?.map((s) => s.name)).toEqual(['ActiveInner', 'ActiveBox', 'DeadPureStruct']);
+      expect(allArtifact.compiler.options?.exportPureFunctions).toBe('all');
 
       // Live execute activeHelper (nested struct + int16 + int48) and deadPureHelper (int32) on BCH-2026 VM
-      const activeFn = getPureFn(allStock.pureFunctions, 'activeHelper');
+      const activeFn = getPureFn(allArtifact.pureFunctions, 'activeHelper');
       // bps = 5 (0500), amount = 100 (640000000000) -> 100 * 2 + 5 = 205
       const activeRes = executePureBytecode(activeFn.bytecode, [hexToBin('0500640000000000')]);
       expect(activeRes.ok, activeRes.error).toBe(true);
       expect(vmNumberToBigInt(activeRes.stack[0])).toBe(205n);
 
-      const deadFn = getPureFn(allStock.pureFunctions, 'deadPureHelper');
+      const deadFn = getPureFn(allArtifact.pureFunctions, 'deadPureHelper');
       // code = -10 (0a000080) -> -10 + 1 = -9
       const deadRes = executePureBytecode(deadFn.bytecode, [hexToBin('0a000080')]);
       expect(deadRes.ok, deadRes.error).toBe(true);
@@ -1156,8 +1124,6 @@ describe('Pure function compilation (#546) & AbiInput.struct (#544)', () => {
       `;
 
       const artifact = compileString(source, { exportPureFunctions: 'used' });
-      const irArtifact = compileStringWithIR(source, { exportPureFunctions: 'used' }).artifact;
-      expect(irArtifact.pureFunctions).toEqual(artifact.pureFunctions);
 
       // Position: minRate=-5 (0580), maxRate=100 (6400), mode=0x01, balance=-1000 (e80300000080), delta=-2 (82)
       const adjustFn = getPureFn(artifact.pureFunctions, 'adjustPosition');
